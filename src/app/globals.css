@@ -1,0 +1,213 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: var(--font-ibm-plex-sans), ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: var(--font-ibm-plex-mono), ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  --font-heading: var(--font-ibm-plex-sans), ui-sans-serif, system-ui, sans-serif;
+
+  --color-primary-brand: #087F5B;
+  --color-primary-brand-dark: #075E4A;
+  --color-primary-brand-light: #EAF7F2;
+
+  --color-cruiser-orange: #FF5400;
+  --color-cruiser-orange-hover: #E04800;
+  --color-cruiser-orange-light: #FFF2EB;
+  --color-cruiser-dark: #121316;
+  --color-cruiser-darker: #0A0A0C;
+  --color-cruiser-earth: #C2410C;
+  --color-cruiser-paper: #F9F8F5;
+  --color-cruiser-border: #E5E2DC;
+  --font-display: var(--font-space-grotesk), ui-sans-serif, system-ui, sans-serif;
+}
+
+:root {
+  --background: #F8F7F3;
+  --foreground: #17201D;
+}
+
+body {
+  background-color: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+}
+
+h1, h2, h3, h4, h5, h6 {
+  font-family: var(--font-heading);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+/* Custom scroller utility for tables and logs */
+.custom-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background: #E4E4E7;
+  border-radius: 4px;
+}
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #D4D4D8;
+}
+.sidebar-scrollbar::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+.sidebar-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+.sidebar-scrollbar::-webkit-scrollbar-thumb {
+  background: rgba(220, 235, 228, 0.2);
+  border-radius: 4px;
+}
+.sidebar-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: rgba(220, 235, 228, 0.4);
+}
+
+/* CycleFlow UI Enhancement CSS */
+
+/* Smooth button press effect */
+.btn-press {
+  transition: transform 150ms ease, box-shadow 150ms ease;
+}
+.btn-press:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
+}
+.btn-press:active {
+  transform: translateY(0) scale(0.98);
+  box-shadow: none;
+}
+
+/* Card hover lift effect */
+.card-lift {
+  transition: transform 200ms ease, box-shadow 200ms ease, border-color 200ms ease;
+}
+.card-lift:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
+}
+
+/* Hide scrollbar but keep scrolling */
+.scrollbar-hide::-webkit-scrollbar {
+  display: none;
+}
+.scrollbar-hide {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Custom scrollbar for sidebar */
+.custom-scrollbar::-webkit-scrollbar {
+  width: 3px;
+}
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.15);
+  border-radius: 100px;
+}
+
+/* Pulsing available dot */
+@keyframes soft-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.5; }
+}
+.dot-pulse {
+  animation: soft-pulse 2s ease-in-out infinite;
+}
+
+/* Page fade-in */
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.animate-fade-up {
+  animation: fadeIn 0.2s ease forwards;
+}
+
+/* Brand colored focus rings on inputs */
+input:focus, select:focus, textarea:focus {
+  outline: none;
+}
+
+/* Status bar pulse for active bookings */
+@keyframes status-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.7; transform: scale(0.95); }
+}
+.status-active {
+  animation: status-pulse 2s ease-in-out infinite;
+}
+
+/* Minimalist M-Pesa Payment Confirmed Animations */
+@keyframes mpesaStroke {
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes mpesaPop {
+  0% {
+    opacity: 0;
+    transform: scale(0.92) translateY(4px);
+  }
+  60% {
+    opacity: 1;
+    transform: scale(1.02) translateY(0);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes mpesaRipple {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.6;
+  }
+  100% {
+    transform: scale(1.45);
+    opacity: 0;
+  }
+}
+
+@keyframes mpesaProgress {
+  0% {
+    width: 0%;
+  }
+  100% {
+    width: 100%;
+  }
+}
+
+.mpesa-success-pop {
+  animation: mpesaPop 0.4s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.mpesa-check-circle {
+  stroke-dasharray: 166;
+  stroke-dashoffset: 166;
+  animation: mpesaStroke 0.5s cubic-bezier(0.65, 0, 0.45, 1) forwards;
+}
+
+.mpesa-check-mark {
+  stroke-dasharray: 48;
+  stroke-dashoffset: 48;
+  animation: mpesaStroke 0.35s cubic-bezier(0.65, 0, 0.45, 1) 0.32s forwards;
+}
+
+.mpesa-ring-ripple {
+  animation: mpesaRipple 1.5s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+.mpesa-progress-bar {
+  animation: mpesaProgress 2.4s linear forwards;
+}
+
+

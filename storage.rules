@@ -1,0 +1,89 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isSafeRasterImage(maxSizeBytes) {
+      return request.resource.size < maxSizeBytes &&
+             (request.resource.contentType == 'image/jpeg' ||
+              request.resource.contentType == 'image/png' ||
+              request.resource.contentType == 'image/webp' ||
+              request.resource.contentType == 'image/gif' ||
+              request.resource.contentType == 'image/avif' ||
+              request.resource.contentType == 'image/svg+xml' ||
+              request.resource.contentType == 'image/x-icon' ||
+              request.resource.contentType == 'image/vnd.microsoft.icon');
+    }
+
+    // Multi-tenant business assets
+    match /businesses/{businessId} {
+      
+      // Group ride cover photos (public delivery, authenticated uploads of safe images up to 5MB)
+      match /group-rides/{allPaths=**} {
+        allow read: if true;
+        allow write: if isAuthenticated() && isSafeRasterImage(5 * 1024 * 1024);
+      }
+
+      // Bike inventory photos
+      match /bikes/{allPaths=**} {
+        allow read: if true;
+        allow write: if isAuthenticated() && isSafeRasterImage(5 * 1024 * 1024);
+      }
+
+      // Branding logos and banners (up to 2MB)
+      match /branding/{allPaths=**} {
+        allow read: if true;
+        allow write: if isAuthenticated() && isSafeRasterImage(2 * 1024 * 1024);
+      }
+
+      // Any other tenant assets
+      match /{allPaths=**} {
+        allow read: if true;
+        allow write: if isAuthenticated() && isSafeRasterImage(5 * 1024 * 1024);
+      }
+    }
+
+    // Legacy assets path for backwards compatibility
+    match /bikes/{allPaths=**} {
+      allow read: if true;
+      allow write: if isAuthenticated() && isSafeRasterImage(5 * 1024 * 1024);
+    }
+
+    // Public CMS Assets (Gallery, Blog, Events - authenticated safe raster image uploads)
+    match /gallery/{allPaths=**} {
+      allow read: if true;
+      allow write: if isAuthenticated() && isSafeRasterImage(5 * 1024 * 1024);
+    }
+
+    match /blog/{allPaths=**} {
+      allow read: if true;
+      allow write: if isAuthenticated() && isSafeRasterImage(5 * 1024 * 1024);
+    }
+
+    match /events/{allPaths=**} {
+      allow read: if true;
+      allow write: if isAuthenticated() && isSafeRasterImage(5 * 1024 * 1024);
+    }
+
+    // Organisation-Specific Website CMS Storage (Logos, photography, banners, gallery, blog)
+    match /organisations/{orgId}/{allPaths=**} {
+      allow read: if true;
+      allow write: if isAuthenticated() && isSafeRasterImage(15 * 1024 * 1024);
+    }
+
+    // Egerton Campus Cruisers Website CMS Images (Hero, Routes, Events, Fleet, Gallery, Team)
+    match /egerton-cms/{allPaths=**} {
+      allow read: if true;
+      allow write: if isAuthenticated() && isSafeRasterImage(15 * 1024 * 1024);
+    }
+
+    // Platform Level Branding Assets (Super Admin)
+    match /platform/branding/{allPaths=**} {
+      allow read: if true;
+      allow write: if isAuthenticated() && isSafeRasterImage(5 * 1024 * 1024);
+    }
+  }
+}

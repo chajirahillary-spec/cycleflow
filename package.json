@@ -1,0 +1,50 @@
+{
+  "name": "swift-pedals",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "node --max-old-space-size=4096 node_modules/next/dist/bin/next dev --webpack",
+    "clean": "powershell -Command Remove-Item -Recurse -Force .next -ErrorAction SilentlyContinue",
+    "build": "node --max-old-space-size=4096 node_modules/next/dist/bin/next build --webpack",
+    "start": "next start",
+    "lint": "eslint",
+    "seed-admin": "node scripts/seed-admin.js"
+  },
+  "dependencies": {
+    "@google-cloud/vision": "^6.0.0",
+    "date-fns": "^4.4.0",
+    "dotenv": "^18.0.4",
+    "firebase": "^12.18.0",
+    "firebase-admin": "^12.0.0",
+    "html5-qrcode": "^2.3.8",
+    "lucide-react": "^1.35.0",
+    "next": "16.3.3",
+    "qrcode": "^1.5.4",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
+    "recharts": "^3.10.1",
+    "reselect": "^5.3.0",
+    "uuid": "^14.0.2"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4",
+    "@types/dotenv": "^6.1.1",
+    "@types/node": "^20",
+    "@types/qrcode": "^1.5.6",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@types/uuid": "^10.0.0",
+    "eslint": "^9",
+    "eslint-config-next": "16.3.3",
+    "tailwindcss": "^4",
+    "typescript": "^5"
+  },
+  "optionalDependencies": {
+    "@next/swc-win32-x64-msvc": "^16.3.3",
+    "@tailwindcss/oxide-wasm32-wasi": "^4.3.3",
+    "@tailwindcss/oxide-win32-x64-msvc": "^4.3.3",
+    "immer": "^11.1.18",
+    "lightningcss-win32-x64-msvc": "^1.33.0",
+    "react-redux": "^9.3.0"
+  }
+}

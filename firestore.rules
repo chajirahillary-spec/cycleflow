@@ -1,0 +1,430 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ── Global Helper Functions ──────────────────────────────────────────────
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isPlatformAdmin() {
+      return isAuthenticated() && (
+        request.auth.token.isPlatformAdmin == true ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isPlatformAdmin == true)
+      );
+    }
+
+    function isLegacyAdmin() {
+      return isAuthenticated() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function getMemberDoc(businessId) {
+      return get(/databases/$(database)/documents/businessMembers/$(request.auth.uid + "_" + businessId));
+    }
+
+    function hasMembership(businessId) {
+      return isAuthenticated() && (
+        (exists(/databases/$(database)/documents/businessMembers/$(request.auth.uid + "_" + businessId)) &&
+         getMemberDoc(businessId).data.status == 'active') ||
+        isPlatformAdmin()
+      );
+    }
+
+    function isOwner(businessId) {
+      return isAuthenticated() && (
+        (exists(/databases/$(database)/documents/businessMembers/$(request.auth.uid + "_" + businessId)) &&
+         getMemberDoc(businessId).data.status == 'active' &&
+         getMemberDoc(businessId).data.role == 'owner') ||
+        isPlatformAdmin()
+      );
+    }
+
+    function isOwnerOrManager(businessId) {
+      return isAuthenticated() && (
+        (exists(/databases/$(database)/documents/businessMembers/$(request.auth.uid + "_" + businessId)) &&
+         getMemberDoc(businessId).data.status == 'active' &&
+         getMemberDoc(businessId).data.role in ['owner', 'manager', 'supervisor']) ||
+        isPlatformAdmin()
+      );
+    }
+
+    // ── Users & Admins Collections ───────────────────────────────────────────
+
+    match /users/{userId} {
+      allow read: if isAuthenticated() && (request.auth.uid == userId || isPlatformAdmin());
+      allow create: if isAuthenticated() && request.auth.uid == userId &&
+                    (!('isPlatformAdmin' in request.resource.data) || request.resource.data.isPlatformAdmin != true);
+      allow update: if isAuthenticated() && (
+        isPlatformAdmin() ||
+        (request.auth.uid == userId &&
+         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isPlatformAdmin', 'role', 'roles', 'permissions']))
+      );
+      allow delete: if isPlatformAdmin();
+    }
+
+    match /admins/{adminId} {
+      allow read: if isAuthenticated() && (request.auth.uid == adminId || isPlatformAdmin());
+      allow write: if false; // Managed via CLI or Firebase Admin SDK only
+    }
+
+    // ── Businesses Collection ────────────────────────────────────────────────
+
+    match /businesses/{businessId} {
+      allow read: if hasMembership(businessId) ||
+                     resource.data.portalEnabled == true ||
+                     resource.data.settings.portal.enabled == true;
+      allow create: if isAuthenticated() &&
+                       request.resource.data.get('mpesaEnabled', false) == false; // New organization onboarding
+      allow update: if isPlatformAdmin() || (
+                      isOwner(businessId) &&
+                      !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+                        'status',
+                        'subscriptionPlan',
+                        'portalEnabled',
+                        'cmsApproved',
+                        'mpesaEnabled'
+                      ])
+                    );
+      allow delete: if isPlatformAdmin();
+
+      match /inventory/{itemId} {
+        allow read, write: if hasMembership(businessId);
+      }
+      match /repair_services/{serviceId} {
+        allow read, write: if hasMembership(businessId);
+      }
+      match /pos_sales/{saleId} {
+        allow read, create: if hasMembership(businessId);
+        allow update, delete: if isOwnerOrManager(businessId);
+      }
+      match /expenses/{expenseId} {
+        allow read, create: if hasMembership(businessId);
+        allow update, delete: if isOwnerOrManager(businessId);
+      }
+      match /stock_in_log/{logId} {
+        allow read, create: if hasMembership(businessId);
+        allow update, delete: if isOwnerOrManager(businessId);
+      }
+      match /gaming_sessions/{sessionId} {
+        allow read, create: if hasMembership(businessId);
+        allow update, delete: if isOwnerOrManager(businessId);
+      }
+      match /stations/{stationId} {
+        allow read: if true; // Public station coordinates for booking portal
+        allow write: if isOwnerOrManager(businessId);
+      }
+      match /loyaltyRules/{ruleId} {
+        allow read: if true; // Public earn rules for booking portal and customers
+        allow write: if isOwnerOrManager(businessId);
+      }
+      match /loyaltyRewards/{rewardId} {
+        allow read: if true; // Public reward catalog for booking portal and customers
+        allow write: if isOwnerOrManager(businessId);
+      }
+      match /loyaltyPenalties/{penaltyId} {
+        allow read: if hasMembership(businessId);
+        allow write: if isOwnerOrManager(businessId);
+      }
+
+      // Business Subcollections fallback (settings, counters, etc.)
+      match /{subCollection=**} {
+        allow read: if hasMembership(businessId);
+        allow write: if isOwner(businessId);
+      }
+    }
+
+    // ── Business Memberships ─────────────────────────────────────────────────
+
+    match /businessMembers/{memberId} {
+      // Allow users to list their own memberships, or list members of their business
+      allow read: if isAuthenticated() && (
+        resource.data.userId == request.auth.uid ||
+        isPlatformAdmin() ||
+        (resource.data.businessId != null &&
+         exists(/databases/$(database)/documents/businessMembers/$(request.auth.uid + "_" + resource.data.businessId)) &&
+         get(/databases/$(database)/documents/businessMembers/$(request.auth.uid + "_" + resource.data.businessId)).data.status == 'active') ||
+        (resource.data.businessId == 'swift-pedals' && isLegacyAdmin())
+      );
+      // Memberships are created and managed via server Admin SDK APIs only
+      allow create, update, delete: if isPlatformAdmin();
+    }
+
+    // ── Tenant-Scoped Operational Collections ────────────────────────────────
+
+    match /bikes/{bikeId} {
+      // Public portal browsing of bikes is allowed; full editing reserved for staff
+      allow read: if hasMembership(resource.data.businessId) || resource.data.businessId != null;
+      allow create: if hasMembership(request.resource.data.businessId) &&
+                    request.resource.data.businessId != null;
+      allow update: if hasMembership(resource.data.businessId) &&
+                    request.resource.data.businessId == resource.data.businessId;
+      allow delete: if isOwnerOrManager(resource.data.businessId);
+    }
+
+    match /customers/{customerId} {
+      allow read: if hasMembership(resource.data.businessId) ||
+                     (isAuthenticated() && request.auth.uid == customerId);
+      allow create: if hasMembership(request.resource.data.businessId) &&
+                    request.resource.data.businessId != null;
+      allow update: if hasMembership(resource.data.businessId) &&
+                    request.resource.data.businessId == resource.data.businessId;
+      allow delete: if isOwnerOrManager(resource.data.businessId);
+    }
+
+    match /bookings/{bookingId} {
+      allow read: if hasMembership(resource.data.businessId) ||
+                     (isAuthenticated() && (
+                       resource.data.customerId == request.auth.uid ||
+                       resource.data.userId == request.auth.uid
+                     ));
+      allow create: if hasMembership(request.resource.data.businessId) &&
+                    request.resource.data.businessId != null;
+      allow update: if hasMembership(resource.data.businessId) &&
+                    request.resource.data.businessId == resource.data.businessId;
+      allow delete: if isOwner(resource.data.businessId);
+    }
+
+    match /payments/{paymentId} {
+      allow read: if hasMembership(resource.data.businessId);
+      allow create, update, delete: if false; // Managed via server Admin SDK only
+    }
+
+    match /mpesaTransactions/{checkoutRequestId} {
+      allow read: if isOwnerOrManager(resource.data.businessId);
+      allow write: if false; // Server Admin SDK only
+    }
+
+    match /paymentGatewayConfigs/{businessId} {
+      allow read, write: if false; // Server Admin SDK only (contains sensitive gateway credentials)
+    }
+
+    // ── Self-diagnosing error system (server Admin SDK writes only) ──
+    match /errorIssues/{id} {
+      allow read: if isPlatformAdmin();
+      allow write: if false;
+    }
+    match /errorEvents/{id} {
+      allow read: if isPlatformAdmin();
+      allow write: if false;
+    }
+    match /errorDiagnoses/{id} {
+      allow read: if isPlatformAdmin();
+      allow write: if false;
+    }
+    match /errorProposals/{id} {
+      allow read: if isPlatformAdmin();
+      allow write: if false;
+    }
+    match /errorActions/{id} {
+      allow read: if isPlatformAdmin();
+      allow write: if false;
+    }
+    match /diagnosticsConfig/{id} {
+      allow read: if isPlatformAdmin();
+      allow write: if false;
+    }
+    match /providerMetrics/{id} {
+      allow read: if isPlatformAdmin();
+      allow write: if false;
+    }
+
+    match /mpesaCallbackLogs/{logId} {
+      allow read: if isPlatformAdmin();
+      allow write: if false; // Server Admin SDK only
+    }
+
+    match /rateLimits/{limitId} {
+      allow read, write: if false; // Distributed sliding-window limiter; managed strictly via Server Admin SDK
+    }
+
+    match /maintenance/{maintenanceId} {
+      allow read: if hasMembership(resource.data.businessId);
+      allow create: if hasMembership(request.resource.data.businessId) &&
+                    request.resource.data.businessId != null;
+      allow update: if hasMembership(resource.data.businessId) &&
+                    request.resource.data.businessId == resource.data.businessId;
+      allow delete: if isOwnerOrManager(resource.data.businessId);
+    }
+
+    match /notifications/{notificationId} {
+      allow read: if hasMembership(resource.data.businessId);
+      allow create: if hasMembership(request.resource.data.businessId);
+      allow update: if hasMembership(resource.data.businessId);
+      allow delete: if hasMembership(resource.data.businessId);
+    }
+
+    match /auditLogs/{logId} {
+      allow read: if isOwnerOrManager(resource.data.businessId);
+      allow create: if hasMembership(request.resource.data.businessId);
+      allow update, delete: if false; // Immutable audit trails
+    }
+
+    match /reviews/{reviewId} {
+      allow read: if true; // Public bike reviews can be read
+      allow create, update, delete: if hasMembership(resource.data.businessId);
+    }
+
+    match /loyaltyTransactions/{txId} {
+      allow read: if hasMembership(resource.data.businessId) ||
+                     (isAuthenticated() && resource.data.customerId == request.auth.uid);
+      allow write: if false; // Immutable ledger; managed via server Admin SDK only
+    }
+
+    match /loyaltyVouchers/{voucherId} {
+      allow read: if hasMembership(resource.data.businessId) ||
+                     (isAuthenticated() && resource.data.customerId == request.auth.uid);
+      allow write: if false; // Managed via server Admin SDK only
+    }
+
+    match /walletTransactions/{txId} {
+      allow read: if hasMembership(resource.data.businessId) ||
+                     (isAuthenticated() && resource.data.customerId == request.auth.uid);
+      allow write: if false; // Immutable financial ledger; managed via server Admin SDK only
+    }
+
+    // ── Community Group Rides Collections ────────────────────────────────────
+
+    match /groupRides/{rideId} {
+      allow read: if true; // Community rides are publicly viewable
+      allow create: if isAuthenticated() || hasMembership(request.resource.data.businessId);
+      allow update: if hasMembership(resource.data.businessId) || isPlatformAdmin();
+      allow delete: if isOwnerOrManager(resource.data.businessId);
+    }
+
+    match /groupRideMembers/{memberId} {
+      allow read: if true; // Roster and participation counts are public
+      allow write: if hasMembership(resource.data.businessId) || isPlatformAdmin();
+    }
+
+    match /groupRideMessages/{messageId} {
+      allow read: if true; // Live ride chat
+      allow write: if hasMembership(resource.data.businessId) || isPlatformAdmin();
+    }
+
+    match /groupRideDefaultImages/{imageId} {
+      allow read: if true; // Curated cover image library
+      allow write: if isPlatformAdmin();
+    }
+
+    match /safetyGuidelines/{guidelineId} {
+      allow read: if true; // Safety guidelines must be readable by riders before joining
+      allow write: if isPlatformAdmin();
+    }
+
+    // ── Stations & Organization Invites ──────────────────────────────────────
+
+    match /stations/{stationId} {
+      allow read: if true;
+      allow write: if hasMembership(resource.data.businessId);
+    }
+
+    match /organizationInvites/{inviteToken} {
+      allow read: if true; // Public token resolution for invite onboarding
+      allow write: if false; // Managed exclusively via server Admin SDK
+    }
+
+    // ── Global Utility Models & Cache ────────────────────────────────────────
+
+    match /bikeModels/{modelId} {
+      allow read: if isAuthenticated();
+      allow write: if isPlatformAdmin();
+    }
+
+    // Global settings fallback
+    match /settings/{docId} {
+      allow read: if isAuthenticated();
+      allow write: if isPlatformAdmin();
+    }
+
+    // ── Website & Dynamic CMS Collections ────────────────────────────────────
+
+    match /systemSettings/{settingId} {
+      allow read: if true; // Public platform branding & favicon
+      allow write: if isPlatformAdmin();
+    }
+
+    match /websiteSettings/{docId} {
+      allow read: if true; // Public status check for website activation & staging banner
+      allow write: if isPlatformAdmin(); // Super Admin controls activation & site config
+    }
+
+    // ── Multi-Tenant Organisation Website CMS ──────────────────────────────
+    // ── Multi-Tenant Organisation Website CMS ──────────────────────────────
+    match /organisations/{orgId}/website/{pageKey} {
+      allow read: if true; // Public website published content
+      allow write: if isPlatformAdmin() || isOwnerOrManager(orgId);
+    }
+
+    match /organisations/{orgId}/website_drafts/{pageKey} {
+      // Drafts are strictly confidential to authorized staff and admins
+      allow read, write: if isPlatformAdmin() || isOwnerOrManager(orgId);
+    }
+
+    match /organisations/{orgId}/website_revisions/{revId} {
+      // Immutable revision history accessible only to authorized managers
+      allow read, create: if isPlatformAdmin() || isOwnerOrManager(orgId);
+      allow update, delete: if false; // Revisions cannot be tampered with
+    }
+
+    match /organisations/{orgId}/audit_logs/{logId} {
+      // Audit trail accessible only to managers; immutable once recorded
+      allow read, create: if isPlatformAdmin() || isOwnerOrManager(orgId);
+      allow update, delete: if false;
+    }
+
+    match /organisations/{orgId}/gallery/{itemId} {
+      allow read: if resource.data.isPublished == true || isPlatformAdmin() || isOwnerOrManager(orgId);
+      allow write: if isPlatformAdmin() || isOwnerOrManager(orgId);
+    }
+
+    match /organisations/{orgId}/blog/{postId} {
+      allow read: if resource.data.status == 'published' || isPlatformAdmin() || isOwnerOrManager(orgId);
+      allow write: if isPlatformAdmin() || isOwnerOrManager(orgId);
+    }
+
+    match /businesses/{businessId}/website/{pageKey} {
+      allow read: if true; // Public website published content
+      allow write: if isPlatformAdmin() || isOwnerOrManager(businessId);
+    }
+
+    match /businesses/{businessId}/website_drafts/{pageKey} {
+      allow read, write: if isPlatformAdmin() || isOwnerOrManager(businessId);
+    }
+
+    match /businesses/{businessId}/website_revisions/{revId} {
+      allow read, create: if isPlatformAdmin() || isOwnerOrManager(businessId);
+      allow update, delete: if false;
+    }
+
+    match /businesses/{businessId}/audit_logs/{logId} {
+      allow read, create: if isPlatformAdmin() || isOwnerOrManager(businessId);
+      allow update, delete: if false;
+    }
+
+    match /egertonCms/{docId} {
+      allow read: if true; // Public dynamic content for Egerton Campus Cruisers website
+      allow write: if isPlatformAdmin() || isOwnerOrManager('egerton');
+    }
+
+    match /gallery/{itemId} {
+      // Public visitors see published photos; authenticated admins can read all
+      allow read: if resource.data.isPublished == true || isAuthenticated();
+      allow create, update, delete: if isPlatformAdmin();
+    }
+
+    match /blogPosts/{postId} {
+      // Public visitors see published articles; authenticated admins can read all
+      allow read: if resource.data.status == 'published' || isAuthenticated();
+      allow create, update, delete: if isPlatformAdmin();
+    }
+
+    match /events/{eventId} {
+      // Public visitors see published events; authenticated admins can read all
+      allow read: if resource.data.status == 'published' || isAuthenticated();
+      allow create, update, delete: if isPlatformAdmin();
+    }
+  }
+}

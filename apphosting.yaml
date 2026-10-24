@@ -1,0 +1,21 @@
+runConfig:
+  minInstances: 0
+  maxInstances: 2
+  concurrency: 80
+  cpu: 1
+  memoryMiB: 512
+
+# Safaricom Daraja M-Pesa Production Runtime Configuration (Firebase App Hosting)
+env:
+  - variable: MPESA_ENV
+    value: production
+  - variable: MPESA_TRANSACTION_TYPE
+    value: CustomerBuyGoodsOnline
+  - variable: MPESA_BUSINESS_IDS
+    value: campus-cruisers,egerton
+  - variable: MPESA_CALLBACK_BASE_URL
+    value: https://cycleflow.site
+  - variable: MPESA_SHORTCODE
+    value: "1294908"
+  - variable: MPESA_PARTY_B
+    value: "1765305"

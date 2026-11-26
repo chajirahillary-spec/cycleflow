@@ -23,6 +23,12 @@ import { format } from 'date-fns';
 import { useTenant } from '@/context/TenantContext';
 import { useToast } from '@/context/ToastContext';
 import { useFinancialPrivacy } from '@/context/FinancialPrivacyContext';
+import {
+  getBookingGrossFare,
+  getBookingOutstandingBalance,
+  getBookingPaidCashAmount,
+  isPosSaleDoubleCountedWithBookingDrinks,
+} from '@/lib/metrics/definitions';
 
 const REPORT_TYPES = [
   { id: 'pnl-statement', label: 'Multi-Service P&L Statement', icon: TrendingUp },
@@ -97,12 +103,12 @@ export default function ReportsPage() {
             byDate[dStr] = { date: dStr, ridesHandled: 0, completedRides: 0, cashCollected: 0, unpaidPending: 0, status: 'Reconciled' };
           }
           byDate[dStr].ridesHandled++;
-          if (b.bookingStatus === 'COMPLETED') {
+          if (b.bookingStatus === 'COMPLETED' || b.bookingStatus === 'PAYMENT_PENDING') {
             byDate[dStr].completedRides++;
             if (b.paymentStatus === 'PAID') {
-              byDate[dStr].cashCollected += b.totalFare || 0;
+              byDate[dStr].cashCollected += getBookingPaidCashAmount(b);
             } else {
-              byDate[dStr].unpaidPending += b.totalFare || 0;
+              byDate[dStr].unpaidPending += getBookingOutstandingBalance(b);
             }
           }
         });
@@ -147,16 +153,15 @@ export default function ReportsPage() {
 
         bSnap.forEach((d) => {
           const b = d.data() as any;
-          if (b.status !== 'CANCELLED' && b.bookingStatus !== 'CANCELLED') {
-            const fare = Number(b.actualTotalCost || b.totalCost || b.totalFare || b.estimatedCost || b.amountPaid || 0);
-            bikeRentalsIncome += fare;
+          if (b.paymentStatus === 'PAID') {
+            bikeRentalsIncome += getBookingPaidCashAmount(b);
           }
         });
 
         posSnap.forEach((d) => {
           const s = d.data();
-          // Exclude internal fleet maintenance from revenue (zero retail profit counted)
-          if (s.isInternal || s.saleType === 'internal_maintenance') {
+          // Exclude internal fleet maintenance and drinks already attached to booking payments
+          if (s.isInternal || s.saleType === 'internal_maintenance' || s.paymentStatus !== 'PAID' || isPosSaleDoubleCountedWithBookingDrinks(s)) {
             return;
           }
           const amt = Number(s.totalAmount) || 0;

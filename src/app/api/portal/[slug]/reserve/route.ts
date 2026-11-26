@@ -3,7 +3,8 @@ import crypto from 'crypto';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { checkBikeAvailabilityConflict } from '@/lib/conflictEngine';
-import { generatePhoneLookupKeys } from '@/lib/phoneUtils';
+import { toCanonicalPhone } from '@/lib/phoneUtils';
+import { prepareCustomerResolutionInTx, commitCustomerResolutionInTx } from '@/lib/customerResolver';
 
 type RouteContext = { params: Promise<{ slug: string }> };
 
@@ -167,15 +168,10 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
     await adminDb.runTransaction(async (transaction) => {
       // 1. ALL READS IN PARALLEL
       const bikeRef = bikesCollection.doc(bikeId);
-      const phoneKeys = generatePhoneLookupKeys(finalPhone).slice(0, 30);
-      const custQuery = customersCollection
-        .where('businessId', '==', businessId)
-        .where('phone', 'in', phoneKeys.length > 0 ? phoneKeys : [finalPhone])
-        .limit(10);
 
-      const [bikeSnap, custSnap, counterDoc] = await Promise.all([
+      const [bikeSnap, customerCandidate, counterDoc] = await Promise.all([
         transaction.get(bikeRef),
-        transaction.get(custQuery),
+        prepareCustomerResolutionInTx(transaction, businessId, finalPhone),
         transaction.get(tenantCounterRef),
       ]);
 
@@ -193,42 +189,17 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       }
 
       // 2. ALL WRITES
-      let customerId = '';
-      if (!custSnap.empty) {
-        const sortedDocs = [...custSnap.docs].sort((a, b) => {
-          const ptsDiff = (Number(b.data()?.loyaltyPoints) || 0) - (Number(a.data()?.loyaltyPoints) || 0);
-          if (ptsDiff !== 0) return ptsDiff;
-          return (Number(b.data()?.totalRentals) || 0) - (Number(a.data()?.totalRentals) || 0);
-        });
-        const bestDoc = sortedDocs[0];
-        customerId = bestDoc.id;
-        transaction.update(bestDoc.ref, {
-          name: cleanName,
-          ...(regNum ? { registrationNumber: regNum } : {}),
-          updatedAt: FieldValue.serverTimestamp(),
-        });
-      } else {
-        const newCustomerRef = customersCollection.doc();
-        customerId = newCustomerRef.id;
-        transaction.set(newCustomerRef, {
-          id: customerId,
-          businessId,
-          name: cleanName,
-          phone: finalPhone,
-          email: null,
-          registrationNumber: regNum,
-          totalRentals: 0,
-          totalSpent: 0,
-          loyaltyPoints: 0,
-          lifetimePoints: 0,
-          membershipTier: 'Bronze',
-          walletBalance: 0,
-          lastRentalAt: null,
-          notes: 'Customer registered via online bike reservation',
-          createdAt: FieldValue.serverTimestamp(),
-          updatedAt: FieldValue.serverTimestamp(),
-        });
-      }
+      const resolvedCustomer = commitCustomerResolutionInTx(transaction, customerCandidate, {
+        businessId,
+        phone: finalPhone,
+        name: cleanName,
+        registrationNumber: regNum,
+        notes: 'Customer registered via online bike reservation',
+        overwriteName: true,
+        updateRegNo: Boolean(regNum),
+      });
+      const customerId = resolvedCustomer.customerId;
+      const canonicalPhone = resolvedCustomer.canonicalPhone || toCanonicalPhone(finalPhone);
 
       let nextBookingCount = 1001;
       if (counterDoc.exists) {
@@ -248,7 +219,8 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
         bookingCode,
         customerId,
         customerName: cleanName,
-        customerPhone: finalPhone,
+        customerPhone: resolvedCustomer.localPhone || finalPhone,
+        canonicalCustomerPhone: canonicalPhone || null,
         customerEmail: null,
         registrationNumber: regNum,
         customerRegNumber: regNum,
@@ -266,6 +238,9 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
         rentalType: isDailyRental ? 'daily' : 'hourly',
         durationMinutes: null,
         totalFare: null,
+        paidCashAmount: 0,
+        loyaltyDiscountAmount: 0,
+        rentalStatsCounted: false,
         notes: isDailyRental ? 'Full-day pass reservation via customer portal' : 'Hourly hold reservation via customer portal',
         isSelfService: true,
         reservationPin: pin,

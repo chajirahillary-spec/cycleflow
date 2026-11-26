@@ -22,6 +22,7 @@ import {
 import PlatformLogo from '@/components/common/PlatformLogo';
 import MpesaPayPanel from '@/components/payments/MpesaPayPanel';
 import { useAuth } from '@/context/AuthContext';
+import { getMpesaReceiptUiState } from '@/lib/mpesa/receipt';
 
 export default function EndRideReturnPage() {
   const params = useParams();
@@ -40,7 +41,7 @@ export default function EndRideReturnPage() {
   const [receiptResult, setReceiptResult] = useState<any>(null);
 
   // Prefill phone for M-Pesa STK push: linked profile phone, else the phone saved by the portal
-  const { userProfile } = useAuth();
+  const { user, userProfile } = useAuth();
   const [payerPhone, setPayerPhone] = useState<string>('');
   useEffect(() => {
     if (userProfile?.phone) {
@@ -102,9 +103,15 @@ export default function EndRideReturnPage() {
     setRedemptionMessage(null);
 
     try {
+      const idToken = user && typeof user.getIdToken === 'function'
+        ? await user.getIdToken().catch(() => null)
+        : null;
       const res = await fetch(`/api/portal/${slug}/payments/redeem-points`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
         body: JSON.stringify({
           bookingId,
           phone: payerPhone,
@@ -327,14 +334,30 @@ export default function EndRideReturnPage() {
                     : 'Settled'}
                 </span>
               </div>
-              {receiptResult.mpesaReceiptNumber && (
-                <div className="flex items-center justify-between pt-1 pb-0.5 text-[11px] font-mono text-emerald-900">
-                  <span className="font-sans text-emerald-700">M-Pesa Receipt:</span>
-                  <span className="font-bold tracking-wider bg-white/80 px-2 py-0.5 rounded border border-emerald-200">
-                    {receiptResult.mpesaReceiptNumber}
-                  </span>
-                </div>
-              )}
+              {(() => {
+                const receiptState = getMpesaReceiptUiState(receiptResult);
+                if (receiptState.kind === 'genuine') {
+                  return (
+                    <div className="flex items-center justify-between pt-1 pb-0.5 text-[11px] font-mono text-emerald-900">
+                      <span className="font-sans text-emerald-700">M-Pesa Receipt:</span>
+                      <span className="font-bold tracking-wider bg-white/80 px-2 py-0.5 rounded border border-emerald-200">
+                        {receiptState.receipt}
+                      </span>
+                    </div>
+                  );
+                }
+                if (receiptState.kind === 'pending_callback') {
+                  return (
+                    <div className="flex items-center justify-between pt-1 pb-0.5 text-[11px] text-amber-800">
+                      <span>M-Pesa Receipt:</span>
+                      <span className="font-mono italic bg-amber-100/80 px-2 py-0.5 rounded border border-amber-200">
+                        Receipt pending
+                      </span>
+                    </div>
+                  );
+                }
+                return null;
+              })()}
               <p className="text-[11px] text-emerald-800 leading-relaxed">
                 {receiptResult.paymentMethod === 'loyalty_points'
                   ? 'This rental pass was 100% settled using your PedalPoints balance. Enjoy your ride history and rewards!'

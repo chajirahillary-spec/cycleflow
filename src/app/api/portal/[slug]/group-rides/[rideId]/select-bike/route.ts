@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { checkBikeAvailabilityConflict } from '@/lib/conflictEngine';
+import { prepareCustomerResolutionInTx, commitCustomerResolutionInTx } from '@/lib/customerResolver';
 
 type RouteContext = { params: Promise<{ slug: string; rideId: string }> };
 
@@ -119,16 +120,25 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
 
     await adminDb.runTransaction(async (transaction) => {
       // Atomic double-booking check inside transaction for the same group ride
-      const conflictMemberSnap = await transaction.get(
-        adminDb!.collection('groupRideMembers')
-          .where('groupRideId', '==', rideId)
-          .where('selectedBikeId', '==', bikeId)
-          .where('status', '==', 'ACTIVE')
-      );
+      const [conflictMemberSnap, customerCandidate] = await Promise.all([
+        transaction.get(
+          adminDb!.collection('groupRideMembers')
+            .where('groupRideId', '==', rideId)
+            .where('selectedBikeId', '==', bikeId)
+            .where('status', '==', 'ACTIVE')
+        ),
+        prepareCustomerResolutionInTx(transaction, businessId, cleanPhone),
+      ]);
       const isClaimedByOther = conflictMemberSnap.docs.some((d) => d.id !== memberId);
       if (isClaimedByOther) {
         throw new Error('This bicycle was just chosen by another rider in this group ride. Please choose a different bike.');
       }
+
+      const resolvedCustomer = commitCustomerResolutionInTx(transaction, customerCandidate, {
+        businessId,
+        phone: cleanPhone,
+        name: customerName || memberSnap.data()?.customerName || 'Group Rider',
+      });
 
       // Create Linked Group Ride Booking Record
       transaction.set(bookingRef, {
@@ -138,9 +148,10 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
         bookingType: 'GROUP_RIDE',
         groupRideId: rideId,
         groupRideTitle: rideData.title,
-        customerId: memberSnap.data()?.customerId || cleanPhone,
+        customerId: resolvedCustomer.customerId,
         customerName: customerName || memberSnap.data()?.customerName || 'Group Rider',
-        customerPhone: cleanPhone,
+        customerPhone: resolvedCustomer.localPhone || cleanPhone,
+        canonicalCustomerPhone: resolvedCustomer.canonicalPhone || null,
         bikeId,
         bikeCode: bikeData.bikeCode,
         bikeName: bikeData.name,
@@ -168,6 +179,7 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
 
       // Update Member Record with Selected Bike & Booking Reference
       transaction.update(memberRef, {
+        customerId: resolvedCustomer.customerId,
         selectedBikeId: bikeId,
         selectedBikeCode: bikeData.bikeCode,
         selectedBikeName: bikeData.name,

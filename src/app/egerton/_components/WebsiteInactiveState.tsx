@@ -1,9 +1,11 @@
 'use client';
 
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { Bike, ArrowRight, Eye, Calendar, MapPin, Sparkles, ShieldCheck } from 'lucide-react';
 import { PublicWebsiteSettings } from '@/lib/cms/types';
+import { useEgertonPageCms } from '@/context/EgertonCmsContext';
+import BrandCrest from './BrandCrest';
 
 interface WebsiteInactiveStateProps {
   settings: PublicWebsiteSettings;
@@ -14,6 +16,18 @@ export default function WebsiteInactiveState({
   settings,
   onBypassPreview,
 }: WebsiteInactiveStateProps) {
+  const { content: settingsContent } = useEgertonPageCms('settings');
+  const [logoLoadFailed, setLogoLoadFailed] = useState(false);
+
+  const crestSrc =
+    settingsContent.alternateLogoUrl ||
+    settingsContent.primaryLogoUrl ||
+    '';
+
+  useEffect(() => {
+    setLogoLoadFailed(false);
+  }, [crestSrc]);
+
   return (
     <div className="min-h-screen bg-[#174D3A] text-white flex flex-col justify-between selection:bg-[#F47A20] selection:text-white relative overflow-hidden font-sans">
       {/* Subtle Background Glows */}
@@ -23,12 +37,17 @@ export default function WebsiteInactiveState({
       {/* Top Header */}
       <header className="relative z-10 max-w-6xl mx-auto w-full px-6 py-8 flex items-center justify-between border-b border-white/10">
         <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-full bg-[#F47A20] flex items-center justify-center shadow-lg shadow-[#F47A20]/30 p-1.5">
-            <img
-              src="https://lh3.googleusercontent.com/aida/AEtjO1WDVwsQ-rlw9VbUQgXEisthrhImm1ebiJD1uuFe0m6d7HREeR7xcI3OG0JBeHLLq7Kw4HU6OLLwwwEt-FmBCT-XAb3gXXPDf_VOYKLLU43B29s7JJIoeCOA4oAjSTVD7W3pnXgnBrcqynjKW3c7-aQR1RuXnMiWQoynOhFLv6kJ_MlTaWY6ZemoMnDVH-vZtSCNUGqjyBqoR3P-EC2JRZYnreuoRx16kaTRKOwTGx0t2yeq4hsj390Z"
-              alt="Logo"
-              className="w-full h-full object-contain"
-            />
+          <div className="w-10 h-10 rounded-full bg-[#F47A20] flex items-center justify-center shadow-lg shadow-[#F47A20]/30 p-1.5 overflow-hidden">
+            {crestSrc && !logoLoadFailed ? (
+              <img
+                src={crestSrc}
+                alt="Egerton Campus Cruisers Logo"
+                className="w-full h-full object-contain"
+                onError={() => setLogoLoadFailed(true)}
+              />
+            ) : (
+              <BrandCrest variant="light" title="Egerton Campus Cruisers Crest" />
+            )}
           </div>
           <div>
             <div className="font-bold text-base tracking-tight text-white flex items-center gap-2">

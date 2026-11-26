@@ -4,6 +4,10 @@ import { useState, useEffect, useMemo, useRef } from 'react';
 import { collection, getDocs, query, where, Timestamp, limit } from 'firebase/firestore';
 import { db } from '@/lib/firebase/client';
 import { Booking, Bike, MaintenanceRecord, POSSale, Expense } from '@/lib/types';
+import {
+  getBookingPaidCashAmount,
+  isPosSaleDoubleCountedWithBookingDrinks,
+} from '@/lib/metrics/definitions';
 import AdminGuard from '@/components/layout/AdminGuard';
 import SidebarLayout from '@/components/layout/SidebarLayout';
 import { 
@@ -607,12 +611,12 @@ export default function AnalyticsPage() {
       }
 
       currentBookings.forEach((b) => {
-        if (b.bookingStatus === 'COMPLETED') {
+        if (b.bookingStatus === 'COMPLETED' && b.paymentStatus === 'PAID') {
           const retTime = b.actualReturnAt?.toDate ? b.actualReturnAt.toDate() : b.scheduledStartAt?.toDate?.();
           if (retTime) {
             const hr = retTime.getHours();
             if (hoursMap[hr]) {
-              hoursMap[hr].revenue += b.totalFare || b.amountPaid || 0;
+              hoursMap[hr].revenue += getBookingPaidCashAmount(b);
             }
           }
         }
@@ -626,7 +630,7 @@ export default function AnalyticsPage() {
       });
 
       currentPosSales.forEach((s) => {
-        if (s.isInternal || s.saleType === 'internal_maintenance') return;
+        if (s.isInternal || s.saleType === 'internal_maintenance' || s.paymentStatus !== 'PAID' || isPosSaleDoubleCountedWithBookingDrinks(s)) return;
         const dt = s.createdAt?.toDate ? s.createdAt.toDate() : null;
         if (dt) {
           const hr = dt.getHours();
@@ -650,12 +654,12 @@ export default function AnalyticsPage() {
       });
 
       currentBookings.forEach((b) => {
-        if (b.bookingStatus === 'COMPLETED') {
+        if (b.bookingStatus === 'COMPLETED' && b.paymentStatus === 'PAID') {
           const ret = b.actualReturnAt?.toDate ? b.actualReturnAt.toDate() : b.scheduledStartAt?.toDate?.();
           if (ret) {
             const k = format(ret, 'yyyy-MM');
             if (trendsMap[k]) {
-              trendsMap[k].revenue += b.totalFare || b.amountPaid || 0;
+              trendsMap[k].revenue += getBookingPaidCashAmount(b);
             }
           }
         }
@@ -669,7 +673,7 @@ export default function AnalyticsPage() {
       });
 
       currentPosSales.forEach((s) => {
-        if (s.isInternal || s.saleType === 'internal_maintenance') return;
+        if (s.isInternal || s.saleType === 'internal_maintenance' || s.paymentStatus !== 'PAID' || isPosSaleDoubleCountedWithBookingDrinks(s)) return;
         const dt = s.createdAt?.toDate ? s.createdAt.toDate() : null;
         if (dt) {
           const k = format(dt, 'yyyy-MM');
@@ -696,12 +700,12 @@ export default function AnalyticsPage() {
     });
 
     currentBookings.forEach((b) => {
-      if (b.bookingStatus === 'COMPLETED') {
+      if (b.bookingStatus === 'COMPLETED' && b.paymentStatus === 'PAID') {
         const ret = b.actualReturnAt?.toDate ? b.actualReturnAt.toDate() : b.scheduledStartAt?.toDate?.();
         if (ret) {
           const k = format(ret, 'yyyy-MM-dd');
           if (trendsMap[k]) {
-            trendsMap[k].revenue += b.totalFare || b.amountPaid || 0;
+            trendsMap[k].revenue += getBookingPaidCashAmount(b);
           }
         }
       }
@@ -715,7 +719,7 @@ export default function AnalyticsPage() {
     });
 
     currentPosSales.forEach((s) => {
-      if (s.isInternal || s.saleType === 'internal_maintenance') return;
+      if (s.isInternal || s.saleType === 'internal_maintenance' || s.paymentStatus !== 'PAID' || isPosSaleDoubleCountedWithBookingDrinks(s)) return;
       const dt = s.createdAt?.toDate ? s.createdAt.toDate() : null;
       if (dt) {
         const k = format(dt, 'yyyy-MM-dd');
@@ -780,9 +784,9 @@ export default function AnalyticsPage() {
     ];
 
     currentBookings.forEach((b) => {
-      if (b.bookingStatus === 'COMPLETED' && b.actualStartAt && b.actualReturnAt) {
+      if (b.bookingStatus === 'COMPLETED' && b.paymentStatus === 'PAID' && b.actualStartAt && b.actualReturnAt) {
         const diffMin = (b.actualReturnAt.toDate().getTime() - b.actualStartAt.toDate().getTime()) / 60000;
-        const fare = b.totalFare || b.amountPaid || 0;
+        const fare = getBookingPaidCashAmount(b);
         const bucket = buckets.find(bk => diffMin >= bk.min && diffMin < bk.max);
         if (bucket) {
           bucket.count += 1;
@@ -807,7 +811,7 @@ export default function AnalyticsPage() {
       const start = b.scheduledStartAt?.toDate ? b.scheduledStartAt.toDate() : null;
       if (!start) return;
       const hr = start.getHours();
-      const fare = b.totalFare || b.amountPaid || 0;
+      const fare = b.paymentStatus === 'PAID' ? getBookingPaidCashAmount(b) : 0;
 
       let dp = dayparts.find(d => {
         if (d.startHour < d.endHour) return hr >= d.startHour && hr < d.endHour;
@@ -815,7 +819,7 @@ export default function AnalyticsPage() {
       });
       if (dp) {
         dp.rentals += 1;
-        if (b.bookingStatus === 'COMPLETED') dp.revenue += fare;
+        if (b.bookingStatus === 'COMPLETED' && b.paymentStatus === 'PAID') dp.revenue += fare;
       }
     });
 
@@ -844,8 +848,8 @@ export default function AnalyticsPage() {
     currentBookings.forEach(b => {
       if (b.bikeId) {
         periodBikeRentalsMap[b.bikeId] = (periodBikeRentalsMap[b.bikeId] || 0) + 1;
-        if (b.bookingStatus === 'COMPLETED') {
-          periodBikeRevenueMap[b.bikeId] = (periodBikeRevenueMap[b.bikeId] || 0) + (b.totalFare || b.amountPaid || 0);
+        if (b.bookingStatus === 'COMPLETED' && b.paymentStatus === 'PAID') {
+          periodBikeRevenueMap[b.bikeId] = (periodBikeRevenueMap[b.bikeId] || 0) + getBookingPaidCashAmount(b);
         }
       }
     });
@@ -903,11 +907,11 @@ export default function AnalyticsPage() {
     };
   }, [assetYieldData]);
 
-  // Current Period Financials
-  const completedBookings = currentBookings.filter(b => b.bookingStatus === 'COMPLETED');
-  const rentalRevenue = completedBookings.reduce((sum, b) => sum + (b.totalFare || b.amountPaid || 0), 0);
+  // Current Period Financials (strictly count verified PAID monetary collections, never double-counting booking drinks)
+  const completedBookings = currentBookings.filter(b => b.bookingStatus === 'COMPLETED' && b.paymentStatus === 'PAID');
+  const rentalRevenue = completedBookings.reduce((sum, b) => sum + getBookingPaidCashAmount(b), 0);
   const posRevenue = currentPosSales
-    .filter(s => !s.isInternal && s.saleType !== 'internal_maintenance')
+    .filter(s => !s.isInternal && s.saleType !== 'internal_maintenance' && s.paymentStatus === 'PAID' && !isPosSaleDoubleCountedWithBookingDrinks(s))
     .reduce((sum, s) => sum + (Number(s.totalAmount) || 0), 0);
   const totalRevenue = rentalRevenue + posRevenue;
 
@@ -928,10 +932,10 @@ export default function AnalyticsPage() {
     : 0;
 
   // Prior Period Comparison (Velocity)
-  const priorCompletedBookings = priorBookings.filter(b => b.bookingStatus === 'COMPLETED');
-  const priorRentalRevenue = priorCompletedBookings.reduce((sum, b) => sum + (b.totalFare || b.amountPaid || 0), 0);
+  const priorCompletedBookings = priorBookings.filter(b => b.bookingStatus === 'COMPLETED' && b.paymentStatus === 'PAID');
+  const priorRentalRevenue = priorCompletedBookings.reduce((sum, b) => sum + getBookingPaidCashAmount(b), 0);
   const priorPosRevenue = priorPosSales
-    .filter(s => !s.isInternal && s.saleType !== 'internal_maintenance')
+    .filter(s => !s.isInternal && s.saleType !== 'internal_maintenance' && s.paymentStatus === 'PAID' && !isPosSaleDoubleCountedWithBookingDrinks(s))
     .reduce((sum, s) => sum + (Number(s.totalAmount) || 0), 0);
   const priorTotalRevenue = priorRentalRevenue + priorPosRevenue;
 

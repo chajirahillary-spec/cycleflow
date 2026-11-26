@@ -1,22 +1,29 @@
+import { timingSafeEqual } from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import { expireOverdueReservations } from '@/lib/reservationExpiration';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
+import { reconcilePendingMpesaReceipts } from '@/lib/mpesa/reconcile';
+
+function constantTimeMatch(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
 
 function isCronAuthorized(req: NextRequest): boolean {
   const cronSecret = process.env.CRON_SECRET;
+  if (!cronSecret) return false;
+
   const authHeader = req.headers.get('Authorization');
   const customHeader = req.headers.get('x-cron-secret');
+  const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
 
-  if (cronSecret) {
-    if (customHeader === cronSecret) return true;
-    if (authHeader === `Bearer ${cronSecret}`) return true;
-  }
-  if (req.headers.get('x-appengine-cron') === 'true') return true;
-
-  return false;
+  return constantTimeMatch(customHeader, cronSecret) || constantTimeMatch(bearerToken, cronSecret);
 }
 
 export async function GET(req: NextRequest) {
@@ -165,11 +172,17 @@ export async function GET(req: NextRequest) {
     const expiryRun = await expireOverdueReservations();
     const expiredReservationsCount = expiryRun.expiredCount;
 
+    // 5. Reconcile any settled M-Pesa transactions still missing a Safaricom receipt number
+    const mpesaReconciliation = await reconcilePendingMpesaReceipts().catch((err) => ({
+      error: err?.message || 'reconcile failed',
+    }));
+
     return NextResponse.json({
       success: true,
       createdAlertsCount,
       expiredReservationsCount,
       expiredDetails: expiryRun.results.filter(r => r.status === 'EXPIRED'),
+      mpesaReconciliation,
     });
   } catch (error: any) {
     console.error('Alarms route error:', error);

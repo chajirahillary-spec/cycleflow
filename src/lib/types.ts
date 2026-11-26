@@ -58,6 +58,13 @@ export interface BusinessEnabledModules {
   expenseTracking?: boolean;
   websiteCms?: boolean;
   mpesaStkPush?: boolean;
+  groupCheckout?: boolean;
+}
+
+/** Owner-tunable limits for Group Check-Out (the feature itself is enabled by the Super-Admin). */
+export interface BusinessGroupCheckoutSettings {
+  maxBikes: number; // max bikes per group (default 10)
+  minCollateralItems: number; // extra items required in addition to the leader's ID document (default 1)
 }
 
 export interface BusinessSettings {
@@ -67,6 +74,7 @@ export interface BusinessSettings {
   portal?: BusinessPortalSettings;
   notifications: BusinessNotificationSettings;
   modules?: BusinessEnabledModules;
+  groupCheckout?: BusinessGroupCheckoutSettings;
   rolePermissions?: Partial<Record<BusinessRole, string[]>>;
   updatedAt?: Timestamp;
 }
@@ -81,6 +89,7 @@ export interface Business {
   portalEnabled?: boolean; // Super-Admin authorized toggle for public customer portal
   cmsApproved?: boolean; // Super-Admin authorized toggle for Website & CMS access
   mpesaEnabled?: boolean; // Super-Admin authorized toggle for M-Pesa Daraja STK Push
+  groupCheckoutEnabled?: boolean; // Super-Admin authorized toggle for leader-liable Group Check-Out
   phone: string;
   email: string;
   location: string;
@@ -170,7 +179,10 @@ export type BookingStatus =
 
 export type PaymentStatus =
   | 'PENDING'
-  | 'PAID';
+  | 'PARTIAL'
+  | 'PAID'
+  | 'REFUNDED'
+  | 'FAILED';
 
 export type PaymentMethod =
   | 'cash'
@@ -240,6 +252,18 @@ export interface Bike {
   updatedAt: Timestamp;
 }
 
+export interface PaymentContribution {
+  id?: string;
+  method?: string;
+  amount: number;
+  reference?: string;
+  receiptPending?: boolean;
+  payerName?: string;
+  payerPhoneMasked?: string;
+  isThirdParty?: boolean;
+  paidAt?: Timestamp;
+}
+
 export interface Booking {
   id: string; // Firestore document ID
   businessId: string; // Tenant identifier
@@ -262,16 +286,33 @@ export interface Booking {
   bookingStatus: BookingStatus;
   paymentStatus: PaymentStatus;
   paymentMethod?: PaymentMethod;
+  secondaryPaymentMethod?: PaymentMethod | string | null;
+  secondaryReturnMethod?: PaymentMethod | string | null;
   paymentReference?: string | null;
   transactionCode?: string | null;
   mpesaReceiptNumber?: string | null;
+  mpesaReceiptPending?: boolean | null;
+  mpesaPaymentStatus?: 'pending' | 'confirmed' | 'failed' | string | null;
   mpesaCheckoutRequestId?: string | null;
   mpesaPendingCheckoutId?: string | null;
   mpesaPromptPhone?: string | null;
+  paymentContributions?: PaymentContribution[] | null;
   loyaltyPointsRedeemed?: number;
   loyaltyDiscountAmount?: number;
   amountExpected: number;
   amountPaid: number;
+  grossFare?: number | null;
+  netCollectibleAmount?: number | null;
+  paidCashAmount?: number;
+  cashAmountPaid?: number;
+  outstandingBalance?: number;
+  rentalStatsCounted?: boolean;
+  totalRentalsIncremented?: boolean;
+  receiptIds?: string[];
+  latestReceiptId?: string | null;
+  latestReceiptNumber?: string | null;
+  canonicalCustomerPhone?: string | null;
+  pendingGroupBonusPoints?: number | null;
   hourlyRate: number;
   dailyRate: number;
   rentalType?: 'hourly' | 'daily';
@@ -312,6 +353,11 @@ export interface Booking {
   bookingType?: string | null;
   groupRideId?: string | null;
   groupRideTitle?: string | null;
+  // Group Check-Out (leader-liable multi-bike dispatch)
+  groupCheckoutId?: string | null;
+  groupCheckoutCode?: string | null;
+  isGroupBooking?: boolean;
+  groupLeaderName?: string | null;
   createdAt: Timestamp;
   updatedAt: Timestamp;
   confirmedAt: Timestamp | null;
@@ -326,13 +372,30 @@ export interface BookingAttachedDrink {
   total: number;
 }
 
+export interface CustomerStats {
+  totalBookings: number;
+  completedBookings: number;
+  cancelledBookings: number;
+  activeBookings: number;
+  totalRentals: number;
+  totalPaidAmount: number;
+  outstandingBalance: number;
+  totalPointsEarned: number;
+  totalPointsRedeemed: number;
+  totalPointsReversed: number;
+  availablePoints: number;
+}
+
 export interface Customer {
   id: string;
   businessId: string; // Tenant identifier
   name: string;
   phone: string;
+  canonicalPhone?: string | null;
   email: string | null;
   registrationNumber?: string | null; // Student/University Registration Number
+  status?: 'ACTIVE' | 'ARCHIVED';
+  mergedIntoCustomerId?: string | null;
   totalRentals: number;
   totalSpent: number;
   totalMinutesRidden?: number;
@@ -345,6 +408,7 @@ export interface Customer {
   loyaltyRedemptionCostKES?: number;  // Total KES cost of all redeemed rewards for this customer
   loyaltyNetProfitKES?: number;       // Platform net profit from this customer (totalSpent - redemptionCost)
   walletBalance?: number;         // Digital wallet balance (KES)
+  stats?: CustomerStats;
   createdAt: Timestamp;
   updatedAt: Timestamp;
 }
@@ -383,8 +447,11 @@ export type LoyaltyTransactionType =
   | 'REDEEM'
   | 'BONUS'
   | 'ADJUSTMENT'
+  | 'MANUAL_ADJUSTMENT'
+  | 'PENALTY'
   | 'EXPIRATION'
-  | 'REFUND';
+  | 'REFUND'
+  | 'REFUND_REVERSAL';
 
 export interface LoyaltyTransaction {
   id: string;
@@ -395,7 +462,9 @@ export interface LoyaltyTransaction {
   points: number; // positive for EARN/BONUS, negative for REDEEM
   source: string; // e.g. 'completed_ride', 'free_ride_reward_1hr', 'full_day_bonus'
   rideId?: string;
+  bookingId?: string;
   bookingCode?: string;
+  paymentId?: string;
   idempotencyKey?: string;
   description: string;
   balanceBefore: number;
@@ -447,14 +516,65 @@ export interface Payment {
   businessId: string;
   bookingId: string;
   bookingCode?: string;
+  posSaleId?: string;
+  saleCode?: string;
   customerId?: string;
   customerName?: string;
+  customerPhone?: string | null;
   amount: number;
+  cashAmount?: number;
+  discountSettled?: number;
   currency: string;
   method: PaymentMethod;
-  status: 'pending' | 'paid' | 'failed' | 'refunded';
+  status: 'pending' | 'paid' | 'COMPLETED' | 'failed' | 'refunded' | 'PARTIAL_REFUND';
   reference?: string;
+  transactionCode?: string | null;
+  mpesaReceiptNumber?: string | null;
+  mpesaCheckoutRequestId?: string | null;
+  receiptId?: string | null;
+  receiptNumber?: string | null;
+  refundedAmount?: number;
+  refundReceiptId?: string | null;
+  refundedAt?: Timestamp | null;
   recordedBy?: string;
+  createdAt: Timestamp;
+}
+
+export interface Receipt {
+  id: string;
+  receiptNumber: string; // RCP-{CODE_PREFIX}-{YYYYMM}-{SEQ:06d}
+  businessId: string;
+  paymentId: string;
+  bookingId?: string | null;
+  bookingCode?: string | null;
+  posSaleId?: string | null;
+  saleCode?: string | null;
+  customerId?: string | null;
+  customerName?: string | null;
+  customerPhone?: string | null;
+  method: PaymentMethod | string;
+  amount: number;
+  discountSettled?: number;
+  currency: string;
+  mpesaReceiptNumber?: string | null;
+  mpesaCheckoutRequestId?: string | null;
+  recordedBy: string;
+  status: 'ISSUED' | 'VOIDED' | 'REFUNDED';
+  refundedReceiptId?: string | null;
+  notes?: string | null;
+  issuedAt: Timestamp;
+  createdAt: Timestamp;
+}
+
+export interface ReconciliationRun {
+  id: string;
+  businessId?: string | null;
+  mode: 'dry_run' | 'apply';
+  scope: string;
+  triggeredBy: string;
+  summary: Record<string, number>;
+  itemsCount: number;
+  appliedCount: number;
   createdAt: Timestamp;
 }
 
@@ -542,13 +662,17 @@ export interface POSSale {
   discount: number;
   totalAmount: number;
   paymentMethod: PaymentMethod;
+  secondaryPaymentMethod?: PaymentMethod | string | null;
   paymentStatus: PaymentStatus;
   paymentReference?: string | null;
   transactionCode?: string | null;
   mpesaReceiptNumber?: string | null;
+  mpesaReceiptPending?: boolean | null;
   mpesaCheckoutRequestId?: string | null;
   mpesaPendingCheckoutId?: string | null;
   mpesaPromptPhone?: string | null;
+  paymentConfirmedAt?: Timestamp | null;
+  paymentContributions?: PaymentContribution[] | null;
   loyaltyPointsRedeemed?: number;
   loyaltyDiscountAmount?: number;
   notes?: string;
@@ -818,3 +942,72 @@ export interface SafetyGuidelinesDoc {
 }
 
 
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Group Check-Out (leader-liable multi-bike dispatch with collateral)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type GroupCheckoutStatus = 'ACTIVE' | 'CLOSED';
+
+export interface GroupCheckoutCollateralItem {
+  description: string;
+  tag?: string | null; // shelf / bag tag number at the station
+}
+
+export interface GroupCheckoutCollateral {
+  idType: string; // e.g. 'National ID', 'Passport', 'Student ID'
+  idNumber: string;
+  items: GroupCheckoutCollateralItem[];
+  heldBy: string;
+  heldByEmail?: string | null;
+  heldAt: Timestamp | null;
+  releasedAt?: Timestamp | null;
+  releasedBy?: string | null;
+  releasedByEmail?: string | null;
+  releaseNotes?: string | null;
+}
+
+export interface GroupCheckoutReturnEntry {
+  bookingId: string;
+  bikeId: string;
+  bikeCode: string;
+  outcome: 'RETURNED' | 'LOST';
+  condition?: string | null;
+  at: Timestamp | null;
+  verifiedBy: string;
+}
+
+export interface GroupCheckout {
+  id: string;
+  businessId: string;
+  groupCode: string; // e.g. GC-SP-0001
+  status: GroupCheckoutStatus;
+  leader: {
+    customerId: string;
+    name: string;
+    phone: string;
+    registrationNumber?: string | null;
+  };
+  bikeIds: string[];
+  bookingIds: string[];
+  bikeCount: number;
+  declaredHeadcount: number;
+  startedAt: Timestamp;
+  riskAcknowledged: {
+    by: string;
+    byEmail?: string | null;
+    at: Timestamp | null;
+    version: number;
+  };
+  collateral: GroupCheckoutCollateral;
+  returns: GroupCheckoutReturnEntry[];
+  returnedCount: number;
+  lostCount: number;
+  leaderPresentConfirmedBy?: string | null;
+  leaderPresentConfirmedAt?: Timestamp | null;
+  leaderPresentHeadcount?: number | null;
+  notes?: string;
+  createdBy: string;
+  createdAt: Timestamp;
+  updatedAt: Timestamp;
+}

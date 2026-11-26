@@ -1,26 +1,19 @@
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue } from 'firebase-admin/firestore';
+import {
+  computeRidePoints,
+  MAX_RIDE_POINTS,
+  DAILY_RIDE_POINTS,
+  HOURLY_POINTS_RATE,
+} from './loyaltyMeter';
 
-/**
- * Canonical loyalty points constants — single source of truth.
- * MAX_RIDE_POINTS is the hard cap for any single ride (daily or hourly).
- * A daily ride always earns exactly DAILY_RIDE_POINTS (60).
- * An hourly ride earns HOURLY_POINTS_RATE per completed hour, capped at MAX_RIDE_POINTS.
- */
-export const MAX_RIDE_POINTS = 60;
-export const DAILY_RIDE_POINTS = 60;
-export const HOURLY_POINTS_RATE = 10;
+export { MAX_RIDE_POINTS, DAILY_RIDE_POINTS, HOURLY_POINTS_RATE };
 export const POINTS_PER_MINUTE = HOURLY_POINTS_RATE / 60; // 10 / 60 = 1/6
 
 /**
- * Calculates loyalty points earned for a completed ride.
- * Business Rules:
- * - Daily rental: flat constant 60 points (DAILY_RIDE_POINTS)
- * - Minimum qualifying ride: At least 5 minutes duration and at least KES 10 paid (avoids test dispatches & instant cancels).
- * - Paid-Hours Capping: Points are earned for actual paid/billable time, NOT unbilled or overdue/forgotten return hours!
- *   If a customer paid for 1 hour (KES 50) but return was clicked 6 hours later, points are capped to the paid duration (10 pts).
- * - Hourly Rate = 10 pts per 60 mins (1 pt per 6 mins).
- * - Maximum cap per ride session = 60 points.
+ * Calculates loyalty points earned for a completed and paid ride.
+ * Delegates directly to `computeRidePoints` in `loyaltyMeter.ts` so client preview
+ * and server awarding are 100% consistent.
  */
 export function calculateRideLoyaltyPoints(params: {
   durationMinutes: number;
@@ -32,44 +25,7 @@ export function calculateRideLoyaltyPoints(params: {
   totalFare?: number | null;
   hourlyRate?: number | null;
 }): number {
-  const { durationMinutes, rentalType, isDaily, amountPaid, totalFare, hourlyRate } = params;
-  const isDailyRental = isDaily === true || rentalType === 'daily';
-
-  // Check paid amount if available: if paid fare is negligible or unpaid (e.g. <= 5 KES), no points
-  const effectivePaid = amountPaid ?? totalFare;
-  if (effectivePaid !== undefined && effectivePaid !== null && effectivePaid <= 5) {
-    return 0;
-  }
-
-  const dailyPoints = params.dailyRatePoints ?? DAILY_RIDE_POINTS;
-  if (isDailyRental) {
-    return dailyPoints;
-  }
-
-  const mins = Math.max(0, Math.round(durationMinutes || 0));
-  // Filter out quick test cancellations and negligible rides (< 5 mins)
-  if (mins < 5) return 0;
-
-  // Paid duration capping: Prevent forgotten return clicks (e.g. 350 mins on a 1-hour KES 50 ride)
-  let effectiveMins = mins;
-  const rate = hourlyRate || 50; // standard 50 KES/hr
-  if (effectivePaid && effectivePaid > 0 && rate > 0) {
-    // Maximum paid minutes with a 15-minute buffer
-    const maxPaidMins = Math.round((effectivePaid / rate) * 60) + 15;
-    if (mins > maxPaidMins) {
-      effectiveMins = maxPaidMins;
-    }
-  }
-
-  const hourlyPts = params.hourlyRatePoints ?? HOURLY_POINTS_RATE;
-  // Per-minute points: (effectiveMins / 60) * hourlyPts = effectiveMins * (hourlyPts / 60)
-  const rawPoints = Math.round((effectiveMins / 60) * hourlyPts);
-
-  // Guarantee at least 1 point for a qualifying ride (>= 5 mins)
-  const awarded = Math.max(1, rawPoints);
-
-  // Capped at MAX_RIDE_POINTS (60 points)
-  return Math.min(MAX_RIDE_POINTS, awarded);
+  return computeRidePoints(params);
 }
 
 export interface LoyaltyRule {

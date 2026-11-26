@@ -3,6 +3,12 @@ import path from "path";
 
 const nextConfig: NextConfig = {
   outputFileTracingRoot: process.cwd(),
+  images: {
+    remotePatterns: [
+      { protocol: 'https', hostname: 'firebasestorage.googleapis.com' },
+      { protocol: 'https', hostname: 'storage.googleapis.com' },
+    ],
+  },
   experimental: {
     optimizePackageImports: ['lucide-react', 'recharts', 'date-fns'],
     cpus: 2,

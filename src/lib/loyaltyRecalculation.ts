@@ -3,6 +3,7 @@ import { FieldValue } from 'firebase-admin/firestore';
 import { calculateRideLoyaltyPoints, calculateTier, getLoyaltyConfig } from '@/lib/loyaltyEngine';
 import { calculateGroupRidePoints } from '@/lib/groupRides';
 import { normalizeKenyanPhone, generatePhoneLookupKeys } from '@/lib/phoneUtils';
+import { getBookingPaidCashAmount } from '@/lib/metrics/definitions';
 
 export interface RecalculationOptions {
   businessId?: string; // Tenant businessId or 'ALL'
@@ -219,6 +220,7 @@ export async function recalculatePlatformLoyaltyPoints(
     ridePoints: number;
     groupRidesCount: number;
     groupRidePoints: number;
+    bonusAndAdjustmentPoints: number;
     redeemedPoints: number;
     penaltyPoints: number;
     totalSpent: number;
@@ -233,6 +235,7 @@ export async function recalculatePlatformLoyaltyPoints(
       ridePoints: 0,
       groupRidesCount: 0,
       groupRidePoints: 0,
+      bonusAndAdjustmentPoints: 0,
       redeemedPoints: 0,
       penaltyPoints: 0,
       totalSpent: 0,
@@ -298,6 +301,8 @@ export async function recalculatePlatformLoyaltyPoints(
     const acc = customerStats.get(matched.docId);
     if (!acc) continue;
 
+    const isPaid = b.paymentStatus === 'PAID';
+
     // Calculate duration in minutes
     let durationMinutes = b.durationMinutes;
     if (typeof durationMinutes !== 'number' || isNaN(durationMinutes) || durationMinutes <= 0) {
@@ -313,29 +318,34 @@ export async function recalculatePlatformLoyaltyPoints(
     const roundedMins = Math.round(durationMinutes);
     const isDaily = b.rentalType === 'daily' || b.isDaily === true;
     const rules = await getBizConfig(b.businessId || matched.businessId);
+    const paidCash = isPaid ? getBookingPaidCashAmount(b) : 0;
 
-    // Calculate points using canonical rule engine (with paid-hours capping & minimum threshold)
-    const pointsDue = calculateRideLoyaltyPoints({
-      durationMinutes: roundedMins,
-      rentalType: b.rentalType,
-      isDaily,
-      hourlyRatePoints: rules.hourlyPts,
-      dailyRatePoints: rules.dailyPts,
-      amountPaid: b.amountPaid,
-      totalFare: b.totalFare,
-      hourlyRate: b.hourlyRate,
-    });
+    // Only PAID rides earn loyalty points or contribute to verified spend
+    const pointsDue = !isPaid
+      ? 0
+      : b.isGroupBooking
+      ? 0
+      : calculateRideLoyaltyPoints({
+          durationMinutes: roundedMins,
+          rentalType: b.rentalType,
+          isDaily,
+          hourlyRatePoints: rules.hourlyPts,
+          dailyRatePoints: rules.dailyPts,
+          amountPaid: paidCash + (Number(b.loyaltyDiscountAmount) || 0),
+          totalFare: b.totalFare,
+          hourlyRate: b.hourlyRate,
+        });
 
-    const effectiveFare = Number(b.amountPaid ?? b.totalFare ?? 0) || 0;
+    if (isPaid) {
+      acc.totalSpent = Number((acc.totalSpent + paidCash).toFixed(2));
+      acc.totalMinutesRidden += roundedMins;
+    }
 
     if (pointsDue > 0) {
       acc.qualifyingRidesCount++;
       acc.ridePoints += pointsDue;
-      acc.totalSpent += effectiveFare;
-      acc.totalMinutesRidden += roundedMins;
       totalQualifyingBookings++;
 
-      // Sync booking document if points or customerId differ
       if (b.loyaltyPointsEarned !== pointsDue || b.customerId !== matched.docId) {
         acc.bookingsToUpdate.push({
           ref: bDoc.ref,
@@ -343,15 +353,15 @@ export async function recalculatePlatformLoyaltyPoints(
           customerId: matched.docId,
         });
       }
-    } else {
-      // If it was a non-qualifying ride (e.g. < 5 mins test dispatch) but had points set, clear it
-      if (b.loyaltyPointsEarned && b.loyaltyPointsEarned > 0) {
-        acc.bookingsToUpdate.push({
-          ref: bDoc.ref,
-          points: 0,
-          customerId: matched.docId,
-        });
-      }
+    } else if (isPaid && paidCash > 0) {
+      acc.qualifyingRidesCount++;
+    } else if (!isPaid && b.loyaltyPointsEarned && b.loyaltyPointsEarned > 0) {
+      // Clear premature points on unpaid bookings
+      acc.bookingsToUpdate.push({
+        ref: bDoc.ref,
+        points: 0,
+        customerId: matched.docId,
+      });
     }
   }
 
@@ -442,15 +452,14 @@ export async function recalculatePlatformLoyaltyPoints(
     console.warn('Group rides scan warning (proceeding without group rides if collection absent):', groupRideErr);
   }
 
-  // ── Step 7: Scan redemptions & penalties from loyaltyTransactions ─────────────
+  // ── Step 7: Scan ALL loyaltyTransactions (REDEEM, PENALTY, BONUS, MANUAL_ADJUSTMENT, REFUND_REVERSAL, etc.) ─
   try {
     let txDocs: FirebaseFirestore.QueryDocumentSnapshot[] = [];
 
     if (singleCustomer) {
       let byIdTxQ: FirebaseFirestore.Query = adminDb
         .collection('loyaltyTransactions')
-        .where('customerId', '==', singleCustomer.docId)
-        .where('type', 'in', ['REDEEM', 'PENALTY']);
+        .where('customerId', '==', singleCustomer.docId);
       if (!isScopeAll && businessId) {
         byIdTxQ = byIdTxQ.where('businessId', '==', businessId);
       }
@@ -470,17 +479,14 @@ export async function recalculatePlatformLoyaltyPoints(
       const seenTxIds = new Set<string>();
       for (const s of txSnaps) {
         for (const d of s.docs) {
-          const txType = d.data().type;
-          if ((txType === 'REDEEM' || txType === 'PENALTY') && !seenTxIds.has(d.id)) {
+          if (!seenTxIds.has(d.id)) {
             seenTxIds.add(d.id);
             txDocs.push(d);
           }
         }
       }
     } else {
-      let txQuery: FirebaseFirestore.Query = adminDb
-        .collection('loyaltyTransactions')
-        .where('type', 'in', ['REDEEM', 'PENALTY']);
+      let txQuery: FirebaseFirestore.Query = adminDb.collection('loyaltyTransactions');
 
       if (!isScopeAll && businessId) {
         txQuery = txQuery.where('businessId', '==', businessId);
@@ -498,11 +504,26 @@ export async function recalculatePlatformLoyaltyPoints(
       const acc = customerStats.get(matched.docId);
       if (!acc) continue;
 
-      const pts = Math.abs(Number(tx.points) || 0);
-      if (tx.type === 'REDEEM') {
-        acc.redeemedPoints += pts;
-      } else if (tx.type === 'PENALTY') {
-        acc.penaltyPoints += pts;
+      const txType = String(tx.type || '').toUpperCase();
+      const rawPts = Number(tx.points) || 0;
+      const absPts = Math.abs(rawPts);
+
+      if (txType === 'REDEEM' || txType === 'REWARD') {
+        acc.redeemedPoints += absPts;
+      } else if (
+        txType === 'PENALTY' ||
+        txType === 'EXPIRATION' ||
+        txType === 'REFUND' ||
+        txType === 'REFUND_REVERSAL'
+      ) {
+        acc.penaltyPoints += absPts;
+      } else if (txType === 'BONUS' || txType === 'MANUAL_ADJUSTMENT' || txType === 'ADJUSTMENT') {
+        // Preserve manual adjustments, promos, and historical audit credits without wiping them!
+        // Skip system recalculation self-logs (`Platform Audit Recalculation`) so we don't compound diffs.
+        const desc = String(tx.description || '');
+        if (!desc.startsWith('Platform Audit Recalculation:')) {
+          acc.bonusAndAdjustmentPoints += rawPts;
+        }
       }
     }
   } catch (txErr) {
@@ -539,10 +560,16 @@ export async function recalculatePlatformLoyaltyPoints(
     totalCirculatingBefore += oldLoyaltyPoints;
     totalLifetimeBefore += oldLifetimePoints;
 
-    // Authoritative lifetime = eligible completed rides + eligible completed group rides
-    const newLifetimePoints = acc.ridePoints + acc.groupRidePoints;
-    // Usable balance = lifetime - redemptions - penalties (floored at 0)
-    const newLoyaltyPoints = Math.max(0, newLifetimePoints - acc.redeemedPoints - acc.penaltyPoints);
+    // Authoritative lifetime = paid rides + group rides + positive bonuses/manual adjustments
+    const newLifetimePoints = Math.max(
+      0,
+      acc.ridePoints + acc.groupRidePoints + Math.max(0, acc.bonusAndAdjustmentPoints)
+    );
+    // Usable balance = rides + group rides + net bonuses/adjustments - redemptions - penalties/reversals (floored at 0)
+    const newLoyaltyPoints = Math.max(
+      0,
+      acc.ridePoints + acc.groupRidePoints + acc.bonusAndAdjustmentPoints - acc.redeemedPoints - acc.penaltyPoints
+    );
     const newTier = calculateTier(newLifetimePoints);
 
     totalCirculatingAfter += newLoyaltyPoints;

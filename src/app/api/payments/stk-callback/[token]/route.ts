@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { timingSafeEqual } from 'crypto';
-import { getCallbackToken } from '@/lib/mpesa/config';
+import { getCallbackToken, getValidCallbackTokens, matchCallbackToken } from '@/lib/mpesa/config';
 import { applyStkResult, parseCallbackMetadata } from '@/lib/mpesa/settlement';
 import { reportIssue } from '@/lib/diagnostics/server';
 
@@ -12,14 +11,6 @@ type RouteContext = { params: Promise<{ token: string }> };
 // Daraja expects this acknowledgement shape.
 const ACK = { ResultCode: 0, ResultDesc: 'Accepted' };
 
-function tokenMatches(received: string): boolean {
-  const expected = getCallbackToken();
-  if (!expected) return false;
-  const a = Buffer.from(received);
-  const b = Buffer.from(expected);
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
 /**
  * POST /api/payments/stk-callback/[token]
  *
@@ -30,37 +21,54 @@ function tokenMatches(received: string): boolean {
  */
 export async function POST(req: NextRequest, ctx: RouteContext) {
   const { token } = await ctx.params;
-  if (!tokenMatches(token)) {
+
+  let payload: any = null;
+  let validJson = true;
+  try {
+    payload = await req.json();
+  } catch {
+    validJson = false;
+  }
+
+  const checkoutRequestIdHint = payload?.Body?.stkCallback?.CheckoutRequestID
+    ? String(payload.Body.stkCallback.CheckoutRequestID)
+    : undefined;
+
+  let validTokens = await getValidCallbackTokens({ checkoutRequestId: checkoutRequestIdHint });
+  let authorized = matchCallbackToken(token, validTokens);
+  if (!authorized) {
+    // Bypass cache once in case the token was rotated or freshly provisioned in Firestore.
+    validTokens = await getValidCallbackTokens({
+      checkoutRequestId: checkoutRequestIdHint,
+      forceRefresh: true,
+    });
+    authorized = matchCallbackToken(token, validTokens);
+  }
+
+  if (!authorized) {
     // Random scanners hit this path too. Only treat it as an incident when the body really looks
     // like a Daraja callback — that means Safaricom is being rejected (token/config mismatch) and
     // no payment will ever settle through the callback.
-    try {
-      const probe = await req.json();
-      const probeCb = probe?.Body?.stkCallback;
-      if (probeCb?.CheckoutRequestID) {
-        await reportIssue({
-          req,
-          area: 'mpesa',
-          routeKey: 'payments.stk-callback',
-          code: 'MPESA_CALLBACK_TOKEN_MISMATCH',
-          severity: 'P0',
-          message: getCallbackToken()
-            ? 'A Daraja-shaped callback was rejected: the callback URL token does not match MPESA_CALLBACK_TOKEN. Check MPESA_CALLBACK_BASE_URL / token configuration.'
-            : 'A Daraja-shaped callback was rejected: MPESA_CALLBACK_TOKEN is not configured on the server.',
-          status: 401,
-          mpesa: { checkoutRequestId: String(probeCb.CheckoutRequestID), resultCode: Number(probeCb.ResultCode) },
-        });
-      }
-    } catch {
-      /* not JSON — ignore */
+    const probeCb = payload?.Body?.stkCallback;
+    if (probeCb?.CheckoutRequestID) {
+      await reportIssue({
+        req,
+        area: 'mpesa',
+        routeKey: 'payments.stk-callback',
+        code: 'MPESA_CALLBACK_TOKEN_MISMATCH',
+        severity: 'P0',
+        message:
+          validTokens.length > 0 || getCallbackToken()
+            ? 'A Daraja-shaped callback was rejected: the callback URL token does not match configured callback tokens.'
+            : 'A Daraja-shaped callback was rejected: no callback token is configured on the server or gateway config.',
+        status: 401,
+        mpesa: { checkoutRequestId: String(probeCb.CheckoutRequestID), resultCode: Number(probeCb.ResultCode) },
+      });
     }
     return NextResponse.json({ ResultCode: 1, ResultDesc: 'Unauthorized' }, { status: 401 });
   }
 
-  let payload: any;
-  try {
-    payload = await req.json();
-  } catch {
+  if (!validJson) {
     return NextResponse.json({ ResultCode: 1, ResultDesc: 'Invalid JSON' }, { status: 400 });
   }
 

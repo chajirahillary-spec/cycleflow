@@ -1,13 +1,27 @@
 'use client';
 
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { Bike, MapPin, Compass, Shield, Clock, ArrowRight, Mail, Phone, Sparkles } from 'lucide-react';
 import { useEgertonPageCms } from '@/context/EgertonCmsContext';
 import { VisualEditableText, VisualEditableButton } from '@/components/cms/VisualEditable';
+import BrandCrest from './BrandCrest';
 
 export default function CruiserFooter() {
   const { content } = useEgertonPageCms('footer');
+  const { content: settingsContent } = useEgertonPageCms('settings');
+  const { content: navContent } = useEgertonPageCms('navigation');
+  const [logoLoadFailed, setLogoLoadFailed] = useState(false);
+
+  const footerLogoSrc =
+    settingsContent.alternateLogoUrl ||
+    settingsContent.primaryLogoUrl ||
+    navContent.logoUrl ||
+    '';
+
+  useEffect(() => {
+    setLogoLoadFailed(false);
+  }, [footerLogoSrc]);
 
   const columns =
     content.columns && content.columns.length > 0
@@ -88,12 +102,17 @@ export default function CruiserFooter() {
           {/* Column 1: Brand Identity & Location (4 Cols) */}
           <div className="lg:col-span-4 flex flex-col gap-6">
             <Link href="/egerton" className="flex items-center gap-3.5 group w-fit">
-              <div className="w-12 h-12 rounded-full bg-white/10 border border-white/20 p-1.5 flex items-center justify-center transition-transform duration-300 group-hover:scale-105 group-hover:border-[#F47A20]">
-                <img
-                  src="https://lh3.googleusercontent.com/aida/AEtjO1WDVwsQ-rlw9VbUQgXEisthrhImm1ebiJD1uuFe0m6d7HREeR7xcI3OG0JBeHLLq7Kw4HU6OLLwwwEt-FmBCT-XAb3gXXPDf_VOYKLLU43B29s7JJIoeCOA4oAjSTVD7W3pnXgnBrcqynjKW3c7-aQR1RuXnMiWQoynOhFLv6kJ_MlTaWY6ZemoMnDVH-vZtSCNUGqjyBqoR3P-EC2JRZYnreuoRx16kaTRKOwTGx0t2yeq4hsj390Z"
-                  alt="Egerton Campus Cruisers Logo"
-                  className="w-full h-full object-contain"
-                />
+              <div className="w-12 h-12 rounded-full bg-white/10 border border-white/20 p-1.5 flex items-center justify-center transition-transform duration-300 group-hover:scale-105 group-hover:border-[#F47A20] overflow-hidden">
+                {footerLogoSrc && !logoLoadFailed ? (
+                  <img
+                    src={footerLogoSrc}
+                    alt="Egerton Campus Cruisers Logo"
+                    className="w-full h-full object-contain"
+                    onError={() => setLogoLoadFailed(true)}
+                  />
+                ) : (
+                  <BrandCrest variant="light" title="Egerton Campus Cruisers Crest" />
+                )}
               </div>
               <div className="flex flex-col">
                 <span className="text-xl font-bold text-white tracking-tight leading-none group-hover:text-[#F47A20] transition-colors">

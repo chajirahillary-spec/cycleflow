@@ -99,8 +99,18 @@ export async function GET(req: NextRequest) {
     }
 
     // ── 4. Aggregate transactions by date ────────────────────────────────────
+    let totalActualRedeemedFromLedger = 0;
+    let totalPenaltiesOrReversalsFromLedger = 0;
+
     for (const doc of txDocs) {
       const tx = doc.data();
+      const ptsVal = Number(tx.points) || 0;
+      const typeUpper = String(tx.type || '').toUpperCase();
+      if (ptsVal < 0 && (typeUpper === 'REDEEM' || typeUpper === 'REWARD')) {
+        totalActualRedeemedFromLedger += Math.abs(ptsVal);
+      } else if (ptsVal < 0 && (typeUpper === 'PENALTY' || typeUpper === 'REFUND_REVERSAL' || typeUpper === 'REFUND')) {
+        totalPenaltiesOrReversalsFromLedger += Math.abs(ptsVal);
+      }
 
       // Robust date extraction (handles Firestore Timestamp, Date, ISO string, epoch number)
       let createdAt: Date;
@@ -137,8 +147,8 @@ export async function GET(req: NextRequest) {
         };
       }
 
-      const pts = Number(tx.points) || 0;
-      const txType = String(tx.type || '').toUpperCase();
+      const pts = ptsVal;
+      const txType = typeUpper;
 
       if (pts > 0) {
         // EARN or BONUS
@@ -162,31 +172,37 @@ export async function GET(req: NextRequest) {
       a.date.localeCompare(b.date)
     );
 
-    // ── 5. Lifetime summary metrics ──────────────────────────────────────────
+    // ── 5. Lifetime summary metrics (excluding archived customer records) ────
     let totalPointsIssued = 0;
     let totalCirculatingPoints = 0;
     let totalTotalSpentKES = 0;
     let totalStoredRedemptionCostKES = 0;
 
-    for (const doc of custDocs) {
+    const activeCustDocs = custDocs.filter((doc) => doc.data()?.status !== 'ARCHIVED');
+    for (const doc of activeCustDocs) {
       const c = doc.data();
       totalCirculatingPoints += Number(c.loyaltyPoints) || 0;
-      totalTotalSpentKES += Number(c.totalSpent) || 0;
+      totalTotalSpentKES += Number(c.stats?.totalPaidAmount ?? c.totalSpent) || 0;
       totalStoredRedemptionCostKES += Number(c.loyaltyRedemptionCostKES) || 0;
       totalPointsIssued += Number(c.lifetimePoints) || (Number(c.loyaltyPoints) || 0);
     }
 
-    // Points redeemed = lifetime issued - currently circulating
-    const totalPointsRedeemed = Math.max(0, totalPointsIssued - totalCirculatingPoints);
-    const totalRedemptionCostKES = Number((totalPointsRedeemed * POINTS_TO_KES).toFixed(2));
+    // Separate true reward redemptions from penalties/reversals when ledger data is available
+    const totalPointsRedeemed =
+      totalActualRedeemedFromLedger > 0
+        ? totalActualRedeemedFromLedger
+        : Math.max(0, totalPointsIssued - totalCirculatingPoints);
+    const totalRedemptionCostKES =
+      totalStoredRedemptionCostKES > 0
+        ? Number(totalStoredRedemptionCostKES.toFixed(2))
+        : Number((totalPointsRedeemed * POINTS_TO_KES).toFixed(2));
     const outstandingLiabilityKES = Number((totalCirculatingPoints * POINTS_TO_KES).toFixed(2));
     const lifetimePlatformNetKES = Number((totalTotalSpentKES - totalRedemptionCostKES).toFixed(2));
 
     // ── 6. Per-user P&L summary ──────────────────────────────────────────────
-    const perUserPnL = custDocs.map((doc) => {
+    const perUserPnL = activeCustDocs.map((doc) => {
       const c = doc.data();
-      const revenueKES = Number(c.totalSpent) || 0;
-      // Stored redemption cost, or estimated based on lifetime - circulating points
+      const revenueKES = Number(c.stats?.totalPaidAmount ?? c.totalSpent) || 0;
       const custCirculating = Number(c.loyaltyPoints) || 0;
       const custLifetime = Number(c.lifetimePoints) || custCirculating;
       const custRedeemed = Math.max(0, custLifetime - custCirculating);
@@ -215,6 +231,7 @@ export async function GET(req: NextRequest) {
         outstandingLiabilityKES,
         totalPointsIssued,
         totalPointsRedeemed,
+        totalPenaltiesOrReversals: totalPenaltiesOrReversalsFromLedger,
         totalRedemptionCostKES,
         totalTotalSpentKES: Number(totalTotalSpentKES.toFixed(2)),
         lifetimePlatformNetKES,

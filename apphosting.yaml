@@ -5,8 +5,10 @@ runConfig:
   cpu: 1
   memoryMiB: 512
 
-# Safaricom Daraja M-Pesa Production Runtime Configuration (Firebase App Hosting)
+# Firebase & Safaricom Daraja M-Pesa Production Runtime Configuration (Firebase App Hosting)
 env:
+  - variable: NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET
+    value: swift-pedals.firebasestorage.app
   - variable: MPESA_ENV
     value: production
   - variable: MPESA_TRANSACTION_TYPE

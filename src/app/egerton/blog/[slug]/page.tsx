@@ -5,20 +5,21 @@ import type { Metadata } from 'next';
 import {
   Calendar,
   Clock,
-  User,
   ArrowLeft,
   ArrowRight,
-  Share2,
   Tag,
-  BookOpen,
-  Sparkles,
-  ChevronRight,
-  Check,
+  Camera,
 } from 'lucide-react';
 import { getBlogPostBySlug, fetchCmsContent } from '@/lib/cms/egertonCmsService';
 import { DEFAULT_BLOG_CONTENT } from '@/lib/cms/defaultContent';
-import { BlogPostItem } from '@/lib/cms/types';
+import { BlogPostItem, GalleryMediaItem } from '@/lib/cms/types';
+import { sanitizeCmsImageUrl } from '@/lib/cms/imagePolicy';
+import { fetchTenantGalleryImages } from '@/lib/cms/serverGallery';
+import PageHero from '@/components/public/PageHero';
 import BlogDetailClientActions from './_components/BlogDetailClientActions';
+import BlogReadingProgressAndToc, {
+  ArticleHeadingItem,
+} from './_components/BlogReadingProgressAndToc';
 
 interface PageProps {
   params: Promise<{ slug: string }>;
@@ -37,23 +38,107 @@ export async function generateMetadata({ params, searchParams }: PageProps): Pro
     };
   }
 
+  const safeCoverUrl = sanitizeCmsImageUrl(post.coverImage);
+
   return {
     title: `${post.title} | Egerton Campus Cruisers`,
     description: post.excerpt,
     openGraph: {
       title: `${post.title} | Egerton Campus Cruisers`,
       description: post.excerpt,
-      images: [
-        {
-          url: post.coverImage,
-          alt: post.coverImageAlt || post.title,
-        },
-      ],
+      ...(safeCoverUrl
+        ? {
+            images: [
+              {
+                url: safeCoverUrl,
+                alt: post.coverImageAlt || post.title,
+              },
+            ],
+          }
+        : {}),
       type: 'article',
       publishedTime: post.publishDate,
       authors: [post.authorName],
     },
   };
+}
+
+function slugifyHeadingId(text: string, idx: number): string {
+  const base = text
+    .replace(/<[^>]+>/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return `sec-${idx}-${base || 'section'}`;
+}
+
+function estimateReadTime(rawText: string, explicitReadTime?: string): string {
+  if (explicitReadTime && explicitReadTime.trim()) {
+    return explicitReadTime.trim();
+  }
+  const plain = (rawText || '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/[#*_`>|[\]()-]/g, ' ')
+    .trim();
+  const wordCount = plain ? plain.split(/\s+/).length : 0;
+  const minutes = Math.max(1, Math.ceil(wordCount / 220));
+  return `${minutes} min read`;
+}
+
+function decodeBasicEntities(value: string): string {
+  return value
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&rsquo;|&lsquo;/g, "'")
+    .replace(/&nbsp;/g, ' ');
+}
+
+function analyzeArticleContent(rawText: string): {
+  headings: ArticleHeadingItem[];
+  processedHtml?: string;
+} {
+  if (!rawText) return { headings: [] };
+
+  const headings: ArticleHeadingItem[] = [];
+  const isHtmlContent = /<(p|h[1-6]|table|blockquote|div|figure|ul|ol|img|hr)[\s>]/i.test(rawText);
+
+  if (isHtmlContent) {
+    let idx = 0;
+    const processedHtml = rawText.replace(
+      /<(h[23])\b([^>]*)>([\s\S]*?)<\/\1>/gi,
+      (full, tag: string, attrs: string, inner: string) => {
+        const plain = decodeBasicEntities(
+          inner.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()
+        );
+        if (!plain) return full;
+        const level = tag.toLowerCase() === 'h2' ? 2 : 3;
+        const existingId = attrs.match(/\bid\s*=\s*["']([^"']+)["']/i)?.[1];
+        const id = existingId || slugifyHeadingId(plain, idx);
+        idx += 1;
+        headings.push({ id, text: plain, level });
+        if (existingId) return full;
+        return `<${tag} id="${id}"${attrs}>${inner}</${tag}>`;
+      }
+    );
+    return { headings, processedHtml };
+  }
+
+  let idx = 0;
+  for (const rawLine of rawText.split('\n')) {
+    const line = rawLine.trim();
+    if (line.startsWith('### ')) {
+      const text = line.replace('### ', '').trim();
+      if (text) headings.push({ id: slugifyHeadingId(text, idx++), text, level: 3 });
+    } else if (line.startsWith('## ')) {
+      const text = line.replace('## ', '').trim();
+      if (text) headings.push({ id: slugifyHeadingId(text, idx++), text, level: 2 });
+    }
+  }
+
+  return { headings };
 }
 
 /**
@@ -64,10 +149,11 @@ function renderArticleContent(rawText: string) {
 
   // If content contains rich HTML tags from Google Docs Editor, render with typography styling
   if (/<(p|h[1-6]|table|blockquote|div|figure|ul|ol|img|hr)[\s>]/i.test(rawText)) {
+    const { processedHtml } = analyzeArticleContent(rawText);
     return (
       <div
-        className="prose prose-slate max-w-none text-[#374151] text-base sm:text-lg leading-relaxed [&_h1]:text-2xl [&_h1]:sm:text-3xl [&_h1]:font-extrabold [&_h1]:text-[#0F3628] [&_h1]:mt-10 [&_h1]:mb-4 [&_h2]:text-xl [&_h2]:sm:text-2xl [&_h2]:font-bold [&_h2]:text-[#0F3628] [&_h2]:mt-8 [&_h2]:mb-3 [&_h3]:text-lg [&_h3]:sm:text-xl [&_h3]:font-bold [&_h3]:text-[#174D3A] [&_h3]:mt-6 [&_h3]:mb-2 [&_p]:mb-5 [&_ul]:list-disc [&_ul]:pl-6 [&_ul]:my-5 [&_ol]:list-decimal [&_ol]:pl-6 [&_ol]:my-5 [&_blockquote]:border-l-4 [&_blockquote]:border-[#F47A20] [&_blockquote]:bg-[#FFF8EF] [&_blockquote]:rounded-r-xl [&_blockquote]:px-5 [&_blockquote]:py-4 [&_blockquote]:my-6 [&_blockquote]:text-[#174D3A] [&_blockquote]:italic [&_table]:w-full [&_table]:border-collapse [&_table]:border [&_table]:border-[#E5D6C1] [&_table]:rounded-xl [&_table]:overflow-hidden [&_table]:my-6 [&_th]:bg-[#174D3A] [&_th]:text-white [&_th]:p-3 [&_th]:text-left [&_td]:p-3 [&_td]:border [&_td]:border-[#E5D6C1] [&_img]:rounded-2xl [&_img]:shadow-lg [&_img]:my-6"
-        dangerouslySetInnerHTML={{ __html: rawText }}
+        className="prose prose-slate max-w-none text-[#374151] text-base sm:text-lg leading-relaxed [&_h1]:text-2xl [&_h1]:sm:text-3xl [&_h1]:font-extrabold [&_h1]:text-[#0F3628] [&_h1]:mt-10 [&_h1]:mb-4 [&_h2]:text-xl [&_h2]:sm:text-2xl [&_h2]:font-bold [&_h2]:text-[#0F3628] [&_h2]:mt-8 [&_h2]:mb-3 [&_h2]:scroll-mt-28 [&_h3]:text-lg [&_h3]:sm:text-xl [&_h3]:font-bold [&_h3]:text-[#174D3A] [&_h3]:mt-6 [&_h3]:mb-2 [&_h3]:scroll-mt-28 [&_p]:mb-5 [&_ul]:list-disc [&_ul]:pl-6 [&_ul]:my-5 [&_ol]:list-decimal [&_ol]:pl-6 [&_ol]:my-5 [&_blockquote]:border-l-4 [&_blockquote]:border-[#F47A20] [&_blockquote]:bg-[#FFF8EF] [&_blockquote]:rounded-r-xl [&_blockquote]:px-5 [&_blockquote]:py-4 [&_blockquote]:my-6 [&_blockquote]:text-[#174D3A] [&_blockquote]:italic [&_table]:w-full [&_table]:border-collapse [&_table]:border [&_table]:border-[#E5D6C1] [&_table]:rounded-xl [&_table]:overflow-hidden [&_table]:my-6 [&_th]:bg-[#174D3A] [&_th]:text-white [&_th]:p-3 [&_th]:text-left [&_td]:p-3 [&_td]:border [&_td]:border-[#E5D6C1] [&_img]:rounded-2xl [&_img]:shadow-lg [&_img]:my-6"
+        dangerouslySetInnerHTML={{ __html: processedHtml || rawText }}
       />
     );
   }
@@ -75,6 +161,7 @@ function renderArticleContent(rawText: string) {
   const lines = rawText.split('\n');
   const elements: React.ReactNode[] = [];
   let index = 0;
+  let headingIdx = 0;
 
   let inList = false;
   let listItems: string[] = [];
@@ -171,18 +258,22 @@ function renderArticleContent(rawText: string) {
     }
     if (line.startsWith('### ')) {
       flushList();
+      const headingText = line.replace('### ', '').trim();
+      const headingId = slugifyHeadingId(headingText, headingIdx++);
       elements.push(
-        <h3 key={index} className="text-lg sm:text-xl font-bold text-[#0F3628] mt-8 mb-3">
-          {line.replace('### ', '')}
+        <h3 id={headingId} key={index} className="text-lg sm:text-xl font-bold text-[#0F3628] mt-8 mb-3 scroll-mt-28">
+          {headingText}
         </h3>
       );
       continue;
     }
     if (line.startsWith('## ')) {
       flushList();
+      const headingText = line.replace('## ', '').trim();
+      const headingId = slugifyHeadingId(headingText, headingIdx++);
       elements.push(
-        <h2 key={index} className="text-xl sm:text-2xl font-extrabold text-[#0F3628] mt-10 mb-4 tracking-tight">
-          {line.replace('## ', '')}
+        <h2 id={headingId} key={index} className="text-xl sm:text-2xl font-extrabold text-[#0F3628] mt-10 mb-4 tracking-tight scroll-mt-28">
+          {headingText}
         </h2>
       );
       continue;
@@ -253,20 +344,101 @@ export default async function EgertonBlogPostPage({ params, searchParams }: Page
     notFound();
   }
 
-  // Retrieve related posts for bottom section
-  const allBlogContent = await fetchCmsContent('blog', { orgId: 'egerton', preview: isPreview });
+  // Retrieve related posts & Firebase Gallery media in parallel
+  const [allBlogContent, galleryContent, serverGallery] = await Promise.all([
+    fetchCmsContent('blog', { orgId: 'egerton', preview: isPreview }),
+    fetchCmsContent('gallery', { orgId: 'egerton', preview: isPreview }),
+    fetchTenantGalleryImages('egerton', 'egerton').catch(() => []),
+  ]);
+
+  const galleryItems: GalleryMediaItem[] =
+    galleryContent.items && galleryContent.items.length > 0
+      ? galleryContent.items
+      : serverGallery.map((img, i) => ({
+          id: img.id,
+          title: img.name,
+          altText: img.altText || img.name,
+          caption: '',
+          category: img.category,
+          imageUrl: img.imageUrl,
+          order: i + 1,
+          isPublished: img.isActive,
+          width: img.width,
+          height: img.height,
+          luminance: img.luminance,
+          focalPoint: img.focalPoint,
+          placements: img.placements,
+          createdAt: '',
+        }));
+
   const relatedPosts = (allBlogContent.posts || DEFAULT_BLOG_CONTENT.posts)
     .filter((p) => p.slug !== post!.slug && p.status === 'published')
     .slice(0, 3);
 
+  const safePostCover = sanitizeCmsImageUrl(post.coverImage);
+  const safeBlogHero = sanitizeCmsImageUrl(allBlogContent.heroBackgroundImage);
+  const safeAuthorAvatar = sanitizeCmsImageUrl(post.authorAvatar);
+  const { headings } = analyzeArticleContent(post.content);
+  const readTimeLabel = estimateReadTime(post.content, post.readTime);
+
   return (
-    <article className="w-full min-h-screen bg-[#FFF8EF] pt-24 sm:pt-28 pb-24">
+    <article className="w-full min-h-screen bg-[#FFF8EF] pb-24">
+      {/* ── 1. EDITORIAL COVER HERO ── */}
+      <PageHero
+        variant="article-cover"
+        placement="blog_hero"
+        directImageUrl={safePostCover || safeBlogHero}
+        explicitSlides={allBlogContent.heroSlides}
+        galleryItems={galleryItems}
+        preferredContrastMode={allBlogContent.heroContrastMode}
+        preferredFocalPoint={allBlogContent.heroFocalPoint}
+        fallbackAlt={post.coverImageAlt || post.title}
+        breadcrumbs={[
+          { label: 'Home', href: '/egerton' },
+          { label: 'Stories & Blog', href: '/egerton/blog' },
+          { label: post.category },
+        ]}
+      >
+        <div className="max-w-3xl">
+          <div className="flex flex-wrap items-center gap-3 mb-4">
+            <span className="px-3.5 py-1 rounded-full bg-[#F47A20] text-white text-xs font-bold uppercase tracking-wider shadow-sm">
+              {post.category}
+            </span>
+            <div className="flex items-center gap-3 text-xs text-[#E2EFE7]/90">
+              <span className="flex items-center gap-1.5">
+                <Calendar className="w-3.5 h-3.5 text-[#F47A20]" />
+                <span>{post.publishDate}</span>
+              </span>
+              <span>&bull;</span>
+              <span className="flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5 text-[#7BAE72]" />
+                <span>{readTimeLabel}</span>
+              </span>
+            </div>
+          </div>
+
+          <h1 className="text-2xl xs:text-3xl sm:text-4xl md:text-5xl font-extrabold text-white tracking-tight leading-[1.15] mb-3 drop-shadow-sm">
+            {post.title}
+          </h1>
+
+          {post.subtitle && (
+            <p className="text-base sm:text-lg md:text-xl font-medium text-[#E2EFE7]/90 leading-relaxed max-w-2xl">
+              {post.subtitle}
+            </p>
+          )}
+        </div>
+      </PageHero>
+
       {/* Preview Notice Banner */}
       {isPreview && (
-        <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 mb-6">
+        <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 mt-6">
           <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900 flex items-center justify-between">
             <span className="font-semibold">
-              Administrator Preview Mode — Viewing {post.status === 'published' && post.hasDraftChanges ? 'Unpublished Draft Edits' : post.status.toUpperCase()} version.
+              Administrator Preview Mode — Viewing{' '}
+              {post.status === 'published' && post.hasDraftChanges
+                ? 'Unpublished Draft Edits'
+                : post.status.toUpperCase()}{' '}
+              version.
             </span>
             <span className="px-2 py-0.5 rounded-full bg-amber-200 text-amber-800 text-[10px] font-bold uppercase">
               Draft Preview
@@ -275,58 +447,18 @@ export default async function EgertonBlogPostPage({ params, searchParams }: Page
         </div>
       )}
 
-      {/* ── 1. BREADCRUMBS & TOP NAV ── */}
-      <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 mb-6">
-        <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-xs text-[#77796F]">
-          <Link href="/egerton" className="hover:text-[#174D3A] transition-colors">
-            Home
-          </Link>
-          <ChevronRight className="w-3.5 h-3.5 text-[#A5A89D]" />
-          <Link href="/egerton/blog" className="hover:text-[#174D3A] transition-colors">
-            Stories &amp; Blog
-          </Link>
-          <ChevronRight className="w-3.5 h-3.5 text-[#A5A89D]" />
-          <span className="text-[#174D3A] font-semibold truncate max-w-[200px] sm:max-w-none">
-            {post.category}
-          </span>
-        </nav>
-      </div>
-
-      {/* ── 2. ARTICLE HEADER ── */}
-      <header className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 mb-10">
-        <div className="flex flex-wrap items-center gap-3 mb-5">
-          <span className="px-3.5 py-1 rounded-full bg-[#174D3A] text-white text-xs font-bold uppercase tracking-wider">
-            {post.category}
-          </span>
-          <div className="flex items-center gap-3 text-xs text-[#77796F]">
-            <span className="flex items-center gap-1.5">
-              <Calendar className="w-3.5 h-3.5 text-[#F47A20]" />
-              <span>{post.publishDate}</span>
-            </span>
-            <span>&bull;</span>
-            <span className="flex items-center gap-1.5">
-              <Clock className="w-3.5 h-3.5 text-[#174D3A]" />
-              <span>{post.readTime}</span>
-            </span>
-          </div>
-        </div>
-
-        <h1 className="text-2xl xs:text-3xl sm:text-4xl md:text-5xl font-extrabold text-[#0F3628] tracking-tight leading-[1.2] mb-4">
-          {post.title}
-        </h1>
-
-        {post.subtitle && (
-          <p className="text-base sm:text-lg md:text-xl font-medium text-[#7BAE72] leading-relaxed mb-6">
-            {post.subtitle}
+      {/* ── 2. AUTHOR BIO BAR & SHARE ACTIONS ── */}
+      <header className="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-4">
+        {post.coverImageAlt && safePostCover && (
+          <p className="text-xs text-[#77796F] mb-4 italic">
+            Photo: {post.coverImageAlt}
           </p>
         )}
-
-        {/* Author Bio Header & Interactive Share Actions */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-4 border-y border-[#E5D6C1] mt-6">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-4 border-y border-[#E5D6C1]">
           <div className="flex items-center gap-3">
-            {post.authorAvatar ? (
+            {safeAuthorAvatar ? (
               <img
-                src={post.authorAvatar}
+                src={safeAuthorAvatar}
                 alt={post.authorName}
                 className="w-11 h-11 sm:w-12 sm:h-12 rounded-full object-cover border-2 border-[#174D3A]/20 shadow-sm"
               />
@@ -349,24 +481,10 @@ export default async function EgertonBlogPostPage({ params, searchParams }: Page
         </div>
       </header>
 
-      {/* ── 3. COVER IMAGE ── */}
-      <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 mb-10 sm:mb-12">
-        <div className="relative aspect-[16/10] sm:aspect-[16/9] rounded-2xl sm:rounded-3xl overflow-hidden shadow-xl border border-[#E5D6C1] bg-[#0F3628]">
-          <img
-            src={post.coverImage}
-            alt={post.coverImageAlt || post.title}
-            className="w-full h-full object-cover"
-          />
-        </div>
-        {post.coverImageAlt && (
-          <p className="text-xs text-center text-[#77796F] mt-3 italic">
-            {post.coverImageAlt}
-          </p>
-        )}
-      </div>
+      {/* ── 3. ARTICLE BODY ── */}
+      <main className="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8 pt-4 mb-16">
+        <BlogReadingProgressAndToc headings={headings} readTimeLabel={readTimeLabel} />
 
-      {/* ── 4. ARTICLE BODY ── */}
-      <main className="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8 mb-16">
         <div className="cruiser-prose">
           {renderArticleContent(post.content)}
         </div>
@@ -391,9 +509,9 @@ export default async function EgertonBlogPostPage({ params, searchParams }: Page
       {/* ── 5. AUTHOR BIO FOOTER CARD ── */}
       <section className="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8 mb-16">
         <div className="rounded-2xl bg-white border border-[#E5D6C1] p-6 sm:p-8 shadow-sm flex flex-col sm:flex-row items-center sm:items-start gap-6 text-center sm:text-left">
-          {post.authorAvatar ? (
+          {safeAuthorAvatar ? (
             <img
-              src={post.authorAvatar}
+              src={safeAuthorAvatar}
               alt={post.authorName}
               className="w-16 h-16 rounded-full object-cover border-2 border-[#F47A20] shadow-md shrink-0"
             />
@@ -440,24 +558,32 @@ export default async function EgertonBlogPostPage({ params, searchParams }: Page
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-6">
-            {relatedPosts.map((rel) => (
-              <Link
-                key={rel.id}
-                href={`/egerton/blog/${rel.slug}`}
-                className="group flex flex-col bg-white rounded-2xl overflow-hidden border border-[#E5D6C1] shadow-sm hover:shadow-lg transition-all duration-300"
-              >
-                <div className="relative aspect-[16/10] overflow-hidden bg-[#0F3628]">
-                  <img
-                    src={rel.coverImage}
-                    alt={rel.title}
-                    className="w-full h-full object-cover img-zoom-hover"
-                  />
-                  <div className="absolute top-2.5 left-2.5">
-                    <span className="px-2 py-0.5 rounded-full bg-[#174D3A]/90 text-white text-[10px] font-semibold uppercase">
-                      {rel.category}
-                    </span>
+            {relatedPosts.map((rel) => {
+              const safeRelCover = sanitizeCmsImageUrl(rel.coverImage);
+              return (
+                <Link
+                  key={rel.id}
+                  href={`/egerton/blog/${rel.slug}`}
+                  className="group flex flex-col bg-white rounded-2xl overflow-hidden border border-[#E5D6C1] shadow-sm hover:shadow-lg transition-all duration-300"
+                >
+                  <div className="relative aspect-[16/10] overflow-hidden bg-gradient-to-br from-[#0F3628] via-[#174D3A] to-[#0C2A1F]">
+                    {safeRelCover ? (
+                      <img
+                        src={safeRelCover}
+                        alt={rel.title}
+                        className="w-full h-full object-cover img-zoom-hover"
+                      />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center">
+                        <Camera className="w-7 h-7 text-[#E2EFE7]/35" />
+                      </div>
+                    )}
+                    <div className="absolute top-2.5 left-2.5">
+                      <span className="px-2 py-0.5 rounded-full bg-[#174D3A]/90 text-white text-[10px] font-semibold uppercase">
+                        {rel.category}
+                      </span>
+                    </div>
                   </div>
-                </div>
                 <div className="p-4 flex-1 flex flex-col justify-between gap-3">
                   <div>
                     <span className="text-[11px] text-[#77796F]">
@@ -473,7 +599,8 @@ export default async function EgertonBlogPostPage({ params, searchParams }: Page
                   </span>
                 </div>
               </Link>
-            ))}
+              );
+            })}
           </div>
         </section>
       )}

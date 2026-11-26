@@ -102,17 +102,19 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       // Authoritative centralized fare calculation (Section 21 & 22)
       const result = calculateFare(start, returnDate, isDaily);
 
-      // Loyalty Calculation: per-minute formula, 60-point daily constant, capped at 60
+      // Preview-only loyalty points (awarded strictly once payment is verified as PAID)
       const roundedMinutes = Math.round(result.durationMinutes);
-      loyaltyEarned = calculateRideLoyaltyPoints({
+      const previewPoints = calculateRideLoyaltyPoints({
         durationMinutes: roundedMinutes,
         rentalType: booking.rentalType || (isDaily ? 'daily' : 'hourly'),
         isDaily,
         hourlyRatePoints: hourlyPts,
         dailyRatePoints: dailyPts,
+        amountPaid: result.totalFare,
         totalFare: result.totalFare,
         hourlyRate: booking.hourlyRate || 50,
       });
+      loyaltyEarned = 0;
 
       fareResult = {
         ...result,
@@ -122,90 +124,60 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
         bikeCode: booking.bikeCode,
         bikeName: booking.bikeName,
         customerName: booking.customerName,
-        loyaltyEarned,
+        loyaltyEarned: 0,
+        estimatedLoyaltyPoints: previewPoints,
       };
 
       const condition = returnCondition || 'Good condition';
       const isDamaged = condition.toLowerCase().includes('damage') || condition.toLowerCase().includes('puncture');
       const finalBikeStatus = isDamaged ? 'MAINTENANCE' : 'AVAILABLE';
 
-      // Update Booking: Status is PAYMENT_PENDING, Payment remains PENDING (Staff confirms payment)
+      // Update Booking: Status is PAYMENT_PENDING, Payment remains PENDING (do NOT credit spend/rentals/points yet!)
       transaction.update(bookingRef, {
         actualReturnAt: Timestamp.fromDate(returnDate),
         bookingStatus: 'PAYMENT_PENDING',
         paymentStatus: 'PENDING',
         amountExpected: result.totalFare,
         totalFare: result.totalFare,
+        grossFare: result.totalFare,
+        netCollectibleAmount: Math.max(0, result.totalFare - (Number(booking.loyaltyDiscountAmount) || 0)),
+        paidCashAmount: 0,
+        amountPaid: Number(booking.loyaltyDiscountAmount) || 0,
+        outstandingBalance: Math.max(0, result.totalFare - (Number(booking.loyaltyDiscountAmount) || 0)),
         baseRentalFare: result.totalFare,
         durationMinutes: result.durationMinutes,
         billableHours: result.billableHours,
         returnCondition: condition,
         returnNotes: returnNotes || '',
-        loyaltyPointsEarned: loyaltyEarned,
+        loyaltyPointsEarned: 0,
+        rentalStatsCounted: false,
+        totalRentalsIncremented: false,
         updatedAt: FieldValue.serverTimestamp(),
       });
 
-      // Update Bike Status
+      // Update Bike Status (note: revenue/rental stats reflect completed physical ride return; customer spend/points wait for payment)
       if (bikeSnap.exists) {
         const bData = bikeSnap.data()!;
         transaction.update(bikeRef, {
           status: finalBikeStatus,
           condition: isDamaged ? `Inspection defect: ${condition}` : bData.condition,
           totalRentals: (bData.totalRentals || 0) + 1,
-          totalRevenue: (bData.totalRevenue || 0) + result.totalFare,
           updatedAt: FieldValue.serverTimestamp(),
         });
       }
 
-      // Update Customer & Record in Loyalty Ledger (Section 28 & 29)
+      // Only update customer contact linkage metadata here; never bump totalRentals, totalSpent, or loyaltyPoints before PAID!
       if (custSnap && custSnap.exists && customerRef) {
-        const cData = custSnap.data()!;
-        const currentPoints = cData.loyaltyPoints || 0;
-        const newPoints = currentPoints + loyaltyEarned;
-        const newLifetime = (cData.lifetimePoints || 0) + loyaltyEarned;
-
-        // Auto-compute tier
-        const newTier = calculateTier(newLifetime);
-
         transaction.update(customerRef, {
-          totalRentals: (cData.totalRentals || 0) + 1,
-          totalSpent: (cData.totalSpent || 0) + result.totalFare,
-          totalMinutesRidden: (cData.totalMinutesRidden || 0) + result.durationMinutes,
-          loyaltyPoints: newPoints,
-          lifetimePoints: newLifetime,
-          membershipTier: newTier,
           lastRentalAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
         });
-
-        // Record in immutable loyalty transaction ledger (Section 28)
-        if (loyaltyEarned > 0) {
-          const ledgerRef = adminDb!.collection('loyaltyTransactions').doc();
-          transaction.set(ledgerRef, {
-            id: ledgerRef.id,
-            businessId: booking.businessId,
-            customerId: booking.customerId,
-            customerPhone: booking.customerPhone,
-            type: 'EARN',
-            points: loyaltyEarned,
-            source: isDaily ? 'completed_fullday_ride' : 'completed_hourly_ride',
-            rideId: bookingId,
-            bookingCode: booking.bookingCode,
-            idempotencyKey: `${bookingId}_ride_completion`,
-            description: isDaily
-              ? `Earned ${loyaltyEarned} points for completed full-day ride (#${booking.bookingCode})`
-              : `Earned ${loyaltyEarned} points for ${roundedMinutes} min(s) ride (#${booking.bookingCode})`,
-            balanceBefore: currentPoints,
-            balanceAfter: newPoints,
-            createdAt: FieldValue.serverTimestamp(),
-          });
-        }
       }
     });
 
     return NextResponse.json({
       success: true,
-      message: 'Rental returned successfully!',
+      message: 'Rental returned! Points and receipt are issued once payment is confirmed.',
       result: fareResult,
       loyaltyEarned,
     });

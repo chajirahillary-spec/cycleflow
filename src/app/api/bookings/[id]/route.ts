@@ -4,12 +4,50 @@ import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { calculateFare } from '@/lib/pricing';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
 import { getLoyaltyConfig, calculateTier, calculateRideLoyaltyPoints } from '@/lib/loyaltyEngine';
-import { calculateLoyaltyRedemption } from '@/lib/loyaltyMeter';
 import { generatePhoneLookupKeys } from '@/lib/phoneUtils';
-import { hasPermission } from '@/lib/permissions';
+import {
+  ConflictSettlementError,
+  commitBookingSettlementInTx,
+  prepareBookingSettlementInTx,
+} from '@/lib/payments/settleBooking';
+import { prepareReceiptCounterInTx } from '@/lib/receipts/issueReceipt';
+import type { Permission } from '@/lib/permissions';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
+import {
+  isRealMpesaReceipt,
+  MPESA_RECEIPT_REGEX,
+  normalizeMpesaReceipt,
+  sanitizeMpesaReceipt,
+} from '@/lib/mpesa/receipt';
+import {
+  assertGroupPermissionOrLog,
+  hasAuthPermission,
+  HttpError,
+} from '@/lib/groupCheckoutAuth';
 
 type RouteContext<T> = { params: Promise<{ id: string }> };
+
+const SINGLE_ACTION_PERMISSION: Record<string, Permission> = {
+  'confirm-payment': 'RECORD_PAYMENT',
+  'attach-mpesa-receipt': 'RECORD_PAYMENT',
+  'return-bike': 'RETURN_BOOKING',
+  'add-drinks': 'UPDATE_BOOKING',
+  'cancel-swap': 'UPDATE_BOOKING',
+  'cancel-booking': 'CANCEL_BOOKING',
+  'start-ride': 'CREATE_BOOKING',
+  'check-in': 'CREATE_BOOKING',
+};
+
+const GROUP_LINKED_ACTION_PERMISSIONS: Record<string, Permission[]> = {
+  'confirm-payment': ['GROUP_CHECKOUT_VIEW', 'RECORD_PAYMENT'],
+  'attach-mpesa-receipt': ['GROUP_CHECKOUT_VIEW', 'RECORD_PAYMENT'],
+  'return-bike': ['GROUP_CHECKOUT_VIEW', 'GROUP_CHECKOUT_RETURN'],
+  'add-drinks': ['GROUP_CHECKOUT_VIEW', 'UPDATE_BOOKING'],
+  'cancel-swap': ['GROUP_CHECKOUT_VIEW', 'UPDATE_BOOKING'],
+  'cancel-booking': ['GROUP_CHECKOUT_VIEW', 'CANCEL_BOOKING'],
+  'start-ride': ['GROUP_CHECKOUT_VIEW', 'GROUP_CHECKOUT_DISPATCH'],
+  'check-in': ['GROUP_CHECKOUT_VIEW', 'GROUP_CHECKOUT_DISPATCH'],
+};
 
 export async function PATCH(
   req: NextRequest,
@@ -24,7 +62,7 @@ export async function PATCH(
     const { authContext, errorResponse } = await verifyApiAuth(req);
     if (errorResponse) return errorResponse;
 
-    const { businessId: callerBusinessId, uid, email: callerEmail, isPlatformAdmin, role: callerRole } = authContext!;
+    const { businessId: callerBusinessId, uid, email: callerEmail, isPlatformAdmin } = authContext!;
     if (!adminDb) {
       return NextResponse.json({ error: 'Internal Server Error: Firebase Admin SDK not configured' }, { status: 500 });
     }
@@ -32,19 +70,50 @@ export async function PATCH(
     const body = await req.json();
     const { action, ...args } = body;
 
-    if (!action) {
+    if (!action || typeof action !== 'string') {
       return NextResponse.json({ error: 'Bad Request: Missing action' }, { status: 400 });
     }
 
-    // Role-based action security gates
-    if (action === 'cancel-booking') {
-      if (!isPlatformAdmin && !hasPermission(callerRole, 'CANCEL_BOOKING')) {
-        return NextResponse.json({ error: 'Forbidden: Cancelling rentals requires manager or owner role.' }, { status: 403 });
-      }
+    const singlePermission = SINGLE_ACTION_PERMISSION[action];
+    const groupPermissions = GROUP_LINKED_ACTION_PERMISSIONS[action];
+    if (!singlePermission || !groupPermissions) {
+      return NextResponse.json({ error: 'Bad Request: Unknown action' }, { status: 400 });
     }
 
     const bookingsCollection = adminDb.collection('bookings');
     const bookingRef = bookingsCollection.doc(bookingId);
+
+    // Pre-check tenant isolation & single vs group-checkout RBAC before any transaction writes
+    const preBookingSnap = await bookingRef.get();
+    if (!preBookingSnap.exists) {
+      return NextResponse.json({ error: 'Booking not found.' }, { status: 404 });
+    }
+    const preBooking = preBookingSnap.data()!;
+    const preBookingBusinessId = preBooking.businessId || callerBusinessId;
+    if (!isPlatformAdmin && preBookingBusinessId !== callerBusinessId) {
+      return NextResponse.json(
+        { error: 'Forbidden: You cannot modify bookings for another organization.' },
+        { status: 403 }
+      );
+    }
+
+    if (preBooking.groupCheckoutId) {
+      for (const reqPerm of groupPermissions) {
+        const denied = await assertGroupPermissionOrLog(authContext!, reqPerm, {
+          action,
+          bookingId,
+          groupCheckoutId: preBooking.groupCheckoutId,
+          businessId: preBookingBusinessId,
+        });
+        if (denied) return denied;
+      }
+    } else if (!hasAuthPermission(authContext!, singlePermission)) {
+      return NextResponse.json(
+        { error: `Forbidden: Missing required permission '${singlePermission}' for action '${action}'.` },
+        { status: 403 }
+      );
+    }
+
     const bikesCollection = adminDb.collection('bikes');
     const customersCollection = adminDb.collection('customers');
     const notificationsCollection = adminDb.collection('notifications');
@@ -55,276 +124,69 @@ export async function PATCH(
       let loyaltyRewards: any[] = [];
       let loyaltyRules: any[] = [];
       try {
-        const config = await getLoyaltyConfig(callerBusinessId);
+        const config = await getLoyaltyConfig(preBookingBusinessId);
         loyaltyRewards = config.rewards || [];
         loyaltyRules = config.rules || [];
       } catch {
         /* non-blocking */
       }
 
-      await adminDb.runTransaction(async (transaction) => {
-        const bookingSnap = await transaction.get(bookingRef);
+      const settlementResult = await adminDb.runTransaction(async (transaction) => {
+        const [bookingSnap, customerState] = await Promise.all([
+          transaction.get(bookingRef),
+          prepareBookingSettlementInTx(
+            transaction,
+            preBookingBusinessId,
+            bookingId,
+            preBooking.customerId,
+            preBooking.customerPhone
+          ),
+        ]);
+
         if (!bookingSnap.exists) throw new Error('Booking not found.');
 
         const booking = bookingSnap.data()!;
         const bookingBusinessId = booking.businessId || callerBusinessId;
-
-        // Verify tenant boundary
         if (!isPlatformAdmin && bookingBusinessId !== callerBusinessId) {
           throw new Error('Forbidden: You cannot modify bookings for another organization.');
         }
 
-        if (booking.bookingStatus !== 'COMPLETED' && booking.bookingStatus !== 'PAYMENT_PENDING' && booking.bookingStatus !== 'PENDING') {
+        if (
+          booking.bookingStatus !== 'COMPLETED' &&
+          booking.bookingStatus !== 'PAYMENT_PENDING' &&
+          booking.bookingStatus !== 'PENDING'
+        ) {
           throw new Error('Payment confirmation is only for completed or pending rentals.');
         }
 
-        const totalFareDue = booking.totalFare || booking.amountExpected || 0;
-        const effectiveAmount = (args.amountReceived !== undefined && args.amountReceived !== null && !isNaN(Number(args.amountReceived)))
-          ? Number(args.amountReceived)
-          : totalFareDue;
-
-        // Loyalty Handling: Customer lookup across BOTH customerId and phoneKeys so duplicate 0-point docs never hide points
-        const directCustomerRef = booking.customerId ? customersCollection.doc(booking.customerId) : null;
-        const phoneKeys = booking.customerPhone ? generatePhoneLookupKeys(booking.customerPhone).slice(0, 30) : [];
-        const custByPhoneQ = phoneKeys.length > 0
-          ? customersCollection.where('businessId', '==', bookingBusinessId).where('phone', 'in', phoneKeys).limit(10)
-          : null;
-
-        const [directCustSnap, custByPhoneSnap] = await Promise.all([
-          directCustomerRef ? transaction.get(directCustomerRef) : Promise.resolve(null as any),
-          custByPhoneQ ? transaction.get(custByPhoneQ) : Promise.resolve(null as any),
-        ]);
-
-        const candidateDocs: any[] = [];
-        if (directCustSnap && directCustSnap.exists) {
-          candidateDocs.push(directCustSnap);
-        }
-        if (custByPhoneSnap && !custByPhoneSnap.empty) {
-          for (const d of custByPhoneSnap.docs) {
-            if (!candidateDocs.some((c) => c.id === d.id)) {
-              candidateDocs.push(d);
-            }
-          }
-        }
-
-        let custSnap: any = null;
-        let customerRef: any = null;
-        if (candidateDocs.length > 0) {
-          // Pick the customer record with the highest loyaltyPoints (or totalRentals)
-          candidateDocs.sort((a, b) => {
-            const ptsDiff = (Number(b.data()?.loyaltyPoints) || 0) - (Number(a.data()?.loyaltyPoints) || 0);
-            if (ptsDiff !== 0) return ptsDiff;
-            return (Number(b.data()?.totalRentals) || 0) - (Number(a.data()?.totalRentals) || 0);
-          });
-          custSnap = candidateDocs[0];
-          customerRef = custSnap.ref;
-        }
-
-        // Calculate loyalty points earned if not yet awarded
-        let loyaltyPointsEarnedOnPayment = 0;
-        let earnedDurationMins = 0;
-        if (!booking.loyaltyPointsEarned || booking.loyaltyPointsEarned <= 0) {
-          let durationMins = booking.durationMinutes;
-          if (typeof durationMins !== 'number' || isNaN(durationMins)) {
-            const start = booking.actualStartAt?.toDate ? booking.actualStartAt.toDate() : booking.scheduledStartAt?.toDate?.();
-            const end = booking.actualReturnAt?.toDate ? booking.actualReturnAt.toDate() : new Date();
-            if (start && end) {
-              durationMins = Math.max(0, (end.getTime() - start.getTime()) / 60000);
-            } else {
-              durationMins = 0;
-            }
-          }
-          earnedDurationMins = Math.round(durationMins);
-          const isDaily = booking.rentalType === 'daily';
-          const hourlyRule = loyaltyRules.find((r) => r.type === 'HOURLY_RIDE');
-          const dailyRule = loyaltyRules.find((r) => r.type === 'FULL_DAY_RIDE');
-          loyaltyPointsEarnedOnPayment = calculateRideLoyaltyPoints({
-            durationMinutes: earnedDurationMins,
-            rentalType: booking.rentalType,
-            isDaily,
-            hourlyRatePoints: hourlyRule?.points,
-            dailyRatePoints: dailyRule?.points,
-            amountPaid: effectiveAmount,
-            totalFare: totalFareDue,
-            hourlyRate: booking.hourlyRate || 50,
-          });
-        }
-
-        let loyaltyPointsRedeemed = 0;
-        let loyaltyDiscountAmount = 0;
-        let cashAmountPaid = effectiveAmount;
-        let paymentMethod = args.paymentMethod || 'cash';
-
-        if (custSnap && custSnap.exists && customerRef) {
-          const custData = custSnap.data()!;
-          const currentPoints = candidateDocs.reduce(
-            (max, d) => Math.max(max, Number(d.data()?.loyaltyPoints) || 0),
-            Number(custData.loyaltyPoints) || 0
-          );
-          const currentLifetime = Math.max(
-            currentPoints,
-            candidateDocs.reduce((max, d) => Math.max(max, Number(d.data()?.lifetimePoints) || 0), Number(custData.lifetimePoints) || 0)
-          );
-
-          if (args.redeemLoyalty && Number(args.pointsToRedeem) > 0) {
-            const ruleCalc = calculateLoyaltyRedemption({
-              availablePoints: currentPoints,
-              totalFare: totalFareDue,
-              baseRentalFare: booking.baseRentalFare ?? totalFareDue,
-              durationMinutes: booking.durationMinutes,
-              rentalType: booking.rentalType,
-              hourlyRate: booking.hourlyRate || 50,
-              rewards: loyaltyRewards,
-              redeemActive: true,
-            });
-            const requestedPoints = Math.min(Number(args.pointsToRedeem), currentPoints);
-            const discount = Number(args.loyaltyDiscountAmount) || ruleCalc.discountToApply;
-
-            if (requestedPoints > 0 && discount > 0) {
-              loyaltyPointsRedeemed = requestedPoints;
-              loyaltyDiscountAmount = Math.min(discount, totalFareDue);
-              cashAmountPaid = Math.max(0, totalFareDue - loyaltyDiscountAmount);
-              paymentMethod = cashAmountPaid > 0 ? 'mixed' : 'loyalty_points';
-            }
-          }
-
-          const redemptionCostKES = Number((loyaltyPointsRedeemed * 0.5).toFixed(2));
-          const currentRedemptionCost = Number(custData.loyaltyRedemptionCostKES) || 0;
-          const currentTotalSpent = Number(custData.totalSpent) || 0;
-          const newRedemptionCost = Number((currentRedemptionCost + redemptionCostKES).toFixed(2));
-          const newNetProfitKES = Number((currentTotalSpent - newRedemptionCost).toFixed(2));
-
-          const newBalance = Math.max(0, currentPoints - loyaltyPointsRedeemed + loyaltyPointsEarnedOnPayment);
-          const newLifetime = currentLifetime + loyaltyPointsEarnedOnPayment;
-          const newTier = calculateTier(newLifetime);
-
-          transaction.update(customerRef, {
-            loyaltyPoints: newBalance,
-            lifetimePoints: newLifetime,
-            membershipTier: newTier,
-            ...(loyaltyPointsRedeemed > 0 ? {
-              loyaltyRedemptionCostKES: newRedemptionCost,
-              loyaltyNetProfitKES: newNetProfitKES,
-            } : {}),
-            updatedAt: FieldValue.serverTimestamp(),
-          });
-
-          // Sync any duplicate customer records for this rider so they never show 0 points
-          for (let i = 1; i < candidateDocs.length; i++) {
-            transaction.update(candidateDocs[i].ref, {
-              loyaltyPoints: newBalance,
-              lifetimePoints: newLifetime,
-              membershipTier: newTier,
-              updatedAt: FieldValue.serverTimestamp(),
-            });
-          }
-
-          // Write REDEEM ledger entry if redeemed
-          if (loyaltyPointsRedeemed > 0) {
-            const redeemLedgerRef = adminDb!.collection('loyaltyTransactions').doc();
-            transaction.set(redeemLedgerRef, {
-              id: redeemLedgerRef.id,
-              businessId: bookingBusinessId,
-              customerId: customerRef.id,
-              customerName: booking.customerName || custData.name || 'Customer',
-              customerPhone: booking.customerPhone || custData.phone || '',
-              type: 'REDEEM',
-              points: -loyaltyPointsRedeemed,
-              source: 'payment_redemption',
-              rideId: bookingId,
-              bookingCode: booking.bookingCode,
-              idempotencyKey: `${bookingId}_payment_redemption`,
-              description: `Redeemed ${loyaltyPointsRedeemed} pts (KES ${loyaltyDiscountAmount} discount) on booking #${booking.bookingCode}`,
-              balanceBefore: currentPoints,
-              balanceAfter: currentPoints - loyaltyPointsRedeemed,
-              createdAt: FieldValue.serverTimestamp(),
-            });
-          }
-
-          // Write EARN ledger entry if points earned
-          if (loyaltyPointsEarnedOnPayment > 0) {
-            const earnLedgerRef = adminDb!.collection('loyaltyTransactions').doc();
-            const isDaily = booking.rentalType === 'daily';
-            transaction.set(earnLedgerRef, {
-              id: earnLedgerRef.id,
-              businessId: bookingBusinessId,
-              customerId: customerRef.id,
-              customerName: booking.customerName || custData.name || 'Customer',
-              customerPhone: booking.customerPhone || custData.phone || '',
-              type: 'EARN',
-              points: loyaltyPointsEarnedOnPayment,
-              source: isDaily ? 'completed_fullday_ride' : 'completed_hourly_ride',
-              rideId: bookingId,
-              bookingCode: booking.bookingCode,
-              idempotencyKey: `${bookingId}_payment_earn`,
-              description: isDaily
-                ? `Earned ${loyaltyPointsEarnedOnPayment} pts for completed full-day ride (#${booking.bookingCode})`
-                : `Earned ${loyaltyPointsEarnedOnPayment} pts for ${earnedDurationMins} min(s) ride (#${booking.bookingCode})`,
-              balanceBefore: currentPoints - loyaltyPointsRedeemed,
-              balanceAfter: newBalance,
-              createdAt: FieldValue.serverTimestamp(),
-            });
-          }
-        }
-
-        const rawRefInput = typeof args.paymentReference === 'string' ? args.paymentReference.trim().toUpperCase() : '';
-        const codeSuffix = `${String(booking.bookingCode || bookingId).replace(/[^A-Za-z0-9]/g, '').slice(-4).toUpperCase()}${Date.now().toString(36).slice(-3).toUpperCase()}`;
-        const generatedTxCode =
-          rawRefInput ||
-          booking.mpesaReceiptNumber ||
-          booking.transactionCode ||
-          (paymentMethod === 'loyalty_points'
-            ? `PTS-${codeSuffix}`
-            : paymentMethod === 'mpesa' || paymentMethod === 'mixed'
-            ? `MP-${codeSuffix}`
-            : `CSH-${codeSuffix}`);
-
-        transaction.update(bookingRef, {
-          paymentStatus: 'PAID',
-          bookingStatus: 'COMPLETED',
-          amountPaid: effectiveAmount,
-          paymentMethod,
-          paymentReference: generatedTxCode,
-          transactionCode: generatedTxCode,
-          ...((paymentMethod === 'mpesa' || paymentMethod === 'mixed') && rawRefInput
-            ? { mpesaReceiptNumber: rawRefInput }
-            : {}),
-          ...(customerRef ? { customerId: customerRef.id } : {}),
-          loyaltyPointsEarned: (booking.loyaltyPointsEarned || 0) + loyaltyPointsEarnedOnPayment,
-          ...(loyaltyPointsRedeemed > 0 ? {
-            loyaltyPointsRedeemed,
-            loyaltyDiscountAmount,
-            cashAmountPaid,
-          } : {}),
-          paymentConfirmedAt: FieldValue.serverTimestamp(),
-          paymentConfirmedBy: uid,
-          updatedAt: FieldValue.serverTimestamp(),
-        });
-
-        // Add payment record scoped to businessId
-        const paymentDocRef = paymentsCollection.doc();
-        transaction.set(paymentDocRef, {
-          id: paymentDocRef.id,
+        return commitBookingSettlementInTx(transaction, {
           businessId: bookingBusinessId,
           bookingId,
-          customerId: customerRef?.id || booking.customerId || null,
-          customerName: booking.customerName || 'Customer',
-          amount: effectiveAmount,
-          method: paymentMethod,
-          reference: generatedTxCode,
-          transactionCode: generatedTxCode,
-          notes: loyaltyPointsRedeemed > 0
-            ? `Payment: KES ${cashAmountPaid} ${paymentMethod === 'loyalty_points' ? '' : '(cash/mpesa)'} + ${loyaltyPointsRedeemed} loyalty pts (KES ${loyaltyDiscountAmount} discount)`
-            : (args.notes || 'Desk payment confirmed'),
+          bookingRef,
+          booking,
+          customerState,
+          amountReceived: args.amountReceived,
+          paymentMethod: args.paymentMethod || 'cash',
+          mpesaReceiptNumber:
+            (args.paymentMethod || 'cash') === 'mpesa' ? args.paymentReference || null : null,
+          redeemLoyalty: Boolean(args.redeemLoyalty),
+          pointsToRedeem: Number(args.pointsToRedeem) || 0,
+          loyaltyDiscountAmount: Number(args.loyaltyDiscountAmount) || 0,
+          loyaltyRewards,
+          loyaltyRules,
           recordedBy: uid,
-          status: 'COMPLETED',
-          timestamp: FieldValue.serverTimestamp(),
-          createdAt: FieldValue.serverTimestamp(),
-          updatedAt: FieldValue.serverTimestamp(),
+          notes: args.notes || 'Desk payment confirmed',
+          idempotencyKey: typeof args.idempotencyKey === 'string' ? args.idempotencyKey : undefined,
         });
       });
 
-      return NextResponse.json({ success: true });
+      return NextResponse.json({
+        success: true,
+        receiptNumber: settlementResult.receiptNumber,
+        receiptId: settlementResult.receiptId,
+        paymentId: settlementResult.paymentId,
+        result: settlementResult,
+      });
     }
 
     // ── return-bike ─────────────────────────────────────────────────────────────
@@ -357,7 +219,16 @@ export async function PATCH(
 
       await adminDb.runTransaction(async (transaction) => {
         // 1. ALL READS FIRST
-        const bookingSnap = await transaction.get(bookingRef);
+        const [bookingSnap, customerState] = await Promise.all([
+          transaction.get(bookingRef),
+          prepareBookingSettlementInTx(
+            transaction,
+            preBookingBusinessId,
+            bookingId,
+            preBooking.customerId,
+            preBooking.customerPhone
+          ),
+        ]);
         if (!bookingSnap.exists) throw new Error('Booking not found.');
 
         const booking = bookingSnap.data()!;
@@ -371,42 +242,25 @@ export async function PATCH(
           throw new Error('Can only return ACTIVE rentals.');
         }
 
-        const bikeRef = bikesCollection.doc(booking.bikeId);
-        const directCustomerRef = booking.customerId ? customersCollection.doc(booking.customerId) : null;
-        const phoneKeys = booking.customerPhone ? generatePhoneLookupKeys(booking.customerPhone).slice(0, 30) : [];
-        const custByPhoneQ = phoneKeys.length > 0
-          ? customersCollection.where('businessId', '==', bookingBusinessId).where('phone', 'in', phoneKeys).limit(10)
-          : null;
-
-        const [bikeSnap, directCustSnap, custByPhoneSnap] = await Promise.all([
-          transaction.get(bikeRef),
-          directCustomerRef ? transaction.get(directCustomerRef) : Promise.resolve(null as any),
-          custByPhoneQ ? transaction.get(custByPhoneQ) : Promise.resolve(null as any),
-        ]);
-
-        const candidateDocs: any[] = [];
-        if (directCustSnap && directCustSnap.exists) {
-          candidateDocs.push(directCustSnap);
-        }
-        if (custByPhoneSnap && !custByPhoneSnap.empty) {
-          for (const d of custByPhoneSnap.docs) {
-            if (!candidateDocs.some((c) => c.id === d.id)) {
-              candidateDocs.push(d);
-            }
+        let groupCheckoutDocRef: FirebaseFirestore.DocumentReference | null = null;
+        let shouldUpdateGroupCheckout = false;
+        if (booking.groupCheckoutId) {
+          groupCheckoutDocRef = adminDb!.collection('groupCheckouts').doc(booking.groupCheckoutId);
+          const groupSnap = await transaction.get(groupCheckoutDocRef);
+          const confirmedAtMs = groupSnap.exists
+            ? (groupSnap.data()?.leaderPresentConfirmedAt?.toMillis?.() ?? 0)
+            : 0;
+          const isPresenceFresh = Boolean(confirmedAtMs) && Date.now() - confirmedAtMs <= 30 * 60 * 1000;
+          if (!isPresenceFresh && args.leaderPresentConfirmed !== true) {
+            throw new Error('Group booking: the group leader must be confirmed physically present at the station before this bike can be returned.');
+          }
+          if (groupSnap.exists) {
+            shouldUpdateGroupCheckout = true;
           }
         }
 
-        let custSnap: any = null;
-        let customerRef: any = null;
-        if (candidateDocs.length > 0) {
-          candidateDocs.sort((a, b) => {
-            const ptsDiff = (Number(b.data()?.loyaltyPoints) || 0) - (Number(a.data()?.loyaltyPoints) || 0);
-            if (ptsDiff !== 0) return ptsDiff;
-            return (Number(b.data()?.totalRentals) || 0) - (Number(a.data()?.totalRentals) || 0);
-          });
-          custSnap = candidateDocs[0];
-          customerRef = custSnap.ref;
-        }
+        const bikeRef = bikesCollection.doc(booking.bikeId);
+        const bikeSnap = await transaction.get(bikeRef);
 
         // 2. ALL COMPUTATIONS
         let returnDate = new Date();
@@ -449,103 +303,84 @@ export async function PATCH(
           manuallyOverridden: manualCandidate !== undefined && manualCandidate !== null && Number(manualCandidate) !== autoCalculatedFare,
         };
 
-        // Loyalty Points Calculation (Per-minute formula, 60-point daily constant, capped at 60)
-        const roundedMins = Math.round(result.durationMinutes);
-        const hourlyRule = loyaltyRules.find((r) => r.type === 'HOURLY_RIDE');
-        const dailyRule = loyaltyRules.find((r) => r.type === 'FULL_DAY_RIDE');
-        const loyaltyPointsEarned = calculateRideLoyaltyPoints({
-          durationMinutes: roundedMins,
-          rentalType: booking.rentalType || (isDaily ? 'daily' : 'hourly'),
-          isDaily,
-          hourlyRatePoints: hourlyRule?.points,
-          dailyRatePoints: dailyRule?.points,
-          amountPaid: isPaid ? finalTotalFare : 0,
-          totalFare: finalTotalFare,
-          hourlyRate: booking.hourlyRate || 50,
-        });
-
-
-        // Compute loyalty points redemption if requested on return
-        let pointsDeducted = 0;
-        let loyaltyDiscount = 0;
-        let cashToPay = finalTotalFare;
-        let paymentMethodToRecord = args.paymentMethod || 'cash';
-
-        const custPoints = candidateDocs.reduce(
-          (max, d) => Math.max(max, Number(d.data()?.loyaltyPoints) || 0),
-          custSnap && custSnap.exists ? (Number(custSnap.data()?.loyaltyPoints) || 0) : 0
-        );
-
-        if (isPaid && custSnap && custSnap.exists && args.redeemLoyalty && Number(args.pointsToRedeem) > 0) {
-          const ruleCalc = calculateLoyaltyRedemption({
-            availablePoints: custPoints,
-            totalFare: finalTotalFare,
-            baseRentalFare,
-            durationMinutes: result.durationMinutes,
-            rentalType: booking.rentalType || (isDaily ? 'daily' : 'hourly'),
-            hourlyRate: booking.hourlyRate || 50,
-            rewards: loyaltyRewards,
-            redeemActive: true,
-          });
-          pointsDeducted = Math.min(Number(args.pointsToRedeem), custPoints);
-          loyaltyDiscount = Math.min(
-            Number(args.loyaltyDiscountAmount) || ruleCalc.discountToApply || (pointsDeducted * 0.5),
-            finalTotalFare
-          );
-          cashToPay = Math.max(0, finalTotalFare - loyaltyDiscount);
-          paymentMethodToRecord = cashToPay === 0 ? 'loyalty_points' : (pointsDeducted > 0 ? 'mixed' : (args.paymentMethod || 'cash'));
-        }
-
         // 3. ALL WRITES AFTER READS
-        const rawReturnRefInput = typeof args.paymentReference === 'string' ? args.paymentReference.trim().toUpperCase() : '';
-        const returnCodeSuffix = `${String(booking.bookingCode || bookingId).replace(/[^A-Za-z0-9]/g, '').slice(-4).toUpperCase()}${Date.now().toString(36).slice(-3).toUpperCase()}`;
-        const returnTxCode = isPaid
-          ? rawReturnRefInput ||
-            booking.mpesaReceiptNumber ||
-            booking.transactionCode ||
-            (paymentMethodToRecord === 'loyalty_points'
-              ? `PTS-${returnCodeSuffix}`
-              : paymentMethodToRecord === 'mpesa' || paymentMethodToRecord === 'mixed'
-              ? `MP-${returnCodeSuffix}`
-              : `CSH-${returnCodeSuffix}`)
-          : null;
-
-        // 3.1 Update Booking
-        transaction.update(bookingRef, {
+        const returnBookingCommon = {
           actualReturnAt: Timestamp.fromDate(returnDate),
-          bookingStatus: isPaid ? 'COMPLETED' : 'PAYMENT_PENDING',
-          paymentStatus: isPaid ? 'PAID' : 'PENDING',
-          amountPaid: isPaid ? finalTotalFare : 0,
-          ...(customerRef ? { customerId: customerRef.id } : {}),
-          ...(isPaid ? {
-            paymentMethod: paymentMethodToRecord,
-            paymentReference: returnTxCode,
-            transactionCode: returnTxCode,
-            ...((paymentMethodToRecord === 'mpesa' || paymentMethodToRecord === 'mixed') && rawReturnRefInput
-              ? { mpesaReceiptNumber: rawReturnRefInput }
-              : {}),
-          } : {}),
-          ...(pointsDeducted > 0 ? {
-            loyaltyPointsRedeemed: pointsDeducted,
-            loyaltyDiscountAmount: loyaltyDiscount,
-          } : {}),
-          ...(isPaid ? {
-            paymentConfirmedAt: FieldValue.serverTimestamp(),
-            paymentConfirmedBy: uid,
-          } : {}),
           durationMinutes: result.durationMinutes,
           billableHours: result.billableHours,
           baseRentalFare,
           drinksTotal,
           ...(drinksList.length > 0 ? { attachedDrinks: drinksList } : {}),
+          additionalFee: extraFee,
           totalFare: finalTotalFare,
+          grossFare: finalTotalFare,
           returnCondition: returnCondition || 'Good condition',
           returnNotes: returnNotes || '',
-          loyaltyPointsEarned,
-          updatedAt: FieldValue.serverTimestamp(),
-        });
+        };
 
-        // 3.2 Decrement stock for attached drinks/snacks from inventory
+        if (isPaid) {
+          const settlementResult = commitBookingSettlementInTx(transaction, {
+            businessId: bookingBusinessId,
+            bookingId,
+            bookingRef,
+            booking,
+            customerState,
+            grossFareOverride: finalTotalFare,
+            durationMinutesOverride: Math.round(result.durationMinutes),
+            amountReceived: args.amountReceived,
+            paymentMethod: args.paymentMethod || 'cash',
+            mpesaReceiptNumber:
+              (args.paymentMethod || 'cash') === 'mpesa' ? args.paymentReference || null : null,
+            redeemLoyalty: Boolean(args.redeemLoyalty),
+            pointsToRedeem: Number(args.pointsToRedeem) || 0,
+            loyaltyDiscountAmount: Number(args.loyaltyDiscountAmount) || 0,
+            loyaltyRewards,
+            loyaltyRules,
+            recordedBy: uid,
+            notes:
+              drinksTotal > 0
+                ? `Rental return + ${drinksList.map((d) => `${d.quantity}x ${d.name}`).join(', ')}`
+                : 'Completed on rental return',
+            idempotencyKey: typeof args.idempotencyKey === 'string' ? args.idempotencyKey : undefined,
+            bookingExtraUpdates: {
+              ...returnBookingCommon,
+              bookingStatus: 'COMPLETED',
+            },
+          });
+          calculatedResult.receiptNumber = settlementResult.receiptNumber;
+          calculatedResult.receiptId = settlementResult.receiptId;
+          calculatedResult.paymentId = settlementResult.paymentId;
+          calculatedResult.loyaltyEarned = settlementResult.pointsEarned;
+        } else {
+          // Unpaid return: record PAYMENT_PENDING and NEVER increment customer totalSpent/totalRentals or award loyalty points yet!
+          const existingDiscount = Number(booking.loyaltyDiscountAmount) || 0;
+          const netCollectible = Math.max(0, Number((finalTotalFare - existingDiscount).toFixed(2)));
+          transaction.update(bookingRef, {
+            ...returnBookingCommon,
+            bookingStatus: 'PAYMENT_PENDING',
+            paymentStatus: 'PENDING',
+            netCollectibleAmount: netCollectible,
+            paidCashAmount: 0,
+            cashAmountPaid: 0,
+            outstandingBalance: netCollectible,
+            amountPaid: existingDiscount,
+            loyaltyPointsEarned: 0,
+            rentalStatsCounted: false,
+            totalRentalsIncremented: false,
+            ...(customerState.customerRef ? { customerId: customerState.customerRef.id } : {}),
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+
+          if (customerState.custSnap?.exists && customerState.customerRef) {
+            transaction.update(customerState.customerRef, {
+              lastRentalAt: FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+          }
+          calculatedResult.loyaltyEarned = 0;
+        }
+
+        // Decrement stock for attached drinks/snacks from inventory
         for (const drink of drinksList) {
           if (drink.itemId) {
             const drinkDocRef = adminDb!.collection('businesses').doc(bookingBusinessId).collection('inventory').doc(drink.itemId);
@@ -557,7 +392,7 @@ export async function PATCH(
           }
         }
 
-        // 3.3 Update Bike
+        // Update Bike
         if (bikeSnap.exists) {
           const bikeData = bikeSnap.data()!;
           const isDamaged = returnCondition && returnCondition.toLowerCase().includes('damage');
@@ -567,148 +402,17 @@ export async function PATCH(
             status: newStatus,
             condition: returnCondition || bikeData.condition,
             totalRentals: (bikeData.totalRentals || 0) + 1,
-            totalRevenue: (bikeData.totalRevenue || 0) + finalTotalFare,
+            ...(isPaid ? { totalRevenue: (bikeData.totalRevenue || 0) + finalTotalFare } : {}),
             updatedAt: FieldValue.serverTimestamp(),
           });
         }
 
-        // 3.4 Update Customer (including loyalty points)
-        let targetCustomerId = customerRef ? customerRef.id : (booking.customerId || '');
-        let currentPoints = 0;
-        let newPoints = loyaltyPointsEarned;
-        if (custSnap && custSnap.exists && customerRef) {
-          const custData = custSnap.data()!;
-          currentPoints = custPoints;
-          const currentLifetime = Math.max(
-            currentPoints,
-            candidateDocs.reduce((max, d) => Math.max(max, Number(d.data()?.lifetimePoints) || 0), Number(custData.lifetimePoints) || 0)
-          );
-          newPoints = Math.max(0, currentPoints - pointsDeducted + loyaltyPointsEarned);
-          const newLifetime = currentLifetime + loyaltyPointsEarned;
-          const newTier = calculateTier(newLifetime);
-
-          const redemptionCostKES = Number((pointsDeducted * 0.5).toFixed(2));
-          const currentRedemptionCost = Number(custData.loyaltyRedemptionCostKES) || 0;
-          const currentTotalSpent = Number(custData.totalSpent) || 0;
-          const newRedemptionCost = Number((currentRedemptionCost + redemptionCostKES).toFixed(2));
-          const newNetProfitKES = Number((currentTotalSpent + finalTotalFare - newRedemptionCost).toFixed(2));
-
-          transaction.update(customerRef, {
-            totalRentals: (custData.totalRentals || 0) + 1,
-            totalSpent: currentTotalSpent + finalTotalFare,
-            totalMinutesRidden: (custData.totalMinutesRidden || 0) + roundedMins,
-            loyaltyPoints: newPoints,
-            lifetimePoints: newLifetime,
-            membershipTier: newTier,
-            ...(pointsDeducted > 0 ? {
-              loyaltyRedemptionCostKES: newRedemptionCost,
-              loyaltyNetProfitKES: newNetProfitKES,
-            } : {}),
-            lastRentalAt: FieldValue.serverTimestamp(),
-            updatedAt: FieldValue.serverTimestamp(),
-          });
-
-          // Sync any duplicate customer records for this rider so they never show 0 points
-          for (let i = 1; i < candidateDocs.length; i++) {
-            transaction.update(candidateDocs[i].ref, {
-              loyaltyPoints: newPoints,
-              lifetimePoints: newLifetime,
-              membershipTier: newTier,
-              updatedAt: FieldValue.serverTimestamp(),
-            });
-          }
-
-          // Log REDEEM ledger entry if points were used
-          if (pointsDeducted > 0) {
-            const redeemLedgerRef = adminDb!.collection('loyaltyTransactions').doc();
-            transaction.set(redeemLedgerRef, {
-              id: redeemLedgerRef.id,
-              businessId: bookingBusinessId,
-              customerId: customerRef.id,
-              customerName: booking.customerName || custData.name || 'Customer',
-              customerPhone: booking.customerPhone || custData.phone || '',
-              type: 'REDEEM',
-              points: -pointsDeducted,
-              source: 'return_checkout_redemption',
-              rideId: bookingId,
-              bookingCode: booking.bookingCode,
-              idempotencyKey: `${bookingId}_return_redemption`,
-              description: `Redeemed ${pointsDeducted} pts (KES ${loyaltyDiscount} discount) on return #${booking.bookingCode}`,
-              balanceBefore: currentPoints,
-              balanceAfter: currentPoints - pointsDeducted,
-              createdAt: FieldValue.serverTimestamp(),
-            });
-          }
-        } else if (booking.customerPhone) {
-          const newCustRef = customersCollection.doc();
-          targetCustomerId = newCustRef.id;
-          const newLifetime = loyaltyPointsEarned;
-          transaction.set(newCustRef, {
-            id: newCustRef.id,
-            businessId: bookingBusinessId,
-            name: booking.customerName || 'Customer',
-            phone: booking.customerPhone,
-            registrationNumber: booking.registrationNumber || booking.customerRegNumber || null,
-            totalRentals: 1,
-            totalSpent: finalTotalFare,
-            totalMinutesRidden: roundedMins,
-            loyaltyPoints: loyaltyPointsEarned,
-            lifetimePoints: newLifetime,
-            membershipTier: calculateTier(newLifetime),
-            walletBalance: 0,
-            lastRentalAt: FieldValue.serverTimestamp(),
-            createdAt: FieldValue.serverTimestamp(),
-            updatedAt: FieldValue.serverTimestamp(),
-          });
-        }
-
-        // 3.4b Write immutable loyalty transaction ledger entry
-        if (loyaltyPointsEarned > 0) {
-          const loyaltyLedgerRef = adminDb!.collection('loyaltyTransactions').doc();
-          const idempotencyKey = `${bookingId}_ride_completion`;
-          transaction.set(loyaltyLedgerRef, {
-            id: loyaltyLedgerRef.id,
-            businessId: bookingBusinessId,
-            customerId: targetCustomerId || booking.customerId || '',
-            customerName: booking.customerName || 'Customer',
-            customerPhone: booking.customerPhone || '',
-            type: 'EARN',
-            points: loyaltyPointsEarned,
-            source: isDaily ? 'completed_fullday_ride' : 'completed_hourly_ride',
-            rideId: bookingId,
-            bookingCode: booking.bookingCode,
-            idempotencyKey,
-            description: isDaily
-              ? `Earned ${loyaltyPointsEarned} pts for completed full-day ride (#${booking.bookingCode})`
-              : `Earned ${loyaltyPointsEarned} pts for ${roundedMins} min(s) ride (#${booking.bookingCode})`,
-            balanceBefore: currentPoints,
-            balanceAfter: newPoints,
-            createdAt: FieldValue.serverTimestamp(),
-          });
-        }
-
-        // 3.5 Create Ledger Payment Record (if paid)
-        if (isPaid && finalTotalFare > 0) {
-          const paymentDocRef = paymentsCollection.doc();
-          transaction.set(paymentDocRef, {
-            id: paymentDocRef.id,
-            businessId: bookingBusinessId,
-            bookingId,
-            customerId: booking.customerId || null,
-            customerName: booking.customerName || 'Customer',
-            amount: cashToPay,
-            method: paymentMethodToRecord,
-            reference: returnTxCode || '',
-            transactionCode: returnTxCode || '',
-            notes: pointsDeducted > 0
-              ? `Return settlement: KES ${cashToPay} (${paymentMethodToRecord}) + ${pointsDeducted} pts (KES ${loyaltyDiscount} discount)`
-              : (drinksTotal > 0 
-                ? `Rental return + ${drinksList.map(d => `${d.quantity}x ${d.name}`).join(', ')}` 
-                : 'Completed on rental return'),
-            recordedBy: uid,
-            status: 'COMPLETED',
-            timestamp: FieldValue.serverTimestamp(),
-            createdAt: FieldValue.serverTimestamp(),
+        // Update Parent Group Checkout tallies & leader presence
+        if (groupCheckoutDocRef && shouldUpdateGroupCheckout) {
+          transaction.update(groupCheckoutDocRef, {
+            returnedCount: FieldValue.increment(1),
+            leaderPresentConfirmedAt: FieldValue.serverTimestamp(),
+            leaderPresentConfirmedBy: uid,
             updatedAt: FieldValue.serverTimestamp(),
           });
         }
@@ -776,10 +480,22 @@ export async function PATCH(
       );
 
       let updatedBookingResult: any = null;
+      const isPaid = paid === true;
 
       await adminDb.runTransaction(async (transaction) => {
         // 1. ALL READS FIRST
-        const bookingSnap = await transaction.get(bookingRef);
+        const [bookingSnap, customerState] = await Promise.all([
+          transaction.get(bookingRef),
+          isPaid
+            ? prepareBookingSettlementInTx(
+                transaction,
+                preBookingBusinessId,
+                bookingId,
+                preBooking.customerId,
+                preBooking.customerPhone
+              )
+            : Promise.resolve(null),
+        ]);
         if (!bookingSnap.exists) throw new Error('Booking not found.');
 
         const booking = bookingSnap.data()!;
@@ -846,34 +562,71 @@ export async function PATCH(
         const currentFare = typeof booking.totalFare === 'number' ? booking.totalFare : (booking.amountExpected || 0);
         const updatedTotalFare = Number((currentFare + addedDrinksTotal).toFixed(2));
 
-        const isPaid = paid === true;
-        const currentAmountPaid = typeof booking.amountPaid === 'number' 
-          ? booking.amountPaid 
-          : (booking.paymentStatus === 'PAID' ? currentFare : 0);
-        const newAmountPaid = isPaid ? Number((currentAmountPaid + addedDrinksTotal).toFixed(2)) : currentAmountPaid;
-        const finalPaymentStatus = newAmountPaid >= updatedTotalFare 
-          ? 'PAID' 
-          : (booking.bookingStatus === 'COMPLETED' && !isPaid ? 'PENDING' : booking.paymentStatus);
+        // 3. ALL WRITES AFTER READS (via unified settlement engine if paid immediately)
+        if (isPaid && customerState) {
+          const settlementResult = commitBookingSettlementInTx(transaction, {
+            businessId: bookingBusinessId,
+            bookingId,
+            bookingRef,
+            booking,
+            customerState,
+            grossFareOverride: updatedTotalFare,
+            amountReceived: addedDrinksTotal,
+            paymentMethod: paymentMethod || 'cash',
+            mpesaReceiptNumber: (paymentMethod || 'cash') === 'mpesa' ? args.paymentReference || null : null,
+            recordedBy: uid,
+            notes: `Refreshments added to booking ${booking.bookingCode}: ${drinksList.map((d) => `${d.name} x${d.quantity}`).join(', ')}`,
+            idempotencyKey: typeof args.idempotencyKey === 'string' ? args.idempotencyKey : undefined,
+            isIncrementalCharge: true,
+            skipRentalCountIncrement: true,
+            bookingExtraUpdates: {
+              attachedDrinks: existingDrinks,
+              drinksTotal: updatedDrinksTotal,
+            },
+          });
 
-        // 3. ALL WRITES AFTER READS
-        const rawDrinkRef = typeof args.paymentReference === 'string' ? args.paymentReference.trim().toUpperCase() : '';
-        transaction.update(bookingRef, {
-          attachedDrinks: existingDrinks,
-          drinksTotal: updatedDrinksTotal,
-          totalFare: updatedTotalFare,
-          amountPaid: newAmountPaid,
-          paymentStatus: finalPaymentStatus,
-          ...(isPaid && rawDrinkRef
-            ? {
-                paymentReference: booking.paymentReference || rawDrinkRef,
-                transactionCode: booking.transactionCode || rawDrinkRef,
-                mpesaReceiptNumber: booking.mpesaReceiptNumber || rawDrinkRef,
-              }
-            : {}),
-          updatedAt: FieldValue.serverTimestamp(),
-        });
+          updatedBookingResult = {
+            totalFare: updatedTotalFare,
+            drinksTotal: updatedDrinksTotal,
+            attachedDrinks: existingDrinks,
+            paymentStatus: settlementResult.fullyPaid ? 'PAID' : 'PENDING',
+            amountPaid: Number((settlementResult.newCashPaid + (Number(booking.loyaltyDiscountAmount) || 0)).toFixed(2)),
+            receiptNumber: settlementResult.receiptNumber,
+            receiptId: settlementResult.receiptId,
+          };
+        } else {
+          const existingDiscount = Number(booking.loyaltyDiscountAmount) || 0;
+          const existingCashPaid =
+            booking.paidCashAmount !== undefined && booking.paidCashAmount !== null
+              ? Number(booking.paidCashAmount) || 0
+              : Math.max(0, (Number(booking.amountPaid) || 0) - existingDiscount);
+          const netCollectible = Math.max(0, Number((updatedTotalFare - existingDiscount).toFixed(2)));
+          const outstanding = Math.max(0, Number((netCollectible - existingCashPaid).toFixed(2)));
 
-        // Decrement inventory stock
+          transaction.update(bookingRef, {
+            attachedDrinks: existingDrinks,
+            drinksTotal: updatedDrinksTotal,
+            totalFare: updatedTotalFare,
+            grossFare: updatedTotalFare,
+            netCollectibleAmount: netCollectible,
+            paidCashAmount: existingCashPaid,
+            cashAmountPaid: existingCashPaid,
+            outstandingBalance: outstanding,
+            amountPaid: Number((existingCashPaid + existingDiscount).toFixed(2)),
+            paymentStatus: outstanding <= 0.5 ? 'PAID' : 'PENDING',
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+
+          updatedBookingResult = {
+            totalFare: updatedTotalFare,
+            drinksTotal: updatedDrinksTotal,
+            attachedDrinks: existingDrinks,
+            paymentStatus: outstanding <= 0.5 ? 'PAID' : 'PENDING',
+            amountPaid: existingCashPaid + existingDiscount,
+          };
+        }
+
+        // Decrement inventory stock once
         for (const { ref, drink } of invRefsWithDrinks) {
           transaction.update(ref, {
             remainingStock: FieldValue.increment(-Number(drink.quantity)),
@@ -881,38 +634,6 @@ export async function PATCH(
             updatedAt: FieldValue.serverTimestamp(),
           });
         }
-
-        // Record payment in payments collection if marked paid
-        if (isPaid) {
-          const paymentDocRef = adminDb!.collection('payments').doc();
-          transaction.set(paymentDocRef, {
-            id: paymentDocRef.id,
-            businessId: bookingBusinessId,
-            bookingId,
-            bookingCode: booking.bookingCode,
-            customerId: booking.customerId,
-            customerName: booking.customerName,
-            customerPhone: booking.customerPhone,
-            amount: addedDrinksTotal,
-            method: paymentMethod || 'cash',
-            reference: rawDrinkRef || '',
-            transactionCode: rawDrinkRef || '',
-            type: 'booking_drinks',
-            category: 'drink',
-            status: 'COMPLETED',
-            notes: `Refreshments added to booking ${booking.bookingCode}: ${drinksList.map(d => `${d.name} x${d.quantity}`).join(', ')}`,
-            createdAt: FieldValue.serverTimestamp(),
-            timestamp: FieldValue.serverTimestamp(),
-          });
-        }
-
-        updatedBookingResult = {
-          totalFare: updatedTotalFare,
-          drinksTotal: updatedDrinksTotal,
-          attachedDrinks: existingDrinks,
-          paymentStatus: finalPaymentStatus,
-          amountPaid: newAmountPaid,
-        };
       });
 
       return NextResponse.json({ success: true, result: updatedBookingResult });
@@ -953,29 +674,19 @@ export async function PATCH(
         }
 
         const bikeRef = bikesCollection.doc(booking.bikeId);
-        const customerRef = customersCollection.doc(booking.customerId);
+        const customerRef = booking.customerId ? customersCollection.doc(booking.customerId) : null;
         const bizRef = adminDb!.collection('businesses').doc(bookingBusinessId);
         const tenantCounterRef = adminDb!.collection('businesses').doc(bookingBusinessId).collection('settings').doc('counters');
+        const replBikeRef = replacementBikeId ? bikesCollection.doc(replacementBikeId) : null;
 
-        const reads: Promise<any>[] = [
+        const [bikeSnap, custSnap, bizSnap, counterSnap, receiptCounter, replBikeSnap] = await Promise.all([
           transaction.get(bikeRef),
-          transaction.get(customerRef),
+          customerRef ? transaction.get(customerRef) : Promise.resolve(null),
           transaction.get(bizRef),
           transaction.get(tenantCounterRef),
-        ];
-
-        let replBikeRef: FirebaseFirestore.DocumentReference | null = null;
-        if (replacementBikeId) {
-          replBikeRef = bikesCollection.doc(replacementBikeId);
-          reads.push(transaction.get(replBikeRef));
-        }
-
-        const results = await Promise.all(reads);
-        const bikeSnap = results[0];
-        const custSnap = results[1];
-        const bizSnap = results[2];
-        const counterSnap = results[3];
-        const replBikeSnap = replacementBikeId ? results[4] : null;
+          prepareReceiptCounterInTx(transaction, bookingBusinessId),
+          replBikeRef ? transaction.get(replBikeRef) : Promise.resolve(null),
+        ]);
 
         if (replacementBikeId) {
           if (!replBikeSnap || !replBikeSnap.exists) {
@@ -1035,7 +746,6 @@ export async function PATCH(
         };
 
         // 3. ALL WRITES
-        // 3.1 Update Booking
         const cancellationNoteText = isFree
           ? `Free swap / cancel within 10-minute grace window (${originalMinutes} min elapsed). No charge.`
           : `Bike swap / partial cancel: Ridden for ${originalMinutes} mins, time cut halfway to ${cutMinutes} mins. Charged 50% fare: KES ${finalFare}.`;
@@ -1044,13 +754,83 @@ export async function PATCH(
           ? `${cancellationNoteText} Note: ${swapNotes}` 
           : cancellationNoteText;
 
+        const paidSwap = !isFree && isPaid && finalFare > 0;
+        let swapReceiptId: string | null = null;
+        let swapReceiptNumber: string | null = null;
+
+        if (paidSwap) {
+          const paymentDocRef = paymentsCollection.doc();
+          const { commitReceiptIssueInTx } = await import('@/lib/receipts/issueReceipt');
+          const issued = commitReceiptIssueInTx(
+            transaction,
+            receiptCounter,
+            {
+              businessId: bookingBusinessId,
+              paymentId: paymentDocRef.id,
+              bookingId,
+              bookingCode: booking.bookingCode || null,
+              customerId: booking.customerId || null,
+              customerName: booking.customerName || 'Customer',
+              customerPhone: booking.customerPhone || null,
+              method: paymentMethod || 'cash',
+              amount: finalFare,
+              currency: 'KES',
+              recordedBy: uid,
+              notes: `50% Fare for bike swap: ${booking.bikeCode}`,
+            },
+            1
+          );
+          swapReceiptId = issued.receiptId;
+          swapReceiptNumber = issued.receiptNumber;
+
+          transaction.set(paymentDocRef, {
+            id: paymentDocRef.id,
+            businessId: bookingBusinessId,
+            bookingId,
+            bookingCode: booking.bookingCode || null,
+            customerId: booking.customerId || null,
+            customerName: booking.customerName || 'Customer',
+            customerPhone: booking.customerPhone || null,
+            amount: finalFare,
+            cashAmount: finalFare,
+            currency: 'KES',
+            method: paymentMethod || 'cash',
+            receiptId: swapReceiptId,
+            receiptNumber: swapReceiptNumber,
+            reference: swapReceiptNumber,
+            transactionCode: swapReceiptNumber,
+            notes: `50% Fare for bike swap: ${booking.bikeCode} (${originalMinutes} min ride cut to ${cutMinutes} min)`,
+            recordedBy: uid,
+            status: 'COMPLETED',
+            timestamp: FieldValue.serverTimestamp(),
+            createdAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
+
         transaction.update(bookingRef, {
           actualReturnAt: Timestamp.fromDate(returnDate),
           bookingStatus: 'CANCELLED',
           cancellationType,
           totalFare: finalFare,
-          amountPaid: isPaid ? finalFare : 0,
-          paymentStatus: isPaid ? 'PAID' : 'PENDING',
+          grossFare: finalFare,
+          netCollectibleAmount: finalFare,
+          paidCashAmount: paidSwap ? finalFare : 0,
+          cashAmountPaid: paidSwap ? finalFare : 0,
+          outstandingBalance: paidSwap || isFree ? 0 : finalFare,
+          amountPaid: paidSwap ? finalFare : 0,
+          paymentStatus: isFree || paidSwap ? 'PAID' : 'PENDING',
+          ...(swapReceiptId ? {
+            receiptIds: FieldValue.arrayUnion(swapReceiptId),
+            latestReceiptId: swapReceiptId,
+            latestReceiptNumber: swapReceiptNumber,
+            paymentReference: swapReceiptNumber,
+            transactionCode: swapReceiptNumber,
+            paymentConfirmedAt: FieldValue.serverTimestamp(),
+            paymentConfirmedBy: uid,
+          } : {}),
+          rentalStatsCounted: paidSwap,
+          totalRentalsIncremented: paidSwap,
           durationMinutes: cutMinutes,
           originalDurationMinutes: originalMinutes,
           returnNotes: fullNotes,
@@ -1064,7 +844,7 @@ export async function PATCH(
           ? `Defect reported on swap: ${defectReason || 'Customer reported bike defect'}`
           : 'Good condition';
 
-        if (bikeSnap.exists) {
+        if (bikeSnap && bikeSnap.exists) {
           const bikeData = bikeSnap.data()!;
           const bikeUpdates: Record<string, any> = {
             status: bikeNewStatus,
@@ -1072,8 +852,7 @@ export async function PATCH(
             updatedAt: FieldValue.serverTimestamp(),
           };
 
-          // If charged (>10 mins), update rental count and revenue
-          if (!isFree) {
+          if (paidSwap) {
             bikeUpdates.totalRentals = (bikeData.totalRentals || 0) + 1;
             bikeUpdates.totalRevenue = (bikeData.totalRevenue || 0) + finalFare;
           }
@@ -1123,33 +902,16 @@ export async function PATCH(
           });
         }
 
-        // 3.4 Update Customer if charged
-        if (!isFree && custSnap.exists) {
+        // 3.4 Update Customer ONLY when charged AND verified PAID
+        if (paidSwap && custSnap && custSnap.exists && customerRef) {
           const custData = custSnap.data()!;
+          const newTotalRentals = (custData.totalRentals || 0) + 1;
+          const newTotalSpent = Number(((custData.totalSpent || 0) + finalFare).toFixed(2));
           transaction.update(customerRef, {
-            totalRentals: (custData.totalRentals || 0) + 1,
-            totalSpent: (custData.totalSpent || 0) + finalFare,
-            updatedAt: FieldValue.serverTimestamp(),
-          });
-        }
-
-        // 3.5 If charged and paid, record in payments ledger
-        if (!isFree && isPaid && finalFare > 0) {
-          const paymentDocRef = paymentsCollection.doc();
-          transaction.set(paymentDocRef, {
-            id: paymentDocRef.id,
-            businessId: bookingBusinessId,
-            bookingId,
-            customerId: booking.customerId,
-            customerName: booking.customerName,
-            amount: finalFare,
-            method: paymentMethod || 'cash',
-            reference: '',
-            notes: `50% Fare for bike swap: ${booking.bikeCode} (${originalMinutes} min ride cut to ${cutMinutes} min)`,
-            recordedBy: uid,
-            status: 'COMPLETED',
-            timestamp: FieldValue.serverTimestamp(),
-            createdAt: FieldValue.serverTimestamp(),
+            totalRentals: newTotalRentals,
+            totalSpent: newTotalSpent,
+            'stats.totalRentals': newTotalRentals,
+            'stats.totalPaidAmount': newTotalSpent,
             updatedAt: FieldValue.serverTimestamp(),
           });
         }
@@ -1418,8 +1180,180 @@ export async function PATCH(
       return NextResponse.json({ success: true, message: 'Ride successfully activated.' });
     }
 
+    // ── attach-mpesa-receipt ────────────────────────────────────────────────────
+    if (action === 'attach-mpesa-receipt') {
+      const rawCode =
+        typeof args.receipt === 'string'
+          ? args.receipt
+          : typeof args.mpesaReceiptNumber === 'string'
+            ? args.mpesaReceiptNumber
+            : '';
+      const receipt = normalizeMpesaReceipt(rawCode);
+      if (!receipt || !MPESA_RECEIPT_REGEX.test(receipt) || !isRealMpesaReceipt(receipt, preBooking.bookingCode)) {
+        return NextResponse.json(
+          { error: 'Enter the exact 10-character M-Pesa code from the SMS (letters and digits only).' },
+          { status: 400 }
+        );
+      }
+
+      const [dupeTxSnap, dupeBookingSnap, linkedTxSnap, linkedPaySnap] = await Promise.all([
+        adminDb.collection('mpesaTransactions').where('mpesaReceiptNumber', '==', receipt).limit(5).get(),
+        bookingsCollection.where('mpesaReceiptNumber', '==', receipt).limit(5).get(),
+        adminDb.collection('mpesaTransactions').where('bookingId', '==', bookingId).limit(20).get(),
+        paymentsCollection.where('bookingId', '==', bookingId).limit(20).get(),
+      ]);
+
+      if (dupeTxSnap.docs.some((d) => d.data()?.bookingId !== bookingId)) {
+        return NextResponse.json(
+          { error: 'That M-Pesa code is already recorded against another payment.' },
+          { status: 409 }
+        );
+      }
+      if (dupeBookingSnap.docs.some((d) => d.id !== bookingId)) {
+        return NextResponse.json(
+          { error: 'That M-Pesa code is already linked to another booking.' },
+          { status: 409 }
+        );
+      }
+
+      let targetTxId: string | null = null;
+      await adminDb.runTransaction(async (transaction) => {
+        const bookingSnap = await transaction.get(bookingRef);
+        if (!bookingSnap.exists) throw new Error('Booking not found.');
+        const booking = bookingSnap.data()!;
+        const bookingBusinessId = booking.businessId || callerBusinessId;
+        if (!isPlatformAdmin && bookingBusinessId !== callerBusinessId) {
+          throw new Error('Forbidden: You cannot modify bookings for another organization.');
+        }
+
+        const existingGenuine = sanitizeMpesaReceipt(booking.mpesaReceiptNumber, booking.bookingCode);
+        if (existingGenuine && existingGenuine !== receipt) {
+          throw new Error('ALREADY_HAS_RECEIPT');
+        }
+
+        const txSnaps = await Promise.all(linkedTxSnap.docs.map((d) => transaction.get(d.ref)));
+        const paySnaps = await Promise.all(linkedPaySnap.docs.map((d) => transaction.get(d.ref)));
+
+        const requestedCheckoutId =
+          typeof args.checkoutRequestId === 'string' && args.checkoutRequestId.trim()
+            ? args.checkoutRequestId.trim()
+            : typeof booking.mpesaCheckoutRequestId === 'string' && booking.mpesaCheckoutRequestId.trim()
+              ? booking.mpesaCheckoutRequestId.trim()
+              : '';
+
+        const missingSuccessTxs = txSnaps.filter((s) => {
+          if (!s.exists) return false;
+          const d = s.data()!;
+          return d.status === 'SUCCESS' && !isRealMpesaReceipt(d.mpesaReceiptNumber, booking.bookingCode);
+        });
+        const matchedTx =
+          (requestedCheckoutId
+            ? missingSuccessTxs.find((s) => s.id === requestedCheckoutId)
+            : null) ||
+          missingSuccessTxs[missingSuccessTxs.length - 1] ||
+          null;
+        targetTxId = matchedTx?.id || requestedCheckoutId || null;
+
+        const patchedContributions = Array.isArray(booking.paymentContributions)
+          ? booking.paymentContributions.map((entry: unknown) => {
+              if (!entry || typeof entry !== 'object') return entry;
+              const record = entry as Record<string, unknown>;
+              const entryMethod = String(record.method || '').toLowerCase();
+              const isEntryMatch = targetTxId
+                ? record.id === targetTxId
+                : entryMethod === 'mpesa' && !isRealMpesaReceipt(record.reference, booking.bookingCode);
+              return isEntryMatch ? { ...record, reference: receipt } : entry;
+            })
+          : null;
+
+        transaction.update(bookingRef, {
+          mpesaReceiptNumber: receipt,
+          mpesaReceiptPending: false,
+          paymentReference: receipt,
+          transactionCode: receipt,
+          ...(patchedContributions ? { paymentContributions: patchedContributions } : {}),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+
+        if (matchedTx) {
+          transaction.update(matchedTx.ref, {
+            mpesaReceiptNumber: receipt,
+            transactionCode: receipt,
+            receiptPending: false,
+            receiptSource: 'manual',
+            receiptEnteredBy: uid,
+            receiptEnteredAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
+
+        for (const pSnap of paySnaps) {
+          if (!pSnap.exists) continue;
+          const pData = pSnap.data()!;
+          const pCheckout = typeof pData.mpesaCheckoutRequestId === 'string' ? pData.mpesaCheckoutRequestId : '';
+          const matchesCheckout = Boolean(targetTxId && pCheckout === targetTxId);
+          const isMpesaRowMissingRef =
+            (pData.method === 'mpesa' || pData.receiptPending === true || pData.reference === 'Receipt pending') &&
+            !isRealMpesaReceipt(pData.mpesaReceiptNumber || pData.reference, booking.bookingCode);
+          if (matchesCheckout || isMpesaRowMissingRef) {
+            transaction.update(pSnap.ref, {
+              mpesaReceiptNumber: receipt,
+              reference: receipt,
+              transactionCode: receipt,
+              receiptPending: false,
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+          }
+        }
+
+        const auditRef = adminDb!.collection('auditLogs').doc();
+        transaction.set(auditRef, {
+          id: auditRef.id,
+          businessId: bookingBusinessId,
+          action: 'MPESA_RECEIPT_ENTERED',
+          performedByUid: uid,
+          performedByEmail: callerEmail || null,
+          entityId: targetTxId || bookingId,
+          details: {
+            receipt,
+            bookingId,
+            bookingCode: booking.bookingCode || null,
+            checkoutRequestId: targetTxId || null,
+          },
+          timestamp: FieldValue.serverTimestamp(),
+          createdAt: FieldValue.serverTimestamp(),
+        });
+      });
+
+      return NextResponse.json({
+        success: true,
+        receipt,
+        receiptNumber: receipt,
+        mpesaReceiptNumber: receipt,
+      });
+    }
+
     return NextResponse.json({ error: 'Bad Request: Unknown action' }, { status: 400 });
   } catch (error: any) {
+    if (error instanceof HttpError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
+    if (error instanceof ConflictSettlementError) {
+      return NextResponse.json({ error: error.message }, { status: 409 });
+    }
+    const msg = String(error?.message || '');
+    if (msg === 'ALREADY_HAS_RECEIPT') {
+      return NextResponse.json(
+        { error: 'This booking already has a verified M-Pesa receipt code.' },
+        { status: 409 }
+      );
+    }
+    if (msg.startsWith('Forbidden:') || msg.startsWith('Security violation:')) {
+      return NextResponse.json({ error: msg }, { status: 403 });
+    }
+    if (msg.toLowerCase().includes('not found')) {
+      return NextResponse.json({ error: msg }, { status: 404 });
+    }
     console.error('Update booking action error:', error);
     return NextResponse.json({ error: error.message || 'An error occurred during booking state modification' }, { status: 500 });
   }
@@ -1432,10 +1366,15 @@ export async function DELETE(
   try {
     const { id: bookingId } = await ctx.params;
 
-    const { authContext, errorResponse } = await verifyApiAuth(req, {
-      requiredPermission: 'MANAGE_BOOKINGS',
-    });
+    const { authContext, errorResponse } = await verifyApiAuth(req);
     if (errorResponse) return errorResponse;
+
+    if (!hasAuthPermission(authContext!, 'MANAGE_BOOKINGS')) {
+      return NextResponse.json(
+        { error: "Forbidden: Missing required permission 'MANAGE_BOOKINGS'" },
+        { status: 403 }
+      );
+    }
 
     const { businessId: callerBusinessId, isPlatformAdmin } = authContext!;
     if (!adminDb) {
@@ -1453,6 +1392,33 @@ export async function DELETE(
 
     if (!isPlatformAdmin && bookingBusinessId !== callerBusinessId) {
       return NextResponse.json({ error: 'Forbidden: You cannot delete bookings for another organization.' }, { status: 403 });
+    }
+
+    // Data Integrity Guard: Never hard-delete settled/paid/completed financial records (must refund or cancel instead)
+    const paidCash = Number(booking.paidCashAmount ?? booking.cashAmountPaid ?? 0) || 0;
+    if (
+      booking.paymentStatus === 'PAID' ||
+      paidCash > 0 ||
+      booking.bookingStatus === 'COMPLETED' ||
+      (Array.isArray(booking.receiptIds) && booking.receiptIds.length > 0)
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            'Forbidden: Completed or settled bookings cannot be deleted. Process a refund via /api/payments/[id]/refund or cancel unpaid holds instead.',
+        },
+        { status: 409 }
+      );
+    }
+
+    if (booking.groupCheckoutId) {
+      const denied = await assertGroupPermissionOrLog(authContext!, 'GROUP_CHECKOUT_VIEW', {
+        action: 'delete-booking',
+        bookingId,
+        groupCheckoutId: booking.groupCheckoutId,
+        businessId: bookingBusinessId,
+      });
+      if (denied) return denied;
     }
 
     const batch = adminDb.batch();

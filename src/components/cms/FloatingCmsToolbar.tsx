@@ -20,6 +20,8 @@ import {
 export function FloatingCmsToolbar() {
   const {
     isSuperAdmin,
+    isOrgOwner,
+    canEdit,
     isEditMode,
     toggleEditMode,
     isPreviewDraft,
@@ -27,7 +29,7 @@ export function FloatingCmsToolbar() {
     toastMsg,
   } = useEgertonCmsGlobal();
 
-  if (!isSuperAdmin) {
+  if (!canEdit && !isSuperAdmin) {
     return null;
   }
 
@@ -51,7 +53,7 @@ export function FloatingCmsToolbar() {
           <div className="flex items-center gap-1.5 pr-2 border-r border-[#E2E5E2]">
             <span className="w-2.5 h-2.5 rounded-full bg-[#087F5B] animate-pulse"></span>
             <span className="text-[11px] font-bold uppercase tracking-wider text-[#087F5B]">
-              CMS Admin
+              {isOrgOwner ? 'Owner CMS' : 'CMS Admin'}
             </span>
           </div>
 

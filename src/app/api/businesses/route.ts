@@ -130,6 +130,7 @@ export async function POST(req: NextRequest) {
       status: 'active',
       subscriptionPlan: 'starter',
       mpesaEnabled: false,
+      groupCheckoutEnabled: false,
       settings: {
         pricing: {
           hourlyRate: settings?.pricing?.hourlyRate || 60,
@@ -208,7 +209,7 @@ export async function PATCH(req: NextRequest) {
     const body = await req.json();
     const targetBusinessId = (isPlatformAdmin && body.businessId) ? body.businessId : businessId;
 
-    const { name, phone, email, location, currency, timezone, status, subscriptionPlan, settings, codePrefix, portalEnabled, cmsApproved, mpesaEnabled, logoUrl } = body;
+    const { name, phone, email, location, currency, timezone, status, subscriptionPlan, settings, codePrefix, portalEnabled, cmsApproved, mpesaEnabled, groupCheckoutEnabled, logoUrl } = body;
 
     const updatePayload: Record<string, any> = {
       updatedAt: FieldValue.serverTimestamp(),
@@ -242,9 +243,24 @@ export async function PATCH(req: NextRequest) {
         updatePayload.mpesaEnabled = Boolean(mpesaEnabled);
         updatePayload['settings.modules.mpesaStkPush'] = Boolean(mpesaEnabled);
       }
+      if (groupCheckoutEnabled !== undefined) {
+        updatePayload.groupCheckoutEnabled = Boolean(groupCheckoutEnabled);
+        updatePayload['settings.modules.groupCheckout'] = Boolean(groupCheckoutEnabled);
+      }
     }
 
     if (settings) {
+      // Owner-tunable Group Check-Out limits (the feature itself is switched on/off by the Super-Admin only)
+      if (settings.groupCheckout && typeof settings.groupCheckout === 'object') {
+        const clamp = (v: any, lo: number, hi: number, fallback: number) => {
+          const n = Math.floor(Number(v));
+          return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback;
+        };
+        updatePayload['settings.groupCheckout'] = {
+          maxBikes: clamp(settings.groupCheckout.maxBikes, 2, 30, 10),
+          minCollateralItems: clamp(settings.groupCheckout.minCollateralItems, 1, 5, 1),
+        };
+      }
       if (settings.pricing) updatePayload['settings.pricing'] = settings.pricing;
       if (settings.rental) updatePayload['settings.rental'] = settings.rental;
       if (settings.branding) {

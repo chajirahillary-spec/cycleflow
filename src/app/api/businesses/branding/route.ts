@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { adminDb, adminStorage } from '@/lib/firebase/admin';
+import { adminDb, getAdminStorageBucket } from '@/lib/firebase/admin';
+import { buildFirebaseDownloadUrl } from '@/lib/firebase/storageConfig';
 import { FieldValue } from 'firebase-admin/firestore';
 import { v4 as uuidv4 } from 'uuid';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
@@ -12,7 +13,8 @@ export async function POST(req: NextRequest) {
     if (errorResponse) return errorResponse;
 
     const { businessId, isPlatformAdmin } = authContext!;
-    if (!adminDb || !adminStorage) {
+    const bucket = getAdminStorageBucket();
+    if (!adminDb || !bucket) {
       return NextResponse.json({ error: 'Firebase Admin SDK not configured' }, { status: 500 });
     }
 
@@ -29,11 +31,11 @@ export async function POST(req: NextRequest) {
 
     const ext = file.name.split('.').pop() || 'png';
     const storagePath = `businesses/${targetBusinessId}/branding/logo_${Date.now()}.${ext}`;
-    const bucket = adminStorage.bucket();
     const storageFile = bucket.file(storagePath);
 
     const downloadToken = uuidv4();
     await storageFile.save(buffer, {
+      resumable: false,
       metadata: {
         contentType: file.type || 'image/png',
         metadata: {
@@ -42,10 +44,7 @@ export async function POST(req: NextRequest) {
       },
     });
 
-    const bucketName = process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET || bucket.name;
-    const logoUrl = `https://firebasestorage.googleapis.com/v0/b/${bucketName}/o/${encodeURIComponent(
-      storagePath
-    )}?alt=media&token=${downloadToken}`;
+    const logoUrl = buildFirebaseDownloadUrl(bucket.name, storagePath, downloadToken);
 
     // Update Firestore business doc
     await adminDb.collection('businesses').doc(targetBusinessId).update({

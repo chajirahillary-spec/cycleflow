@@ -69,6 +69,10 @@ function isBusinessMpesaEnabled(b: PlatformBusiness): boolean {
   return false;
 }
 
+function isBusinessGroupCheckoutEnabled(b: PlatformBusiness): boolean {
+  return Boolean(b.groupCheckoutEnabled || b.settings?.modules?.groupCheckout);
+}
+
 export default function PlatformAdminPage() {
   const { user } = useAuth();
   const { switchBusiness } = useTenant();
@@ -99,6 +103,7 @@ export default function PlatformAdminPage() {
   const [editPrefix, setEditPrefix] = useState('');
   const [editCmsApproved, setEditCmsApproved] = useState(false);
   const [editMpesaEnabled, setEditMpesaEnabled] = useState(false);
+  const [editGroupCheckoutEnabled, setEditGroupCheckoutEnabled] = useState(false);
   const [savingEdit, setSavingEdit] = useState(false);
 
   // Delete Modal State
@@ -648,6 +653,37 @@ export default function PlatformAdminPage() {
     }
   };
 
+  const handleToggleGroupCheckoutAccess = async (b: PlatformBusiness) => {
+    if (!user) return;
+    const nextVal = !isBusinessGroupCheckoutEnabled(b);
+    setUpdatingId(b.id);
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch('/api/businesses', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          businessId: b.id,
+          groupCheckoutEnabled: nextVal,
+        }),
+      });
+      if (res.ok) {
+        showSuccess(`Group Check-Out ${nextVal ? 'enabled' : 'disabled'} for ${b.name}`);
+        await fetchBusinesses();
+      } else {
+        showError('Failed to update Group Check-Out access');
+      }
+    } catch (err) {
+      console.error('Failed to update Group Check-Out access:', err);
+      showError('Error updating Group Check-Out access');
+    } finally {
+      setUpdatingId(null);
+    }
+  };
+
   const handleToggleSuperAdmin = async (targetUser: UserProfile) => {
     const nextStatus = !targetUser.isPlatformAdmin;
     if (targetUser.email === user?.email && !nextStatus) {
@@ -690,6 +726,7 @@ export default function PlatformAdminPage() {
           codePrefix: editPrefix.trim().toUpperCase(),
           cmsApproved: editCmsApproved,
           mpesaEnabled: editMpesaEnabled,
+          groupCheckoutEnabled: editGroupCheckoutEnabled,
         }),
       });
       if (res.ok) {
@@ -1039,6 +1076,7 @@ export default function PlatformAdminPage() {
                           <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Total Revenue</th>
                           <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Plan</th>
                           <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">M-Pesa STK Push</th>
+                          <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Group Check-Out</th>
                           <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Customer Portal</th>
                           <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Website CMS</th>
                           <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Status</th>
@@ -1133,6 +1171,31 @@ export default function PlatformAdminPage() {
                             </td>
 
                             <td className="px-4 py-4">
+                              <div className="flex items-center gap-2.5">
+                                <button
+                                  type="button"
+                                  role="switch"
+                                  aria-checked={isBusinessGroupCheckoutEnabled(b)}
+                                  disabled={updatingId === b.id}
+                                  onClick={() => handleToggleGroupCheckoutAccess(b)}
+                                  className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none disabled:opacity-50 ${
+                                    isBusinessGroupCheckoutEnabled(b) ? 'bg-[#087F5B]' : 'bg-stone-300'
+                                  }`}
+                                  title={isBusinessGroupCheckoutEnabled(b) ? 'Click to disable Group Check-Out' : 'Click to enable Group Check-Out'}
+                                >
+                                  <span
+                                    className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-md ring-0 transition duration-200 ease-in-out ${
+                                      isBusinessGroupCheckoutEnabled(b) ? 'translate-x-5' : 'translate-x-0'
+                                    }`}
+                                  />
+                                </button>
+                                <span className={`font-mono text-[11px] font-bold ${isBusinessGroupCheckoutEnabled(b) ? 'text-[#087F5B]' : 'text-[#68736F]'}`}>
+                                  {isBusinessGroupCheckoutEnabled(b) ? 'ON' : 'OFF'}
+                                </span>
+                              </div>
+                            </td>
+
+                            <td className="px-4 py-4">
                               <div className="flex items-center gap-2">
                                 <button
                                   disabled={updatingId === b.id}
@@ -1213,6 +1276,7 @@ export default function PlatformAdminPage() {
                                     setEditPrefix(b.codePrefix || '');
                                     setEditCmsApproved(Boolean(b.cmsApproved || b.settings?.modules?.websiteCms));
                                     setEditMpesaEnabled(isMpesaOn);
+                                    setEditGroupCheckoutEnabled(isBusinessGroupCheckoutEnabled(b));
                                   }}
                                   className="p-1.5 text-stone-600 hover:text-[#17201D] hover:bg-stone-100 rounded-lg border border-[#E2E5E2] cursor-pointer"
                                   title="Edit organization"
@@ -3087,6 +3151,19 @@ export default function PlatformAdminPage() {
                     <div className="text-xs">
                       <span className="font-semibold text-[#17201D] block">Enable M-Pesa STK Push Payments</span>
                       <span className="text-[#68736F]">Allows customer-initiated Daraja M-Pesa STK Push prompts for this organization.</span>
+                    </div>
+                  </label>
+
+                  <label className="flex items-center gap-3 cursor-pointer p-2.5 rounded-xl bg-[#F8F9F8] border border-[#E2E5E2] hover:border-[#087F5B]/40 transition-colors">
+                    <input
+                      type="checkbox"
+                      checked={editGroupCheckoutEnabled}
+                      onChange={(e) => setEditGroupCheckoutEnabled(e.target.checked)}
+                      className="rounded bg-white border-[#E2E5E2] text-[#087F5B] focus:ring-[#087F5B] w-4 h-4 cursor-pointer"
+                    />
+                    <div className="text-xs">
+                      <span className="font-semibold text-[#17201D] block">Enable Group Check-Out</span>
+                      <span className="text-[#68736F]">Lets station staff dispatch many bikes under one leader who is liable for the group, with collateral held at the station.</span>
                     </div>
                   </label>
                 </div>

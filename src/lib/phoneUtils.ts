@@ -152,6 +152,38 @@ export function phoneMatchesQuery(candidatePhone: string | null | undefined, que
 }
 
 /**
+ * Canonical phone format for Firestore indexing & deduplication:
+ * normalized international digits-only form (e.g. "254724776462" or "254112345678").
+ * Falls back to stripped digits/string when non-Kenyan or incomplete so lookups remain deterministic.
+ */
+export function toCanonicalPhone(input: string | null | undefined): string {
+  if (!input || typeof input !== 'string') return '';
+  const norm = normalizeKenyanPhone(input);
+  if (norm.isValid && norm.digitsOnly) {
+    return norm.digitsOnly;
+  }
+  const stripped = input.replace(/[^\d]/g, '');
+  if (!stripped) return '';
+  if (stripped.startsWith('0') && stripped.length === 10) {
+    return `254${stripped.slice(1)}`;
+  }
+  if (stripped.length === 9 && (stripped.startsWith('7') || stripped.startsWith('1'))) {
+    return `254${stripped}`;
+  }
+  return stripped;
+}
+
+/**
+ * Compares two phone numbers using canonical Kenyan phone normalization.
+ */
+export function isSameCanonicalPhone(a: string | null | undefined, b: string | null | undefined): boolean {
+  const ca = toCanonicalPhone(a);
+  const cb = toCanonicalPhone(b);
+  if (!ca || !cb) return false;
+  return ca === cb;
+}
+
+/**
  * Normalizes university / student registration numbers for clean comparison
  * (e.g. "SC211-0042/2022" -> "SC21100422022")
  */

@@ -21,15 +21,29 @@ import {
   Star,
   Coffee,
   HelpCircle,
+  Download,
 } from 'lucide-react';
 import { useEgertonPageCms } from '@/context/EgertonCmsContext';
 import { VisualEditableText, VisualEditableImage } from '@/components/cms/VisualEditable';
+import PageHero from '@/components/public/PageHero';
+import { resolveBanner, sanitizeCmsImageUrl } from '@/lib/cms/imagePolicy';
+import { downloadEventIcs } from '@/lib/events/ics';
 
 type EventCategory = 'all' | 'Group Rides' | 'Workshops' | 'Social & Outreach';
+type TimeframeFilter = 'all' | 'upcoming' | 'past';
+
+function isPastEventDate(dateStr?: string): boolean {
+  if (!dateStr) return false;
+  const parsed = Date.parse(dateStr);
+  if (Number.isNaN(parsed)) return false;
+  return parsed + 24 * 60 * 60 * 1000 < Date.now();
+}
 
 export default function ActivitiesAndEventsPage() {
   const { content } = useEgertonPageCms('events');
+  const { content: galleryContent } = useEgertonPageCms('gallery');
   const [filter, setFilter] = useState<EventCategory>('all');
+  const [timeframeFilter, setTimeframeFilter] = useState<TimeframeFilter>('all');
   const [isRsvpOpen, setIsRsvpOpen] = useState(false);
   const [isProposalOpen, setIsProposalOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -49,8 +63,18 @@ export default function ActivitiesAndEventsPage() {
   const weeklyCadence = content.weeklyCadence && content.weeklyCadence.length > 0 ? content.weeklyCadence : [];
 
   const filteredEvents = events.filter((evt) => {
-    if (filter === 'all') return true;
-    return evt.category === filter;
+    const matchesCat = filter === 'all' || evt.category === filter;
+    if (!matchesCat) return false;
+    if (timeframeFilter === 'upcoming') return !isPastEventDate(evt.date);
+    if (timeframeFilter === 'past') return isPastEventDate(evt.date);
+    return true;
+  });
+
+  const resolvedMarqueeBanner = resolveBanner({
+    directImageUrl: content.marqueeImage,
+    placement: 'events_hero',
+    galleryItems: galleryContent.items,
+    fallbackAlt: content.marqueeTitle || 'Cyclo Festival',
   });
 
   const showToast = (msg: string) => {
@@ -88,24 +112,24 @@ export default function ActivitiesAndEventsPage() {
       )}
 
       {/* =========================================================================
-          SECTION 1: HERO
+          SECTION 1: HERO (Firebase Gallery + Adaptive Deep Jungle Scrim)
           ========================================================================= */}
-      <section className="relative w-full min-h-[520px] sm:min-h-[580px] lg:min-h-[640px] flex items-center pt-24 sm:pt-32 lg:pt-36 pb-12 sm:pb-16 lg:pb-20 px-margin-mobile lg:px-margin overflow-hidden bg-[#0F3628]">
-        {/* Background Image with Deep Jungle Scrim */}
-        <div
-          className="absolute inset-0 bg-cover bg-center -z-20 will-change-transform"
-          style={{
-            backgroundImage: `url('${
-              content.heroBackgroundImage ||
-              'https://lh3.googleusercontent.com/aida-public/AB6AXuDmiKCaBVpXpAFLYqmgeWnHcdksMvW4VxyiSnssxPQEe6hY8jVBvhh9AY6Gug3ENvXDFvYNmOxH0QiFYMf0apuQ2h9vcyfAC2OtmXnDdBOlPp8yqorcRhdBBvPMCAFPdBJCipvoP9PdDfSsLBNSo-QUo25MCMSpGzNhCXaDZ2rNXCCgeMZsQbyA84rgrqqQS5nwyfE5SbQCMHZWMMulpJESF77qU_i0eiM2AloOmVSW0-mcROnW-6U'
-            }')`,
-          }}
-        />
-        <div className="absolute inset-0 bg-gradient-to-r from-[#0F3628]/95 via-[#174D3A]/85 to-transparent -z-10" />
-        <div className="absolute inset-0 bg-gradient-to-t from-[#0F3628] via-transparent to-black/35 -z-10" />
-
-        {/* Content Container */}
-        <div className="max-w-[1240px] mx-auto w-full grid grid-cols-1 lg:grid-cols-12 gap-8 items-center z-10">
+      <PageHero
+        directImageUrl={content.heroBackgroundImage}
+        explicitSlides={content.heroSlides}
+        placement="events_hero"
+        galleryItems={galleryContent.items}
+        preferredContrastMode={content.heroContrastMode}
+        preferredFocalPoint={content.heroFocalPoint}
+        defaultTitle={content.heroHeadline || 'Activities, Rides & Gatherings.'}
+        defaultSubtitle={content.heroDescription}
+        fallbackAlt="Egerton Campus Cruisers cycling festival and peloton events"
+        breadcrumbs={[
+          { label: 'Home', href: '/egerton' },
+          { label: 'Activities & Events' },
+        ]}
+      >
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
           <div className="lg:col-span-8 flex flex-col gap-3.5 sm:gap-5 text-white">
             <div className="inline-flex items-center gap-2 bg-[#174D3A]/90 border border-white/20 backdrop-blur-md px-3.5 py-1.5 rounded-full w-fit shadow-md">
               <span className="w-2 h-2 rounded-full bg-[#F47A20] animate-pulse" />
@@ -195,7 +219,7 @@ export default function ActivitiesAndEventsPage() {
             </div>
           </div>
         </div>
-      </section>
+      </PageHero>
 
       {/* =========================================================================
           SECTION 2: FLAGSHIP ANNUAL FESTIVAL CARD
@@ -208,11 +232,8 @@ export default function ActivitiesAndEventsPage() {
                 pageKey="events"
                 path="marqueeImage"
                 label="Flagship Festival Image"
-                src={
-                  content.marqueeImage ||
-                  'https://lh3.googleusercontent.com/aida-public/AB6AXuDEaaQmvS1pAWj6RDXhJL9C-bJXNtMSUmygAQ2YRZvle1OZ6rFPXIRxxz6VE9cr7JqoOqd3yznnniWmZWo6oK5eUzFjAz_YUl9Mgoiue2-V_ZcslbqY6asUO2wR9G6HTRBs0sD5pCiIppZW8aCPiMCOF5mHh5pzsvNZyUaLnsAahp00JFsKtPDver0wDshhmRZRMD0wlHxyNeBw4d_eNg2toGuK9fBirfmmePj1_4ZiBCkIiF7rK_A'
-                }
-                alt="Cyclo Festival"
+                src={resolvedMarqueeBanner?.url || ''}
+                alt={resolvedMarqueeBanner?.alt || 'Cyclo Festival'}
                 folder="events"
                 className="w-full h-full object-cover"
               />
@@ -279,7 +300,7 @@ export default function ActivitiesAndEventsPage() {
                 ))}
               </div>
 
-              <div className="pt-2">
+              <div className="pt-2 flex flex-wrap items-center gap-3">
                 <button
                   type="button"
                   onClick={() => setIsRsvpOpen(true)}
@@ -287,6 +308,24 @@ export default function ActivitiesAndEventsPage() {
                 >
                   <span>RSVP for Cyclo-Festival Pass</span>
                   <ArrowRight className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    downloadEventIcs({
+                      id: 'marquee-cyclo-festival',
+                      title: content.marqueeTitle || 'The 3rd Annual Campus Cyclo-Festival',
+                      description: content.marqueeDescription,
+                      date: content.marqueeDate || 'November 14, 2026',
+                      time: '07:00 AM',
+                      location: content.marqueeLocation || 'Egerton University Sports Pavilion, Njoro',
+                    });
+                    showToast('Calendar invite (.ics) downloaded!');
+                  }}
+                  className="px-4 py-2.5 rounded-full bg-white/10 hover:bg-white/20 text-white border border-white/20 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#F47A20]" />
+                  <span>Add to Calendar (.ics)</span>
                 </button>
               </div>
             </div>
@@ -316,92 +355,146 @@ export default function ActivitiesAndEventsPage() {
               />
             </div>
 
-            {/* Filter Pills */}
-            <div className="flex flex-wrap items-center gap-2 bg-[#F1E6D5] p-1.5 rounded-full border border-[#E5D6C1] w-fit">
-              {(['all', 'Group Rides', 'Workshops', 'Social & Outreach'] as EventCategory[]).map((cat) => (
-                <button
-                  key={cat}
-                  type="button"
-                  onClick={() => setFilter(cat)}
-                  className={`px-4 py-1.5 rounded-full text-xs font-semibold uppercase tracking-wider transition-all cursor-pointer ${
-                    filter === cat
-                      ? 'bg-[#174D3A] text-white shadow-md'
-                      : 'text-[#77796F] hover:text-[#242821]'
-                  }`}
-                >
-                  {cat === 'all' ? 'All Events' : cat}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center gap-3">
+              {/* Timeframe Toggle */}
+              <div className="flex items-center gap-1 bg-white p-1 rounded-full border border-[#E5D6C1]">
+                {(['all', 'upcoming', 'past'] as TimeframeFilter[]).map((tf) => (
+                  <button
+                    key={tf}
+                    type="button"
+                    onClick={() => setTimeframeFilter(tf)}
+                    className={`px-3 py-1 rounded-full text-[11px] font-bold uppercase tracking-wider transition-all cursor-pointer ${
+                      timeframeFilter === tf
+                        ? 'bg-[#F47A20] text-white shadow-xs'
+                        : 'text-[#77796F] hover:text-[#242821]'
+                    }`}
+                  >
+                    {tf === 'all' ? 'All Dates' : tf}
+                  </button>
+                ))}
+              </div>
+
+              {/* Category Filter Pills */}
+              <div className="flex flex-wrap items-center gap-2 bg-[#F1E6D5] p-1.5 rounded-full border border-[#E5D6C1] w-fit">
+                {(['all', 'Group Rides', 'Workshops', 'Social & Outreach'] as EventCategory[]).map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setFilter(cat)}
+                    className={`px-4 py-1.5 rounded-full text-xs font-semibold uppercase tracking-wider transition-all cursor-pointer ${
+                      filter === cat
+                        ? 'bg-[#174D3A] text-white shadow-md'
+                        : 'text-[#77796F] hover:text-[#242821]'
+                    }`}
+                  >
+                    {cat === 'all' ? 'All Events' : cat}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
 
           {/* Dynamic Events Grid */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6 lg:gap-8">
-            {filteredEvents.map((evt, idx) => (
-              <div
-                key={evt.id || idx}
-                className="adventure-card flex flex-col justify-between overflow-hidden group border border-[#E5D6C1]"
+          {filteredEvents.length === 0 ? (
+            <div className="bg-white rounded-3xl border border-dashed border-[#E5D6C1] p-10 text-center max-w-lg mx-auto">
+              <Calendar className="w-10 h-10 text-[#174D3A]/60 mx-auto mb-3" />
+              <h3 className="text-base font-bold text-[#0F3628] mb-1">No matching events</h3>
+              <p className="text-xs text-[#77796F] mb-4">
+                Try switching the date filter or selecting a different club category.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setFilter('all');
+                  setTimeframeFilter('all');
+                }}
+                className="px-4 py-2 rounded-full bg-[#174D3A] text-white text-xs font-semibold cursor-pointer"
               >
-                <div>
-                  <div className="relative h-48 w-full overflow-hidden bg-black/10">
-                    <VisualEditableImage
-                      pageKey="events"
-                      path={`events.${idx}.image`}
-                      label={`${evt.title} Cover`}
-                      src={evt.image}
-                      alt={evt.title}
-                      folder="events"
-                      className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
-                    />
-                    <div className="absolute top-4 left-4 pointer-events-none">
-                      <span className="text-[11px] font-bold uppercase px-3 py-1 rounded-full bg-[#174D3A] text-white shadow-sm">
-                        {evt.category}
-                      </span>
+                Show All Scheduled Events
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-6 lg:gap-8">
+              {filteredEvents.map((evt, idx) => (
+                <div
+                  key={evt.id || idx}
+                  className="adventure-card flex flex-col justify-between overflow-hidden group border border-[#E5D6C1]"
+                >
+                  <div>
+                    <div className="relative h-48 w-full overflow-hidden bg-black/10">
+                      <VisualEditableImage
+                        pageKey="events"
+                        path={`events.${idx}.image`}
+                        label={`${evt.title} Cover`}
+                        src={sanitizeCmsImageUrl(evt.image)}
+                        alt={evt.title}
+                        folder="events"
+                        className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
+                      />
+                      <div className="absolute top-4 left-4 pointer-events-none">
+                        <span className="text-[11px] font-bold uppercase px-3 py-1 rounded-full bg-[#174D3A] text-white shadow-sm">
+                          {evt.category}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="p-6">
+                      <div className="flex items-center gap-2 text-xs text-[#F47A20] font-bold mb-2">
+                        <Clock className="w-3.5 h-3.5" />
+                        <span>{evt.date} &bull; {evt.time}</span>
+                      </div>
+                      <VisualEditableText
+                        pageKey="events"
+                        path={`events.${idx}.title`}
+                        label={`Event ${idx + 1} Title`}
+                        value={evt.title}
+                        className="font-headline-sm text-[#242821] mb-2 block"
+                        as="h3"
+                      />
+                      <VisualEditableText
+                        pageKey="events"
+                        path={`events.${idx}.description`}
+                        label={`Event ${idx + 1} Description`}
+                        value={evt.description}
+                        isMultiline
+                        className="text-xs text-[#77796F] leading-relaxed mb-4 block"
+                        as="p"
+                      />
+                      <div className="text-xs text-[#286B4B] font-semibold bg-[#EAF4EE] p-2.5 rounded-xl">
+                        {evt.logistics}
+                      </div>
                     </div>
                   </div>
 
-                  <div className="p-6">
-                    <div className="flex items-center gap-2 text-xs text-[#F47A20] font-bold mb-2">
-                      <Clock className="w-3.5 h-3.5" />
-                      <span>{evt.date} &bull; {evt.time}</span>
-                    </div>
-                    <VisualEditableText
-                      pageKey="events"
-                      path={`events.${idx}.title`}
-                      label={`Event ${idx + 1} Title`}
-                      value={evt.title}
-                      className="font-headline-sm text-[#242821] mb-2 block"
-                      as="h3"
-                    />
-                    <VisualEditableText
-                      pageKey="events"
-                      path={`events.${idx}.description`}
-                      label={`Event ${idx + 1} Description`}
-                      value={evt.description}
-                      isMultiline
-                      className="text-xs text-[#77796F] leading-relaxed mb-4 block"
-                      as="p"
-                    />
-                    <div className="text-xs text-[#286B4B] font-semibold bg-[#EAF4EE] p-2.5 rounded-xl">
-                      {evt.logistics}
+                  <div className="px-6 pb-6 pt-3 border-t border-[#E5D6C1] flex items-center justify-between gap-2">
+                    <span className="text-xs text-[#77796F] font-medium">{evt.spotsLeft} Spots Open</span>
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          downloadEventIcs(evt);
+                          showToast(`Saved "${evt.title}" to your calendar!`);
+                        }}
+                        title="Download .ics calendar invite"
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#174D3A] hover:text-[#0F3628] px-2.5 py-1 rounded-full bg-[#F1E6D5]/70 hover:bg-[#F1E6D5] transition-colors cursor-pointer"
+                      >
+                        <Download className="w-3 h-3" />
+                        <span>.ICS</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsRsvpOpen(true)}
+                        className="text-xs font-bold text-[#F47A20] hover:text-[#E06810] uppercase tracking-wider inline-flex items-center gap-1 transition-colors cursor-pointer"
+                      >
+                        <span>Reserve RSVP</span>
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   </div>
                 </div>
-
-                <div className="px-6 pb-6 pt-3 border-t border-[#E5D6C1] flex items-center justify-between">
-                  <span className="text-xs text-[#77796F] font-medium">{evt.spotsLeft} Spots Open</span>
-                  <button
-                    type="button"
-                    onClick={() => setIsRsvpOpen(true)}
-                    className="text-xs font-bold text-[#F47A20] hover:text-[#E06810] uppercase tracking-wider inline-flex items-center gap-1 transition-colors cursor-pointer"
-                  >
-                    <span>Reserve RSVP</span>
-                    <ChevronRight className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
       </section>
 

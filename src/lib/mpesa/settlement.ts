@@ -19,7 +19,18 @@ import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { adminDb } from '@/lib/firebase/admin';
 import { calculateRideLoyaltyPoints, calculateTier, getLoyaltyConfig } from '@/lib/loyaltyEngine';
 import { generatePhoneLookupKeys, normalizeKenyanPhone } from '@/lib/phoneUtils';
+import {
+  ReceiptCounterState,
+  commitReceiptIssueInTx,
+  prepareReceiptCounterInTx,
+} from '@/lib/receipts/issueReceipt';
 import { classifyResultCode, classifyFailureCategory, friendlyResultMessage } from './daraja';
+import {
+  MPESA_RECEIPT_REGEX,
+  isRealMpesaReceipt as isStrictMpesaReceipt,
+} from './receipt';
+
+export { MPESA_RECEIPT_REGEX };
 
 export const MPESA_TX_COLLECTION = 'mpesaTransactions';
 
@@ -81,6 +92,35 @@ export function parseCallbackMetadata(items: Array<{ Name: string; Value?: unkno
   };
 }
 
+/** Trim + upper-case a receipt code. Returns null for empty input. */
+export function normalizeMpesaReceipt(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const v = value.trim().toUpperCase();
+  return v ? v : null;
+}
+
+/**
+ * True when `value` is a genuine Safaricom receipt and does not match an optional
+ * booking/sale code or synthetic placeholder (`MP-XXXXXX`, `CONFIRMED`, `Receipt pending`, etc.).
+ */
+export function isRealMpesaReceipt(
+  value: unknown,
+  fallbackCode?: string | null
+): value is string {
+  if (isStrictMpesaReceipt(value, fallbackCode)) return true;
+  const v = normalizeMpesaReceipt(value);
+  if (!v) return false;
+  // Daraja receipt codes are contiguous uppercase alphanumerics; reject spaces/hyphens (`MP-...`, `Receipt pending`, `BK-...`)
+  // and synthetic status literals while still accommodating non-10-char Daraja codes if ever returned.
+  if (!/^[A-Z0-9]{8,20}$/.test(v)) return false;
+  if (v === 'CONFIRMED' || v === 'RECEIPTPENDING' || v === 'UNDEFINED') return false;
+  if (fallbackCode) {
+    const cleanFallback = fallbackCode.trim().toUpperCase().replace(/\s+/g, '');
+    if (cleanFallback && v === cleanFallback) return false;
+  }
+  return true;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Balance helpers (shared by the STK route, the cash route and settlement)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -103,8 +143,13 @@ export function isSamePhone(a: string | null | undefined, b: string | null | und
 export function computeBookingBalance(b: FirebaseFirestore.DocumentData) {
   const total = Number(b.totalFare ?? b.amountExpected ?? 0) || 0;
   const loyaltyDiscount = Number(b.loyaltyDiscountAmount) || 0;
-  // `amountPaid` includes the loyalty discount once points were redeemed — strip it to get cash.
-  const cashPaid = Math.max(0, (Number(b.amountPaid) || 0) - loyaltyDiscount);
+  // Prefer explicit paidCashAmount / cashAmountPaid; otherwise strip loyalty discount from amountPaid.
+  const cashPaid =
+    b.paidCashAmount !== undefined && b.paidCashAmount !== null
+      ? Number(b.paidCashAmount) || 0
+      : b.cashAmountPaid !== undefined && b.cashAmountPaid !== null
+      ? Number(b.cashAmountPaid) || 0
+      : Math.max(0, (Number(b.amountPaid) || 0) - loyaltyDiscount);
   const due = Math.max(0, total - loyaltyDiscount - cashPaid);
   return { total, loyaltyDiscount, cashPaid, due };
 }
@@ -198,6 +243,9 @@ interface BookingContributionParams extends ContributionCommon {
   custSnap: FirebaseFirestore.DocumentSnapshot | null;
   customerRef: FirebaseFirestore.DocumentReference | null;
   extraCustomerRefs: FirebaseFirestore.DocumentReference[];
+  receiptCounter: ReceiptCounterState;
+  earnLedgerRef: FirebaseFirestore.DocumentReference;
+  earnLedgerExists: boolean;
   txLoyaltyPoints: number;
   txLoyaltyDiscount: number;
   hourlyRatePoints?: number;
@@ -210,12 +258,15 @@ interface ContributionResult {
   balanceRemaining: number;
   overpaid: number;
   contributionCount: number;
+  receiptId: string;
+  receiptNumber: string;
 }
 
 function buildContributionEntry(
   p: ContributionCommon,
   parentCustomerPhone: string | null | undefined,
-  parentCustomerName: string
+  parentCustomerName: string,
+  refOverride?: string
 ): ContributionEntry {
   const isThirdParty = !!parentCustomerPhone && !isSamePhone(p.payerPhone, parentCustomerPhone);
   return {
@@ -225,7 +276,7 @@ function buildContributionEntry(
     payerName: (p.payerName && p.payerName.trim()) || (isThirdParty ? 'Friend' : parentCustomerName),
     payerPhoneMasked: maskPhone(p.payerPhone),
     isThirdParty,
-    reference: p.resolvedRefCode,
+    reference: refOverride || p.resolvedRefCode,
     paidAt: Timestamp.now(),
   };
 }
@@ -255,39 +306,74 @@ function writeBookingContribution(
   const effectiveLoyaltyDiscount = existingLoyaltyDiscount + txLoyaltyDiscount;
   const effectiveCashDue = Math.max(0, totalFareDue - effectiveLoyaltyDiscount);
 
-  const previousCash = computeBookingBalance(booking).cashPaid;
+  const previousCash =
+    booking.paidCashAmount !== undefined && booking.paidCashAmount !== null
+      ? Number(booking.paidCashAmount) || 0
+      : booking.cashAmountPaid !== undefined && booking.cashAmountPaid !== null
+      ? Number(booking.cashAmountPaid) || 0
+      : computeBookingBalance(booking).cashPaid;
   const newCashPaid = Number((previousCash + p.paidAmount).toFixed(2));
   const fullyPaid = newCashPaid + 0.5 >= effectiveCashDue; // tolerate rounding (STK amounts are Math.ceil'd)
   const overpaid = Math.max(0, Number((newCashPaid - effectiveCashDue).toFixed(2)));
+  const outstandingBalance = Math.max(0, Number((effectiveCashDue - newCashPaid).toFixed(2)));
 
-  // Loyalty: award once, when the booking becomes fully paid.
+  // Loyalty: award once, deterministically, ONLY when the booking becomes fully PAID.
   let pointsEarned = 0;
   let earnedDurationMins = 0;
-  if (fullyPaid && (!booking.loyaltyPointsEarned || booking.loyaltyPointsEarned <= 0)) {
-    let durationMins = booking.durationMinutes;
-    if (typeof durationMins !== 'number' || isNaN(durationMins)) {
-      const start = booking.actualStartAt?.toDate?.() ?? booking.scheduledStartAt?.toDate?.();
-      const end = booking.actualReturnAt?.toDate?.() ?? new Date();
-      durationMins = start && end ? Math.max(0, (end.getTime() - start.getTime()) / 60000) : 0;
+  const alreadyAwarded = Number(booking.loyaltyPointsEarned) > 0 || p.earnLedgerExists;
+  if (fullyPaid && !alreadyAwarded) {
+    if (Number(booking.pendingGroupBonusPoints) > 0) {
+      pointsEarned = Number(booking.pendingGroupBonusPoints);
+    } else if (!booking.isGroupBooking) {
+      let durationMins = booking.durationMinutes;
+      if (typeof durationMins !== 'number' || isNaN(durationMins)) {
+        const start = booking.actualStartAt?.toDate?.() ?? booking.scheduledStartAt?.toDate?.();
+        const end = booking.actualReturnAt?.toDate?.() ?? new Date();
+        durationMins = start && end ? Math.max(0, (end.getTime() - start.getTime()) / 60000) : 0;
+      }
+      earnedDurationMins = Math.round(durationMins);
+      const hourlyPts = p.hourlyRatePoints ?? 10;
+      const dailyPts = p.dailyRatePoints ?? 60;
+      pointsEarned = calculateRideLoyaltyPoints({
+        durationMinutes: earnedDurationMins,
+        rentalType: booking.rentalType,
+        isDaily: booking.rentalType === 'daily',
+        hourlyRatePoints: hourlyPts,
+        dailyRatePoints: dailyPts,
+        amountPaid: newCashPaid + effectiveLoyaltyDiscount,
+        totalFare: totalFareDue,
+        hourlyRate: booking.hourlyRate || 50,
+      });
     }
-    earnedDurationMins = Math.round(durationMins);
-    const hourlyPts = p.hourlyRatePoints ?? 10;
-    const dailyPts = p.dailyRatePoints ?? 60;
-    pointsEarned = calculateRideLoyaltyPoints({
-      durationMinutes: earnedDurationMins,
-      rentalType: booking.rentalType,
-      isDaily: booking.rentalType === 'daily',
-      hourlyRatePoints: hourlyPts,
-      dailyRatePoints: dailyPts,
-      amountPaid: newCashPaid + effectiveLoyaltyDiscount,
-      totalFare: totalFareDue,
-      hourlyRate: booking.hourlyRate || 50,
-    });
   }
 
-  // ── Customer (rider) loyalty writes — points always belong to the RIDER, never the payer ──
+  // Issue immutable canonical receipt (`RCP-...`) inside the same transaction
+  const issuedReceipt = commitReceiptIssueInTx(
+    t,
+    p.receiptCounter,
+    {
+      businessId: booking.businessId,
+      paymentId: p.paymentRef.id,
+      bookingId,
+      bookingCode: booking.bookingCode || null,
+      customerId: customerRef?.id || booking.customerId || null,
+      customerName: booking.customerName || 'Customer',
+      customerPhone: booking.customerPhone || null,
+      method: p.method,
+      amount: p.paidAmount,
+      discountSettled: txLoyaltyDiscount,
+      currency: 'KES',
+      mpesaReceiptNumber: p.method === 'mpesa' ? (p.receiptNumber || null) : null,
+      mpesaCheckoutRequestId: p.checkoutRequestId || null,
+      recordedBy: p.recordedBy,
+    },
+    1
+  );
+
+  // ── Customer (rider) loyalty & spend writes — points & spend always reflect verified payments ──
   let pointsDeducted = 0;
   let appliedDiscount = txLoyaltyDiscount;
+  let incrementedRentals = false;
   if (custSnap?.exists && customerRef) {
     const cust = custSnap.data()!;
     const currentPoints = Number(cust.loyaltyPoints) || 0;
@@ -300,87 +386,95 @@ function writeBookingContribution(
 
     const currentRentals = Number(cust.totalRentals) || 0;
     const isBookingDone = booking.bookingStatus === 'COMPLETED' || booking.bookingStatus === 'PAYMENT_PENDING';
-    const newTotalRentals = fullyPaid && isBookingDone && !booking.totalRentalsIncremented ? currentRentals + 1 : currentRentals;
+    const alreadyCounted = Boolean(booking.rentalStatsCounted || booking.totalRentalsIncremented);
+    incrementedRentals = fullyPaid && isBookingDone && !alreadyCounted;
+    const newTotalRentals = incrementedRentals ? currentRentals + 1 : currentRentals;
     const currentTotalSpent = Number(cust.totalSpent) || 0;
     const newTotalSpent = Number((currentTotalSpent + p.paidAmount).toFixed(2));
 
-    if (pointsEarned > 0 || pointsDeducted > 0 || fullyPaid) {
-      const newBalance = Math.max(0, currentPoints - pointsDeducted + pointsEarned);
-      const newLifetime = currentLifetime + pointsEarned;
-      const newTier = calculateTier(newLifetime);
+    const newBalance = Math.max(0, currentPoints - pointsDeducted + pointsEarned);
+    const newLifetime = currentLifetime + pointsEarned;
+    const newTier = calculateTier(newLifetime);
 
-      const redemptionCostKES = Number((pointsDeducted * 0.5).toFixed(2));
-      const currentRedemptionCost = Number(cust.loyaltyRedemptionCostKES) || 0;
-      const newRedemptionCost = Number((currentRedemptionCost + redemptionCostKES).toFixed(2));
-      const newNetProfitKES = Number((newTotalSpent - newRedemptionCost).toFixed(2));
+    const redemptionCostKES = Number((pointsDeducted * 0.5).toFixed(2));
+    const currentRedemptionCost = Number(cust.loyaltyRedemptionCostKES) || 0;
+    const newRedemptionCost = Number((currentRedemptionCost + redemptionCostKES).toFixed(2));
+    const newNetProfitKES = Number((newTotalSpent - newRedemptionCost).toFixed(2));
 
-      t.update(customerRef, {
+    t.update(customerRef, {
+      loyaltyPoints: newBalance,
+      lifetimePoints: newLifetime,
+      membershipTier: newTier,
+      totalRentals: newTotalRentals,
+      totalSpent: newTotalSpent,
+      'stats.totalRentals': newTotalRentals,
+      'stats.totalPaidAmount': newTotalSpent,
+      'stats.availablePoints': newBalance,
+      ...(incrementedRentals ? { lastRentalAt: FieldValue.serverTimestamp() } : {}),
+      ...(pointsDeducted > 0
+        ? { loyaltyRedemptionCostKES: newRedemptionCost, loyaltyNetProfitKES: newNetProfitKES }
+        : {}),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    for (const extraRef of extraCustomerRefs) {
+      t.update(extraRef, {
         loyaltyPoints: newBalance,
         lifetimePoints: newLifetime,
         membershipTier: newTier,
         totalRentals: newTotalRentals,
         totalSpent: newTotalSpent,
-        ...(pointsDeducted > 0
-          ? { loyaltyRedemptionCostKES: newRedemptionCost, loyaltyNetProfitKES: newNetProfitKES }
-          : {}),
         updatedAt: FieldValue.serverTimestamp(),
       });
+    }
 
-      for (const extraRef of extraCustomerRefs) {
-        t.update(extraRef, {
-          loyaltyPoints: newBalance,
-          lifetimePoints: newLifetime,
-          membershipTier: newTier,
-          totalRentals: newTotalRentals,
-          totalSpent: newTotalSpent,
-          updatedAt: FieldValue.serverTimestamp(),
-        });
-      }
+    if (pointsDeducted > 0) {
+      const redeemDocId = `redeem_${bookingId}_${p.paymentRef.id}`;
+      const redeemLedgerRef = db.collection('loyaltyTransactions').doc(redeemDocId);
+      t.set(redeemLedgerRef, {
+        id: redeemDocId,
+        businessId: booking.businessId,
+        customerId: customerRef.id,
+        customerName: booking.customerName || cust.name || 'Customer',
+        customerPhone: booking.customerPhone || cust.phone || '',
+        type: 'REDEEM',
+        points: -pointsDeducted,
+        source: 'mpesa_payment_redemption',
+        rideId: bookingId,
+        bookingId,
+        bookingCode: booking.bookingCode,
+        paymentId: p.paymentRef.id,
+        idempotencyKey: redeemDocId,
+        description: `Redeemed ${pointsDeducted} pts (KES ${appliedDiscount} discount) on M-Pesa payment #${booking.bookingCode}`,
+        balanceBefore: currentPoints,
+        balanceAfter: currentPoints - pointsDeducted,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+    }
 
-      if (pointsDeducted > 0) {
-        const redeemLedgerRef = db.collection('loyaltyTransactions').doc();
-        t.set(redeemLedgerRef, {
-          id: redeemLedgerRef.id,
-          businessId: booking.businessId,
-          customerId: customerRef.id,
-          customerName: booking.customerName || cust.name || 'Customer',
-          customerPhone: booking.customerPhone || cust.phone || '',
-          type: 'REDEEM',
-          points: -pointsDeducted,
-          source: 'mpesa_payment_redemption',
-          rideId: bookingId,
-          bookingCode: booking.bookingCode,
-          idempotencyKey: `${bookingId}_mpesa_redemption`,
-          description: `Redeemed ${pointsDeducted} pts (KES ${appliedDiscount} discount) on M-Pesa payment #${booking.bookingCode}`,
-          balanceBefore: currentPoints,
-          balanceAfter: currentPoints - pointsDeducted,
-          createdAt: FieldValue.serverTimestamp(),
-        });
-      }
-
-      if (pointsEarned > 0) {
-        const isDaily = booking.rentalType === 'daily';
-        const ledgerRef = db.collection('loyaltyTransactions').doc();
-        t.set(ledgerRef, {
-          id: ledgerRef.id,
-          businessId: booking.businessId,
-          customerId: customerRef.id,
-          customerName: booking.customerName || cust.name || 'Customer',
-          customerPhone: booking.customerPhone || cust.phone || '',
-          type: 'EARN',
-          points: pointsEarned,
-          source: isDaily ? 'completed_fullday_ride' : 'completed_hourly_ride',
-          rideId: bookingId,
-          bookingCode: booking.bookingCode,
-          idempotencyKey: `${bookingId}_payment_earn`,
-          description: isDaily
-            ? `Earned ${pointsEarned} pts for completed full-day ride (#${booking.bookingCode})`
-            : `Earned ${pointsEarned} pts for ${earnedDurationMins} min(s) ride (#${booking.bookingCode})`,
-          balanceBefore: currentPoints - pointsDeducted,
-          balanceAfter: newBalance,
-          createdAt: FieldValue.serverTimestamp(),
-        });
-      }
+    if (pointsEarned > 0) {
+      const isDaily = booking.rentalType === 'daily';
+      t.set(p.earnLedgerRef, {
+        id: p.earnLedgerRef.id,
+        businessId: booking.businessId,
+        customerId: customerRef.id,
+        customerName: booking.customerName || cust.name || 'Customer',
+        customerPhone: booking.customerPhone || cust.phone || '',
+        type: 'EARN',
+        points: pointsEarned,
+        source: isDaily ? 'completed_fullday_ride' : 'completed_hourly_ride',
+        rideId: bookingId,
+        bookingId,
+        bookingCode: booking.bookingCode,
+        paymentId: p.paymentRef.id,
+        idempotencyKey: `earn_booking_${bookingId}`,
+        description: isDaily
+          ? `Earned ${pointsEarned} pts for completed full-day ride (#${booking.bookingCode})`
+          : `Earned ${pointsEarned} pts for ${earnedDurationMins} min(s) ride (#${booking.bookingCode})`,
+        balanceBefore: currentPoints - pointsDeducted,
+        balanceAfter: newBalance,
+        createdAt: FieldValue.serverTimestamp(),
+      });
     }
   } else {
     pointsEarned = 0; // No customer record to credit
@@ -390,7 +484,8 @@ function writeBookingContribution(
   const totalPointsRedeemedRecorded = (Number(booking.loyaltyPointsRedeemed) || 0) + pointsDeducted;
   const hasLoyaltyDiscount = totalDiscountRecorded > 0 || totalPointsRedeemedRecorded > 0;
 
-  const entry = buildContributionEntry(p, booking.customerPhone, booking.customerName || 'Customer');
+  const paymentReferenceCode = p.method === 'cash' ? issuedReceipt.receiptNumber : (p.resolvedRefCode || issuedReceipt.receiptNumber);
+  const entry = buildContributionEntry(p, booking.customerPhone, booking.customerName || 'Customer', paymentReferenceCode);
   const existingEntries = (booking.paymentContributions || []) as ContributionEntry[];
   const contributionCount = (Number(booking.paymentContributionCount) || existingEntries.length) + 1;
   const methodSummary = summarizeMethod(existingEntries, p.method, hasLoyaltyDiscount);
@@ -401,13 +496,18 @@ function writeBookingContribution(
     businessId: booking.businessId,
     bookingId,
     bookingCode: booking.bookingCode || null,
-    customerId: booking.customerId || null,
+    customerId: customerRef?.id || booking.customerId || null,
     customerName: booking.customerName || 'Customer',
+    customerPhone: booking.customerPhone || null,
     amount: p.paidAmount,
+    cashAmount: p.paidAmount,
+    discountSettled: pointsDeducted > 0 ? appliedDiscount : 0,
     currency: 'KES',
     method: hasLoyaltyDiscount && contributionCount === 1 ? 'mixed' : p.method,
-    reference: p.resolvedRefCode,
-    transactionCode: p.resolvedRefCode,
+    receiptId: issuedReceipt.receiptId,
+    receiptNumber: issuedReceipt.receiptNumber,
+    reference: paymentReferenceCode,
+    transactionCode: p.method === 'mpesa' ? (p.resolvedRefCode || null) : issuedReceipt.receiptNumber,
     ...(p.checkoutRequestId ? { mpesaCheckoutRequestId: p.checkoutRequestId } : {}),
     payerPhone: p.payerPhone,
     payerName: entry.payerName,
@@ -415,8 +515,9 @@ function writeBookingContribution(
     contributionIndex: contributionCount,
     contributionKind: fullyPaid ? 'final' : 'partial',
     notes: hasLoyaltyDiscount && contributionCount === 1
-      ? `${methodLabel} KES ${p.paidAmount} (${p.resolvedRefCode}) + ${totalPointsRedeemedRecorded} PedalPoints (KES ${totalDiscountRecorded} discount)`
-      : `${methodLabel} KES ${p.paidAmount} from ${entry.payerName}${entry.isThirdParty ? ' (third party)' : ''} — ${p.resolvedRefCode}`,
+      ? `${methodLabel} KES ${p.paidAmount} (${issuedReceipt.receiptNumber}${p.resolvedRefCode ? ` / ${p.resolvedRefCode}` : ''}) + ${totalPointsRedeemedRecorded} PedalPoints (KES ${totalDiscountRecorded} discount)`
+      : `${methodLabel} KES ${p.paidAmount} from ${entry.payerName}${entry.isThirdParty ? ' (third party)' : ''} — ${issuedReceipt.receiptNumber}${p.resolvedRefCode ? ` (${p.resolvedRefCode})` : ''}`,
+    ...(p.method === 'mpesa' ? { mpesaReceiptNumber: p.receiptNumber || null, receiptPending: !p.resolvedRefCode } : {}),
     recordedBy: p.recordedBy,
     status: 'COMPLETED',
     timestamp: FieldValue.serverTimestamp(),
@@ -429,19 +530,29 @@ function writeBookingContribution(
     paymentStatus: fullyPaid ? 'PAID' : 'PENDING',
     ...(fullyPaid && isPostRide ? { bookingStatus: 'COMPLETED' } : {}),
     paymentMethod: methodSummary,
-    amountPaid: Number((newCashPaid + totalDiscountRecorded).toFixed(2)),
+    grossFare: totalFareDue,
+    netCollectibleAmount: effectiveCashDue,
+    paidCashAmount: newCashPaid,
     cashAmountPaid: newCashPaid,
+    outstandingBalance,
+    amountPaid: Number((newCashPaid + totalDiscountRecorded).toFixed(2)),
     ...(pointsDeducted > 0
       ? { loyaltyPointsRedeemed: totalPointsRedeemedRecorded, loyaltyDiscountAmount: totalDiscountRecorded }
       : {}),
     loyaltyPointsEarned: (booking.loyaltyPointsEarned || 0) + pointsEarned,
+    ...(incrementedRentals ? { rentalStatsCounted: true, totalRentalsIncremented: true } : {}),
     paymentContributions: FieldValue.arrayUnion(entry),
     paymentContributionCount: contributionCount,
-    paymentReference: p.resolvedRefCode,
-    transactionCode: p.resolvedRefCode,
+    receiptIds: FieldValue.arrayUnion(issuedReceipt.receiptId),
+    latestReceiptId: issuedReceipt.receiptId,
+    latestReceiptNumber: issuedReceipt.receiptNumber,
+    paymentReference: paymentReferenceCode,
+    transactionCode: p.method === 'mpesa' ? (p.resolvedRefCode || issuedReceipt.receiptNumber) : issuedReceipt.receiptNumber,
     ...(p.method === 'mpesa'
       ? {
-          mpesaReceiptNumber: p.receiptNumber ?? p.resolvedRefCode,
+          // Never fabricate a receipt: null + receiptPending until the real code is delivered.
+          mpesaReceiptNumber: p.receiptNumber || null,
+          mpesaReceiptPending: !p.receiptNumber,
           mpesaCheckoutRequestId: p.checkoutRequestId ?? null,
           mpesaPendingCheckoutId: null,
           mpesaLastResultCode: 0,
@@ -464,6 +575,8 @@ function writeBookingContribution(
     balanceRemaining: Math.max(0, Math.ceil(effectiveCashDue - newCashPaid)),
     overpaid,
     contributionCount,
+    receiptId: issuedReceipt.receiptId,
+    receiptNumber: issuedReceipt.receiptNumber,
   };
 }
 
@@ -472,6 +585,7 @@ interface PosContributionParams extends ContributionCommon {
   posSaleRef: FirebaseFirestore.DocumentReference;
   posSaleId: string;
   posSale: FirebaseFirestore.DocumentData;
+  receiptCounter: ReceiptCounterState;
 }
 
 /** Writes one contribution into a POS sale. Must be called inside a transaction, after all reads. */
@@ -485,7 +599,29 @@ function writePosContribution(
   const fullyPaid = newCashPaid + 0.5 >= bal.total;
   const overpaid = Math.max(0, Number((newCashPaid - bal.total).toFixed(2)));
 
-  const entry = buildContributionEntry(p, posSale.customerPhone, posSale.customerName || 'Walk-in Customer');
+  const issuedReceipt = commitReceiptIssueInTx(
+    t,
+    p.receiptCounter,
+    {
+      businessId: p.businessId,
+      paymentId: p.paymentRef.id,
+      posSaleId: p.posSaleId,
+      saleCode: posSale.saleCode || null,
+      customerId: posSale.customerId || null,
+      customerName: posSale.customerName || 'Walk-in Customer',
+      customerPhone: posSale.customerPhone || null,
+      method: p.method,
+      amount: p.paidAmount,
+      currency: 'KES',
+      mpesaReceiptNumber: p.method === 'mpesa' ? (p.receiptNumber || null) : null,
+      mpesaCheckoutRequestId: p.checkoutRequestId || null,
+      recordedBy: p.recordedBy,
+    },
+    1
+  );
+
+  const paymentReferenceCode = p.method === 'cash' ? issuedReceipt.receiptNumber : (p.resolvedRefCode || issuedReceipt.receiptNumber);
+  const entry = buildContributionEntry(p, posSale.customerPhone, posSale.customerName || 'Walk-in Customer', paymentReferenceCode);
   const existingEntries = (posSale.paymentContributions || []) as ContributionEntry[];
   const contributionCount = (Number(posSale.paymentContributionCount) || existingEntries.length) + 1;
   const methodSummary = summarizeMethod(existingEntries, p.method, false);
@@ -496,19 +632,25 @@ function writePosContribution(
     businessId: p.businessId,
     posSaleId: p.posSaleId,
     saleCode: posSale.saleCode || null,
+    customerId: posSale.customerId || null,
     customerName: posSale.customerName || 'Walk-in Customer',
+    customerPhone: posSale.customerPhone || null,
     amount: p.paidAmount,
+    cashAmount: p.paidAmount,
     currency: 'KES',
     method: p.method,
-    reference: p.resolvedRefCode,
-    transactionCode: p.resolvedRefCode,
+    receiptId: issuedReceipt.receiptId,
+    receiptNumber: issuedReceipt.receiptNumber,
+    reference: paymentReferenceCode,
+    transactionCode: p.method === 'mpesa' ? (p.resolvedRefCode || null) : issuedReceipt.receiptNumber,
     ...(p.checkoutRequestId ? { mpesaCheckoutRequestId: p.checkoutRequestId } : {}),
     payerPhone: p.payerPhone,
     payerName: entry.payerName,
     isThirdParty: entry.isThirdParty,
     contributionIndex: contributionCount,
     contributionKind: fullyPaid ? 'final' : 'partial',
-    notes: `POS Sale #${posSale.saleCode || p.posSaleId} — ${methodLabel} KES ${p.paidAmount} (${p.resolvedRefCode})`,
+    notes: `POS Sale #${posSale.saleCode || p.posSaleId} — ${methodLabel} KES ${p.paidAmount} (${issuedReceipt.receiptNumber}${p.resolvedRefCode ? ` / ${p.resolvedRefCode}` : ''})`,
+    ...(p.method === 'mpesa' ? { mpesaReceiptNumber: p.receiptNumber || null, receiptPending: !p.resolvedRefCode } : {}),
     recordedBy: p.recordedBy,
     status: 'COMPLETED',
     timestamp: FieldValue.serverTimestamp(),
@@ -522,11 +664,15 @@ function writePosContribution(
     amountPaid: newCashPaid,
     paymentContributions: FieldValue.arrayUnion(entry),
     paymentContributionCount: contributionCount,
-    paymentReference: p.resolvedRefCode,
-    transactionCode: p.resolvedRefCode,
+    receiptIds: FieldValue.arrayUnion(issuedReceipt.receiptId),
+    latestReceiptId: issuedReceipt.receiptId,
+    latestReceiptNumber: issuedReceipt.receiptNumber,
+    paymentReference: paymentReferenceCode,
+    transactionCode: p.method === 'mpesa' ? (p.resolvedRefCode || issuedReceipt.receiptNumber) : issuedReceipt.receiptNumber,
     ...(p.method === 'mpesa'
       ? {
-          mpesaReceiptNumber: p.receiptNumber ?? p.resolvedRefCode,
+          mpesaReceiptNumber: p.receiptNumber || null,
+          mpesaReceiptPending: !p.receiptNumber,
           mpesaCheckoutRequestId: p.checkoutRequestId ?? null,
           mpesaPendingCheckoutId: null,
         }
@@ -540,6 +686,8 @@ function writePosContribution(
     balanceRemaining: Math.max(0, Math.ceil(bal.total - newCashPaid)),
     overpaid,
     contributionCount,
+    receiptId: issuedReceipt.receiptId,
+    receiptNumber: issuedReceipt.receiptNumber,
   };
 }
 
@@ -551,6 +699,191 @@ function withBackfilledReference(
 ): ContributionEntry[] | null {
   if (!entries || !entries.some((e) => e.id === contributionId)) return null;
   return entries.map((e) => (e.id === contributionId ? { ...e, reference } : e));
+}
+
+interface ReceiptBackfillContext {
+  db: FirebaseFirestore.Firestore;
+  txRef: FirebaseFirestore.DocumentReference;
+  tx: FirebaseFirestore.DocumentData;
+  checkoutRequestId: string;
+  receipt: string;
+  bookingRef: FirebaseFirestore.DocumentReference | null;
+  bookingSnap: FirebaseFirestore.DocumentSnapshot | null;
+  posSaleRef: FirebaseFirestore.DocumentReference | null;
+  posSaleSnap: FirebaseFirestore.DocumentSnapshot | null;
+  txExtra?: Record<string, unknown>;
+}
+
+/**
+ * Attaches a GENUINE receipt number everywhere the payment is recorded (transaction, booking / POS
+ * sale, contribution entry and payments ledger) and clears the "receipt pending" flags.
+ * Must be called inside a Firestore transaction AFTER all reads.
+ */
+function writeReceiptBackfill(
+  t: FirebaseFirestore.Transaction,
+  c: ReceiptBackfillContext & { extraPaymentRefs?: FirebaseFirestore.DocumentReference[] }
+) {
+  const { db, txRef, tx, checkoutRequestId, receipt } = c;
+  t.update(txRef, {
+    mpesaReceiptNumber: receipt,
+    transactionCode: receipt,
+    receiptPending: false,
+    ...(c.txExtra || {}),
+    updatedAt: FieldValue.serverTimestamp(),
+  });
+
+  const parents: Array<[FirebaseFirestore.DocumentReference | null, FirebaseFirestore.DocumentSnapshot | null]> = [
+    [c.bookingRef, c.bookingSnap],
+    [c.posSaleRef, c.posSaleSnap],
+  ];
+  for (const [ref, snap] of parents) {
+    if (!ref || !snap?.exists) continue;
+    const d = snap.data()!;
+    const fallbackCode = String(d.bookingCode || d.saleCode || '');
+    const patched = withBackfilledReference(d.paymentContributions, checkoutRequestId, receipt);
+    const isLatest = d.mpesaCheckoutRequestId === checkoutRequestId;
+    const parentMissingReal = !isRealMpesaReceipt(d.mpesaReceiptNumber, fallbackCode);
+    if (patched || isLatest || parentMissingReal) {
+      t.update(ref, {
+        ...(isLatest || parentMissingReal
+          ? {
+              mpesaReceiptNumber: receipt,
+              mpesaReceiptPending: false,
+              paymentReference: receipt,
+              transactionCode: receipt,
+            }
+          : {}),
+        ...(patched ? { paymentContributions: patched } : {}),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+  }
+
+  const syncedPaymentIds = new Set<string>();
+  if (tx.paymentId) {
+    syncedPaymentIds.add(tx.paymentId);
+    t.update(db.collection('payments').doc(tx.paymentId), {
+      mpesaReceiptNumber: receipt,
+      reference: receipt,
+      transactionCode: receipt,
+      receiptPending: false,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+  }
+  for (const extraPayRef of c.extraPaymentRefs || []) {
+    if (syncedPaymentIds.has(extraPayRef.id)) continue;
+    syncedPaymentIds.add(extraPayRef.id);
+    t.update(extraPayRef, {
+      mpesaReceiptNumber: receipt,
+      reference: receipt,
+      transactionCode: receipt,
+      receiptPending: false,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+  }
+}
+
+export type BackfillReceiptResult =
+  | { ok: true }
+  | { ok: false; status: number; error: string };
+
+/**
+ * Staff / reconciliation entry point: attach the real M-Pesa code (read from the customer's SMS or
+ * the M-Pesa statement) to a payment that was confirmed without one. Validates the format, refuses
+ * duplicates, never overwrites an already-genuine receipt, and writes an audit log.
+ */
+export async function backfillMpesaReceipt(input: {
+  checkoutRequestId: string;
+  businessId: string;
+  receipt: string;
+  by: string;
+  byEmail?: string | null;
+}): Promise<BackfillReceiptResult> {
+  if (!adminDb) return { ok: false, status: 500, error: 'Database not initialized' };
+  const db = adminDb;
+
+  const receipt = normalizeMpesaReceipt(input.receipt);
+  if (!receipt || !MPESA_RECEIPT_REGEX.test(receipt)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Enter the exact 10-character M-Pesa code from the confirmation SMS (letters and digits only).',
+    };
+  }
+
+  const txRef = db.collection(MPESA_TX_COLLECTION).doc(input.checkoutRequestId);
+  const pre = await txRef.get();
+  if (!pre.exists || pre.data()!.businessId !== input.businessId) {
+    return { ok: false, status: 404, error: 'Payment not found' };
+  }
+
+  // The same receipt can never belong to two different payments.
+  const dupe = await db
+    .collection(MPESA_TX_COLLECTION)
+    .where('mpesaReceiptNumber', '==', receipt)
+    .limit(2)
+    .get();
+  if (dupe.docs.some((d) => d.id !== input.checkoutRequestId)) {
+    return { ok: false, status: 409, error: 'That M-Pesa code is already recorded against another payment.' };
+  }
+
+  const txData = pre.data()!;
+  const bookingRef = txData.bookingId ? db.collection('bookings').doc(txData.bookingId) : null;
+  const posSaleRef = txData.posSaleId
+    ? db.collection('businesses').doc(txData.businessId).collection('pos_sales').doc(txData.posSaleId)
+    : null;
+  const matchedPaymentsSnap = await db
+    .collection('payments')
+    .where('mpesaCheckoutRequestId', '==', input.checkoutRequestId)
+    .limit(10)
+    .get();
+  const extraPaymentRefs = matchedPaymentsSnap.docs.map((d) => d.ref);
+
+  try {
+    await db.runTransaction(async (t) => {
+      const txSnap = await t.get(txRef);
+      const tx = txSnap.data()!;
+      const bookingSnap = bookingRef ? await t.get(bookingRef) : null;
+      const posSaleSnap = posSaleRef ? await t.get(posSaleRef) : null;
+
+      if (tx.status !== 'SUCCESS') throw new Error('NOT_SUCCESS');
+      if (isRealMpesaReceipt(tx.mpesaReceiptNumber)) throw new Error('ALREADY_REAL');
+
+      writeReceiptBackfill(t, {
+        db,
+        txRef,
+        tx,
+        checkoutRequestId: input.checkoutRequestId,
+        receipt,
+        bookingRef,
+        bookingSnap,
+        posSaleRef,
+        posSaleSnap,
+        extraPaymentRefs,
+        txExtra: { receiptSource: 'manual', receiptEnteredBy: input.by, receiptEnteredAt: FieldValue.serverTimestamp() },
+      });
+
+      const auditRef = db.collection('auditLogs').doc();
+      t.set(auditRef, {
+        id: auditRef.id,
+        businessId: input.businessId,
+        action: 'MPESA_RECEIPT_ENTERED',
+        performedByUid: input.by,
+        performedByEmail: input.byEmail || null,
+        entityId: input.checkoutRequestId,
+        details: { receipt, bookingId: txData.bookingId || null, posSaleId: txData.posSaleId || null },
+        timestamp: FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
+      });
+    });
+    return { ok: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (msg === 'NOT_SUCCESS') return { ok: false, status: 409, error: 'This M-Pesa payment was not confirmed.' };
+    if (msg === 'ALREADY_REAL') return { ok: false, status: 409, error: 'This payment already has a verified M-Pesa code.' };
+    console.error('[M-Pesa] Receipt backfill failed:', err);
+    return { ok: false, status: 500, error: 'Could not save the M-Pesa code' };
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -591,23 +924,45 @@ export async function applyStkResult(input: StkResultInput): Promise<ApplyOutcom
       ? db.collection('businesses').doc(txData.businessId).collection('pos_sales').doc(posSaleId)
       : null;
 
-  // Resolve the rider's customer references outside the transaction (queries can't run inside Admin
+  // Resolve the rider's customer references & loyalty config outside the transaction (queries can't run inside Admin
   // transactions as reads-with-locks); we re-read the docs inside the transaction.
   let customerRef: FirebaseFirestore.DocumentReference | null = null;
   let extraCustomerRefs: FirebaseFirestore.DocumentReference[] = [];
-  if (finalStatus === 'SUCCESS' && bookingRef) {
-    const refs = await resolveBookingCustomerRefs(db, bookingRef);
-    customerRef = refs.customerRef;
-    extraCustomerRefs = refs.extraCustomerRefs;
+  let extraPaymentRefs: FirebaseFirestore.DocumentReference[] = [];
+  let stkHourlyPts: number | undefined;
+  let stkDailyPts: number | undefined;
+  if (finalStatus === 'SUCCESS') {
+    if (bookingRef) {
+      const [refs, loyaltyCfg] = await Promise.all([
+        resolveBookingCustomerRefs(db, bookingRef),
+        getLoyaltyConfig(txData.businessId).catch(() => null),
+      ]);
+      customerRef = refs.customerRef;
+      extraCustomerRefs = refs.extraCustomerRefs;
+      stkHourlyPts = loyaltyCfg?.rules?.find((r) => r.type === 'HOURLY_RIDE')?.points;
+      stkDailyPts = loyaltyCfg?.rules?.find((r) => r.type === 'FULL_DAY_RIDE')?.points;
+    }
+    const matchedPaymentsSnap = await db
+      .collection('payments')
+      .where('mpesaCheckoutRequestId', '==', input.checkoutRequestId)
+      .limit(10)
+      .get();
+    extraPaymentRefs = matchedPaymentsSnap.docs.map((d) => d.ref);
   }
+
+  const stkEarnRef = bookingId ? db.collection('loyaltyTransactions').doc(`earn_booking_${bookingId}`) : null;
 
   return db.runTransaction<ApplyOutcome>(async (t) => {
     // ── Reads (all reads must happen before writes) ──
-    const txSnap = await t.get(txRef);
+    const [txSnap, bookingSnap, posSaleSnap, custSnap, stkEarnSnap, receiptCounter] = await Promise.all([
+      t.get(txRef),
+      bookingRef ? t.get(bookingRef) : Promise.resolve(null),
+      posSaleRef ? t.get(posSaleRef) : Promise.resolve(null),
+      customerRef ? t.get(customerRef) : Promise.resolve(null),
+      stkEarnRef ? t.get(stkEarnRef) : Promise.resolve(null),
+      prepareReceiptCounterInTx(t, txData.businessId),
+    ]);
     const tx = txSnap.data()!;
-    const bookingSnap = bookingRef ? await t.get(bookingRef) : null;
-    const posSaleSnap = posSaleRef ? await t.get(posSaleRef) : null;
-    const custSnap = customerRef ? await t.get(customerRef) : null;
 
     const baseTxUpdate = {
       resultCode: input.resultCode,
@@ -616,61 +971,53 @@ export async function applyStkResult(input: StkResultInput): Promise<ApplyOutcom
       ...(input.raw !== undefined ? { rawCallback: input.raw } : {}),
     };
 
-    // ── Already settled as SUCCESS: only backfill receipt details from a late callback ──
+    // ── Already settled as SUCCESS: backfill receipt details from a late callback / query or repair missing parent fields ──
     if (tx.status === 'SUCCESS') {
-      if (input.via === 'callback' && input.receiptNumber && (!tx.mpesaReceiptNumber || String(tx.mpesaReceiptNumber).startsWith('MP-'))) {
+      const callbackReceipt = normalizeMpesaReceipt(input.receiptNumber);
+      const existingReceipt = normalizeMpesaReceipt(tx.mpesaReceiptNumber);
+      const txHasReal = isRealMpesaReceipt(existingReceipt);
+      const resolvedReceipt =
+        callbackReceipt && isRealMpesaReceipt(callbackReceipt)
+          ? callbackReceipt
+          : txHasReal
+            ? existingReceipt
+            : null;
+      const bookingMissingReal = Boolean(
+        bookingRef &&
+          bookingSnap?.exists &&
+          !isRealMpesaReceipt(bookingSnap.data()?.mpesaReceiptNumber, String(bookingSnap.data()?.bookingCode || ''))
+      );
+      const posMissingReal = Boolean(
+        posSaleRef &&
+          posSaleSnap?.exists &&
+          !isRealMpesaReceipt(posSaleSnap.data()?.mpesaReceiptNumber, String(posSaleSnap.data()?.saleCode || ''))
+      );
+      if (resolvedReceipt && (!txHasReal || bookingMissingReal || posMissingReal)) {
+        writeReceiptBackfill(t, {
+          db,
+          txRef,
+          tx,
+          checkoutRequestId: input.checkoutRequestId,
+          receipt: resolvedReceipt,
+          bookingRef,
+          bookingSnap,
+          posSaleRef,
+          posSaleSnap,
+          extraPaymentRefs,
+          txExtra: {
+            paidPhone: input.paidPhone ?? tx.paidPhone ?? null,
+            transactionDate: input.transactionDate ?? tx.transactionDate ?? null,
+            ...(input.raw !== undefined ? { rawCallback: input.raw } : {}),
+            ...(!txHasReal ? { receiptSource: input.via } : {}),
+          },
+        });
+        return 'receipt_backfilled';
+      }
+      if (input.raw !== undefined && !tx.rawCallback) {
         t.update(txRef, {
-          mpesaReceiptNumber: input.receiptNumber,
-          transactionCode: input.receiptNumber,
-          paidPhone: input.paidPhone ?? tx.paidPhone ?? null,
-          transactionDate: input.transactionDate ?? null,
-          rawCallback: input.raw ?? null,
+          rawCallback: input.raw,
           updatedAt: FieldValue.serverTimestamp(),
         });
-        if (bookingRef && bookingSnap?.exists) {
-          const b = bookingSnap.data()!;
-          const patched = withBackfilledReference(b.paymentContributions, input.checkoutRequestId, input.receiptNumber);
-          const isLatest = b.mpesaCheckoutRequestId === input.checkoutRequestId;
-          if (patched || isLatest) {
-            t.update(bookingRef, {
-              ...(isLatest
-                ? {
-                    mpesaReceiptNumber: input.receiptNumber,
-                    paymentReference: input.receiptNumber,
-                    transactionCode: input.receiptNumber,
-                  }
-                : {}),
-              ...(patched ? { paymentContributions: patched } : {}),
-              updatedAt: FieldValue.serverTimestamp(),
-            });
-          }
-        }
-        if (posSaleRef && posSaleSnap?.exists) {
-          const s = posSaleSnap.data()!;
-          const patched = withBackfilledReference(s.paymentContributions, input.checkoutRequestId, input.receiptNumber);
-          const isLatest = s.mpesaCheckoutRequestId === input.checkoutRequestId;
-          if (patched || isLatest) {
-            t.update(posSaleRef, {
-              ...(isLatest
-                ? {
-                    mpesaReceiptNumber: input.receiptNumber,
-                    paymentReference: input.receiptNumber,
-                    transactionCode: input.receiptNumber,
-                  }
-                : {}),
-              ...(patched ? { paymentContributions: patched } : {}),
-              updatedAt: FieldValue.serverTimestamp(),
-            });
-          }
-        }
-        if (tx.paymentId) {
-          t.update(db.collection('payments').doc(tx.paymentId), {
-            reference: input.receiptNumber,
-            transactionCode: input.receiptNumber,
-            updatedAt: FieldValue.serverTimestamp(),
-          });
-        }
-        return 'receipt_backfilled';
       }
       return 'already_final';
     }
@@ -714,10 +1061,14 @@ export async function applyStkResult(input: StkResultInput): Promise<ApplyOutcom
     const expectedTxAmount = Number(tx.amount) || 0;
     const paidAmount = Number(input.paidAmount ?? expectedTxAmount) || expectedTxAmount;
     const amountMismatch = input.paidAmount !== undefined && input.paidAmount !== null && paidAmount < expectedTxAmount;
-    const resolvedRefCode =
-      input.receiptNumber ||
-      (tx.mpesaReceiptNumber ? String(tx.mpesaReceiptNumber) : null) ||
-      `MP-${input.checkoutRequestId.replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase()}`;
+    // NEVER invent a receipt. Only a code that Safaricom delivered (callback) or that is already stored
+    // as genuine counts. The STK Query API does not return receipts, so when the status poller settles
+    // first the payment is recorded with `receiptPending` and the callback / staff backfills it later.
+    const incomingReceipt = normalizeMpesaReceipt(input.receiptNumber);
+    const realReceipt =
+      (incomingReceipt && isRealMpesaReceipt(incomingReceipt) ? incomingReceipt : null) ||
+      (isRealMpesaReceipt(tx.mpesaReceiptNumber) ? normalizeMpesaReceipt(tx.mpesaReceiptNumber) : null);
+    const resolvedRefCode = realReceipt || '';
 
     const successTxUpdate = {
       ...baseTxUpdate,
@@ -725,8 +1076,10 @@ export async function applyStkResult(input: StkResultInput): Promise<ApplyOutcom
       failureCategory: 'NONE',
       customerMessage: friendlyResultMessage(0),
       settledVia: input.via,
-      mpesaReceiptNumber: input.receiptNumber ?? resolvedRefCode,
-      transactionCode: resolvedRefCode,
+      mpesaReceiptNumber: realReceipt,
+      transactionCode: realReceipt,
+      receiptPending: !realReceipt,
+      ...(realReceipt ? { receiptSource: input.receiptNumber ? 'callback' : 'stored' } : {}),
       paidAmount,
       paidPhone: input.paidPhone ?? tx.phone,
       transactionDate: input.transactionDate ?? null,
@@ -760,7 +1113,7 @@ export async function applyStkResult(input: StkResultInput): Promise<ApplyOutcom
         method: 'mpesa',
         paidAmount,
         resolvedRefCode,
-        receiptNumber: input.receiptNumber,
+        receiptNumber: realReceipt,
         payerPhone,
         payerName: tx.payerName,
         contributionId: input.checkoutRequestId,
@@ -771,11 +1124,14 @@ export async function applyStkResult(input: StkResultInput): Promise<ApplyOutcom
         posSaleRef,
         posSaleId: posSaleId!,
         posSale,
+        receiptCounter,
       });
 
       t.update(txRef, {
         ...successTxUpdate,
         paymentId: paymentRef.id,
+        receiptId: result.receiptId,
+        receiptNumber: result.receiptNumber,
         ...(result.overpaid > 1 ? {
           needsReview: true,
           reviewReason: `Overpaid by KES ${result.overpaid} on POS sale — consider refund.`,
@@ -801,10 +1157,6 @@ export async function applyStkResult(input: StkResultInput): Promise<ApplyOutcom
       return 'duplicate_payment';
     }
 
-    const loyaltyCfg = await getLoyaltyConfig(tx.businessId).catch(() => null);
-    const hourlyRule = loyaltyCfg?.rules?.find((r) => r.type === 'HOURLY_RIDE');
-    const dailyRule = loyaltyCfg?.rules?.find((r) => r.type === 'FULL_DAY_RIDE');
-
     const result = writeBookingContribution(t, {
       db,
       bookingId,
@@ -813,10 +1165,13 @@ export async function applyStkResult(input: StkResultInput): Promise<ApplyOutcom
       custSnap,
       customerRef,
       extraCustomerRefs,
+      receiptCounter,
+      earnLedgerRef: stkEarnRef!,
+      earnLedgerExists: Boolean(stkEarnSnap?.exists),
       method: 'mpesa',
       paidAmount,
       resolvedRefCode,
-      receiptNumber: input.receiptNumber,
+      receiptNumber: realReceipt,
       payerPhone,
       payerName: tx.payerName,
       contributionId: input.checkoutRequestId,
@@ -825,13 +1180,15 @@ export async function applyStkResult(input: StkResultInput): Promise<ApplyOutcom
       paymentRef,
       txLoyaltyPoints: Number(tx.loyaltyPointsToRedeem) || 0,
       txLoyaltyDiscount: Number(tx.loyaltyDiscountAmount) || 0,
-      hourlyRatePoints: hourlyRule?.points,
-      dailyRatePoints: dailyRule?.points,
+      hourlyRatePoints: stkHourlyPts,
+      dailyRatePoints: stkDailyPts,
     });
 
     t.update(txRef, {
       ...successTxUpdate,
       paymentId: paymentRef.id,
+      receiptId: result.receiptId,
+      receiptNumber: result.receiptNumber,
       ...(result.overpaid > 1 ? {
         needsReview: true,
         reviewReason: `Overpaid by KES ${result.overpaid} — consider refund.`,
@@ -863,6 +1220,8 @@ export type CashContributionResult =
       duplicate: boolean;
       fullyPaid: boolean;
       reference: string;
+      receiptId?: string;
+      receiptNumber?: string;
       amount: number;
       balanceRemaining: number;
       contributionCount: number;
@@ -884,7 +1243,7 @@ export async function applyCashContribution(
 
   const keyHash = createHash('sha1').update(`${input.businessId}:${input.idempotencyKey}`).digest('hex');
   const paymentRef = db.collection('payments').doc(`cash_${keyHash}`);
-  const resolvedRefCode = `CSH-${keyHash.slice(0, 6).toUpperCase()}`;
+  const fallbackRefCode = `CSH-${keyHash.slice(0, 6).toUpperCase()}`;
   const payerPhone = input.payerPhone || '';
 
   const bookingRef = input.bookingId && !input.posSaleId ? db.collection('bookings').doc(input.bookingId) : null;
@@ -903,13 +1262,20 @@ export async function applyCashContribution(
   const loyaltyCfg = await getLoyaltyConfig(input.businessId).catch(() => null);
   const hourlyRule = loyaltyCfg?.rules?.find((r) => r.type === 'HOURLY_RIDE');
   const dailyRule = loyaltyCfg?.rules?.find((r) => r.type === 'FULL_DAY_RIDE');
+  const cashEarnRef = input.bookingId
+    ? db.collection('loyaltyTransactions').doc(`earn_booking_${input.bookingId}`)
+    : db.collection('loyaltyTransactions').doc(`earn_unused_${keyHash}`);
 
   try {
     return await db.runTransaction<CashContributionResult>(async (t) => {
-      const existingPayment = await t.get(paymentRef);
-      const bookingSnap = bookingRef ? await t.get(bookingRef) : null;
-      const posSnap = posSaleRef ? await t.get(posSaleRef) : null;
-      const custSnap = customerRef ? await t.get(customerRef) : null;
+      const [existingPayment, bookingSnap, posSnap, custSnap, cashEarnSnap, receiptCounter] = await Promise.all([
+        t.get(paymentRef),
+        bookingRef ? t.get(bookingRef) : Promise.resolve(null),
+        posSaleRef ? t.get(posSaleRef) : Promise.resolve(null),
+        customerRef ? t.get(customerRef) : Promise.resolve(null),
+        t.get(cashEarnRef),
+        prepareReceiptCounterInTx(t, input.businessId),
+      ]);
 
       const parent = (bookingSnap ?? posSnap)?.data();
       if (!parent || !(bookingSnap ?? posSnap)!.exists) {
@@ -925,11 +1291,14 @@ export async function applyCashContribution(
       // Idempotent replay: return the current state without writing again.
       if (existingPayment.exists) {
         const bal = isBooking ? computeBookingBalance(parent) : computePosBalance(parent);
+        const existingRef = String(existingPayment.data()?.receiptNumber || existingPayment.data()?.reference || fallbackRefCode);
         return {
           ok: true,
           duplicate: true,
           fullyPaid: parent.paymentStatus === 'PAID',
-          reference: String(existingPayment.data()?.reference || resolvedRefCode),
+          reference: existingRef,
+          receiptId: existingPayment.data()?.receiptId,
+          receiptNumber: existingPayment.data()?.receiptNumber || existingRef,
           amount: Number(existingPayment.data()?.amount) || input.amount,
           balanceRemaining: Math.ceil(bal.due),
           contributionCount: Number(parent.paymentContributionCount) || 0,
@@ -963,9 +1332,12 @@ export async function applyCashContribution(
           custSnap,
           customerRef,
           extraCustomerRefs,
+          receiptCounter,
+          earnLedgerRef: cashEarnRef,
+          earnLedgerExists: cashEarnSnap.exists,
           method: 'cash',
           paidAmount: check.amount,
-          resolvedRefCode,
+          resolvedRefCode: fallbackRefCode,
           payerPhone,
           payerName: input.payerName,
           contributionId: paymentRef.id,
@@ -980,7 +1352,7 @@ export async function applyCashContribution(
         result = writePosContribution(t, {
           method: 'cash',
           paidAmount: check.amount,
-          resolvedRefCode,
+          resolvedRefCode: fallbackRefCode,
           payerPhone,
           payerName: input.payerName,
           contributionId: paymentRef.id,
@@ -990,6 +1362,7 @@ export async function applyCashContribution(
           posSaleRef: posSaleRef!,
           posSaleId: input.posSaleId!,
           posSale: parent,
+          receiptCounter,
         });
       }
 
@@ -997,7 +1370,9 @@ export async function applyCashContribution(
         ok: true,
         duplicate: false,
         fullyPaid: result.fullyPaid,
-        reference: resolvedRefCode,
+        reference: result.receiptNumber,
+        receiptId: result.receiptId,
+        receiptNumber: result.receiptNumber,
         amount: check.amount,
         balanceRemaining: result.balanceRemaining,
         contributionCount: result.contributionCount,

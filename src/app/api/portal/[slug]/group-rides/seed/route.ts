@@ -3,6 +3,7 @@ import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { calculateGroupRidePoints, EGERTON_COORDINATES } from '@/lib/groupRides';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
+import { fetchTenantGalleryImages } from '@/lib/cms/serverGallery';
 
 async function getBusinessId(slug: string): Promise<string | null> {
   if (!adminDb) return null;
@@ -25,6 +26,9 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ slug: stri
   if (!businessId) return NextResponse.json({ error: 'Organization not found' }, { status: 404 });
 
   try {
+    const tenantGallery = await fetchTenantGalleryImages(businessId, slug);
+    const pickGalleryCover = (index: number): string =>
+      tenantGallery.length > 0 ? tenantGallery[index % tenantGallery.length].imageUrl : '';
     // 1. Ensure dynamic safety guidelines exist in Firestore
     const safetyDocRef = adminDb.collection('safetyGuidelines').doc('groupRide');
     const safetySnap = await safetyDocRef.get();
@@ -111,7 +115,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ slug: stri
         organizerPhone: '0712345678',
         organizerName: 'Brian Kiprono',
         requiredGear: ['Helmet', 'Water Bottle'],
-        coverImageUrl: 'https://images.unsplash.com/photo-1544197150-b99a580bb7a8?auto=format&fit=crop&w=1200&q=80',
+        coverImageUrl: pickGalleryCover(0),
         members: [
           { phone: '0712345678', name: 'Brian Kiprono', role: 'ORGANIZER' },
           { phone: '0722113344', name: 'Faith Wanjiku', role: 'MEMBER' },
@@ -138,7 +142,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ slug: stri
         organizerPhone: '0723456789',
         organizerName: 'Mercy Chebet',
         requiredGear: ['Helmet', 'Water Bottle', 'Tire Repair Kit'],
-        coverImageUrl: 'https://images.unsplash.com/photo-1517649763962-0c623266ddc0?auto=format&fit=crop&w=1200&q=80',
+        coverImageUrl: pickGalleryCover(1),
         members: [
           { phone: '0723456789', name: 'Mercy Chebet', role: 'ORGANIZER' },
           { phone: '0799887766', name: 'Kelvin Mwangi', role: 'MEMBER' },
@@ -164,7 +168,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ slug: stri
         organizerPhone: '0734567890',
         organizerName: 'Victor Korir',
         requiredGear: ['Helmet', '2x Water Bottles', 'Spare Tube', 'Cycling Gloves'],
-        coverImageUrl: 'https://images.unsplash.com/photo-1502680390469-be75c86b636f?auto=format&fit=crop&w=1200&q=80',
+        coverImageUrl: pickGalleryCover(2),
         members: [
           { phone: '0734567890', name: 'Victor Korir', role: 'ORGANIZER' },
           { phone: '0711223344', name: 'Samuel Otieno', role: 'LEADER' },
@@ -194,7 +198,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ slug: stri
         organizerPhone: '0745678901',
         organizerName: 'Alice Muthoni',
         requiredGear: ['Helmet', 'Front & Rear Lights'],
-        coverImageUrl: 'https://images.unsplash.com/photo-1474962558142-9ca83af74bb7?auto=format&fit=crop&w=1200&q=80',
+        coverImageUrl: pickGalleryCover(3),
         members: [
           { phone: '0745678901', name: 'Alice Muthoni', role: 'ORGANIZER' },
           { phone: '0766778899', name: 'George Ndegwa', role: 'MEMBER' },
@@ -221,7 +225,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ slug: stri
         organizerPhone: '0756789012',
         organizerName: 'Geoffrey Rotich',
         requiredGear: ['Helmet', '2x Water Bottles', 'Rain Jacket'],
-        coverImageUrl: 'https://images.unsplash.com/photo-1541625602330-2277a4c46182?auto=format&fit=crop&w=1200&q=80',
+        coverImageUrl: pickGalleryCover(4),
         members: [
           { phone: '0756789012', name: 'Geoffrey Rotich', role: 'ORGANIZER' },
           { phone: '0788990011', name: 'Naomi Jepkoech', role: 'MEMBER' },

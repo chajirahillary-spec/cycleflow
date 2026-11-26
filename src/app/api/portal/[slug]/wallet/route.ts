@@ -4,6 +4,7 @@ import { FieldValue } from 'firebase-admin/firestore';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
 import { normalizeKenyanPhone, generatePhoneLookupKeys } from '@/lib/phoneUtils';
+import { resolveOrCreateCustomer } from '@/lib/customerResolver';
 
 async function getBizAndCustomer(slug: string, phone: string) {
   if (!adminDb) return null;
@@ -140,22 +141,18 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ slug: stri
     let currentBalance = 0;
 
     if (!customer) {
-      const newCust = await adminDb.collection('customers').add({
+      const resolved = await resolveOrCreateCustomer({
         businessId,
         phone: customerPhone,
         name: 'Portal Customer',
-        email: null,
-        totalRentals: 0,
-        totalSpent: 0,
-        loyaltyPoints: 0,
-        lifetimePoints: 0,
-        membershipTier: 'Bronze',
-        walletBalance: topUpAmount,
         notes: `Wallet opened with KES ${topUpAmount} desk deposit by ${staffEmail || staffUid}`,
-        createdAt: FieldValue.serverTimestamp(),
+      });
+      customerId = resolved.customerId;
+      currentBalance = Number(resolved.existingData?.walletBalance) || 0;
+      await adminDb.collection('customers').doc(customerId).update({
+        walletBalance: FieldValue.increment(topUpAmount),
         updatedAt: FieldValue.serverTimestamp(),
       });
-      customerId = newCust.id;
     } else {
       const c = customer as Record<string, unknown>;
       customerId = customer.id as string;

@@ -126,7 +126,10 @@ export default function BulkGalleryUploader({
     const filesToTake = Array.from(files).slice(0, remainingSlots);
 
     for (const file of filesToTake) {
-      if (!file.type.startsWith('image/')) {
+      if (
+        !file.type.startsWith('image/') &&
+        !/\.(jpe?g|png|webp|gif|avif|svg)$/i.test(file.name)
+      ) {
         continue;
       }
 
@@ -242,6 +245,15 @@ export default function BulkGalleryUploader({
         orgId
       );
 
+      const derivedAspectRatio: GalleryMediaItem['aspectRatio'] =
+        optimized.width && optimized.height
+          ? optimized.width > optimized.height * 1.15
+            ? 'landscape'
+            : optimized.height > optimized.width * 1.15
+              ? 'portrait'
+              : 'square'
+          : item.aspectRatio;
+
       const mediaRecord: GalleryMediaItem = {
         id: `photo-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
         title: item.title,
@@ -249,10 +261,15 @@ export default function BulkGalleryUploader({
         category: item.category,
         imageUrl: uploadResult.downloadUrl,
         storagePath: uploadResult.storagePath,
-        altText: item.altText,
+        altText: item.altText || item.title,
         photographer: item.photographer,
         location: item.location,
-        aspectRatio: item.aspectRatio,
+        aspectRatio: derivedAspectRatio,
+        width: optimized.width,
+        height: optimized.height,
+        luminance: optimized.luminance,
+        focalPoint: 'center center',
+        placements: ['gallery_only'],
         featured: false,
         isPublished: item.isPublished,
         order: Date.now(),

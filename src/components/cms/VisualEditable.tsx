@@ -4,6 +4,7 @@ import React from 'react';
 import Link from 'next/link';
 import { useEgertonCmsGlobal } from '@/context/EgertonCmsContext';
 import { CmsPageKey } from '@/lib/cms/types';
+import { isDisallowedImageHost } from '@/lib/cms/imagePolicy';
 import { Edit3, Camera, Link2, Layers, Sliders } from 'lucide-react';
 
 // ── 1. VISUAL EDITABLE TEXT COMPONENT ─────────────────────────────────────────
@@ -88,20 +89,37 @@ export function VisualEditableImage({
   aspectClass,
 }: VisualEditableImageProps) {
   const { isSuperAdmin, isEditMode, openImageEditor } = useEgertonCmsGlobal();
+  const safeSrc = src && !isDisallowedImageHost(src) ? src.trim() : '';
 
   const handleEdit = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    openImageEditor(pageKey, path, label, src, folder);
+    openImageEditor(pageKey, path, label, safeSrc, folder);
   };
+
+  const renderFallback = () => (
+    <div
+      role="img"
+      aria-label={alt || label}
+      className={`bg-gradient-to-br from-[#0F3628] via-[#174D3A] to-[#236B52] flex flex-col items-center justify-center gap-2 text-white/80 p-4 text-center ${className}`}
+    >
+      <Camera className="w-6 h-6 text-[#F47A20]/90" />
+      <span className="text-[11px] font-semibold tracking-wide text-white/85 line-clamp-2 max-w-[220px]">
+        {alt || label}
+      </span>
+    </div>
+  );
 
   if (!isSuperAdmin || !isEditMode) {
     if (children) {
       return <>{children}</>;
     }
+    if (!safeSrc) {
+      return renderFallback();
+    }
     return (
       <img
-        src={src}
+        src={safeSrc}
         alt={alt}
         className={className}
         loading="lazy"
@@ -119,13 +137,15 @@ export function VisualEditableImage({
     >
       {children ? (
         children
-      ) : (
+      ) : safeSrc ? (
         <img
-          src={src}
+          src={safeSrc}
           alt={alt}
           className={`transition-transform duration-300 group-hover:scale-105 ${className}`}
           loading="lazy"
         />
+      ) : (
+        renderFallback()
       )}
 
       {/* Super Admin Hover Overlay */}

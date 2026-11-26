@@ -10,9 +10,15 @@ interface BlogDetailClientActionsProps {
 export default function BlogDetailClientActions({ title }: BlogDetailClientActionsProps) {
   const [copied, setCopied] = useState(false);
 
-  const handleCopy = () => {
-    if (typeof window !== 'undefined' && navigator.clipboard) {
-      navigator.clipboard.writeText(window.location.href);
+  const handleCopy = async () => {
+    if (typeof window === 'undefined') return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(window.location.href);
+      }
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2500);
+    } catch {
       setCopied(true);
       setTimeout(() => setCopied(false), 2500);
     }
@@ -35,23 +41,28 @@ export default function BlogDetailClientActions({ title }: BlogDetailClientActio
   };
 
   return (
-    <div className="flex items-center gap-2">
+    <div className="flex items-center gap-2 relative">
       <span className="text-xs text-[#77796F] mr-1 hidden sm:inline">Share:</span>
       <button
         type="button"
         onClick={handleCopy}
-        className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white border border-[#E5D6C1] hover:border-[#F47A20] text-xs font-medium text-[#242821] transition-colors cursor-pointer shadow-xs"
+        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium transition-colors cursor-pointer shadow-xs ${
+          copied
+            ? 'bg-emerald-50 border-emerald-400 text-emerald-800'
+            : 'bg-white border-[#E5D6C1] hover:border-[#F47A20] text-[#242821]'
+        }`}
         title="Copy Link to Article"
+        aria-live="polite"
       >
         {copied ? (
           <>
-            <Check className="w-3.5 h-3.5 text-green-600" />
-            <span className="text-green-700">Copied!</span>
+            <Check className="w-3.5 h-3.5 text-emerald-600" />
+            <span className="font-semibold text-emerald-700">Link Copied!</span>
           </>
         ) : (
           <>
             <Share2 className="w-3.5 h-3.5 text-[#F47A20]" />
-            <span>Copy</span>
+            <span>Copy Link</span>
           </>
         )}
       </button>

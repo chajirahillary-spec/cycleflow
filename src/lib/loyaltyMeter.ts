@@ -5,14 +5,15 @@
  * Mirrors the fare engine so points update second-by-second
  * alongside the live fare meter.
  *
- * Business rules:
- *   - Daily ride  → 60 pts flat, awarded at completion (never per-hour)
- *   - Hourly ride → 10 pts per COMPLETED full hour, capped at 60 pts (= 6 hrs)
- *   - Points only click at full-hour boundaries (60, 120, 180, 240, 300, 360 min)
+ * Business rules (unified with loyaltyEngine):
+ *   - Daily ride  -> 60 pts flat, awarded once ride is paid
+ *   - Hourly ride -> Pro-rata per minute: Math.round((effectiveMins / 60) * hourlyRatePoints)
+ *                    Minimum 5 minutes and (> KES 5 if paid amount provided) -> min 1 pt
+ *                    Capped at MAX_RIDE_POINTS (60 pts) and paid duration (+15 min buffer)
  */
 
 export interface LivePointsResult {
-  /** Points that will be awarded when this ride is returned */
+  /** Points that will be awarded when this ride is settled */
   pointsEarned: number;
   /** Elapsed minutes until the next point milestone (null if already maxed) */
   minutesToNextMilestone: number | null;
@@ -26,7 +27,7 @@ export interface LivePointsResult {
 
 /**
  * Maximum points earnable per ride (daily flat or hourly cap).
- * Represents 6 hrs × 10 pts/hr = 60 pts ≡ KES 300 daily rate equivalence.
+ * Represents 6 hrs x 10 pts/hr = 60 pts = KES 300 daily rate equivalence.
  */
 export const MAX_RIDE_POINTS = 60;
 
@@ -36,8 +37,56 @@ export const HOURLY_POINTS_RATE = 10;
 /** Points awarded for any full-day ride (flat, regardless of actual hours) */
 export const DAILY_RIDE_POINTS = 60;
 
+export interface RidePointsFormulaParams {
+  durationMinutes: number;
+  rentalType?: string;
+  isDaily?: boolean;
+  hourlyRatePoints?: number;
+  dailyRatePoints?: number;
+  amountPaid?: number | null;
+  totalFare?: number | null;
+  hourlyRate?: number | null;
+}
+
 /**
- * Calculate live loyalty points for a ride in progress.
+ * Single authoritative pure formula for ride loyalty points across UI live meters and server engine.
+ */
+export function computeRidePoints(params: RidePointsFormulaParams): number {
+  const { durationMinutes, rentalType, isDaily, amountPaid, totalFare, hourlyRate } = params;
+  const isDailyRental = isDaily === true || rentalType === 'daily';
+
+  const effectivePaid = amountPaid ?? totalFare;
+  if (effectivePaid !== undefined && effectivePaid !== null && effectivePaid <= 5) {
+    return 0;
+  }
+
+  const dailyPoints = params.dailyRatePoints ?? DAILY_RIDE_POINTS;
+  if (isDailyRental) {
+    return dailyPoints;
+  }
+
+  const mins = Math.max(0, Math.round(durationMinutes || 0));
+  if (mins < 5) return 0;
+
+  let effectiveMins = mins;
+  const rate = hourlyRate || 50;
+  if (effectivePaid && effectivePaid > 0 && rate > 0) {
+    const maxPaidMins = Math.round((effectivePaid / rate) * 60) + 15;
+    if (mins > maxPaidMins) {
+      effectiveMins = maxPaidMins;
+    }
+  }
+
+  const hourlyPts = params.hourlyRatePoints ?? HOURLY_POINTS_RATE;
+  const rawPoints = Math.round((effectiveMins / 60) * hourlyPts);
+  const awarded = Math.max(1, rawPoints);
+
+  return Math.min(MAX_RIDE_POINTS, awarded);
+}
+
+/**
+ * Calculate live loyalty points preview for a ride in progress using the exact same pro-rata
+ * formula as `calculateRideLoyaltyPoints` in `loyaltyEngine.ts`.
  *
  * @param elapsedMinutes  - Total elapsed ride minutes (real-time, from server-authoritative start)
  * @param isDaily         - Whether this is a daily flat-rate booking
@@ -52,7 +101,7 @@ export function calculateLivePoints(
     return {
       pointsEarned: DAILY_RIDE_POINTS,
       minutesToNextMilestone: null,
-      label: `${DAILY_RIDE_POINTS} pts — awarded at ride completion`,
+      label: `${DAILY_RIDE_POINTS} pts — awarded once ride is paid`,
       isCapped: true,
       completedHours: 0,
     };
@@ -60,22 +109,32 @@ export function calculateLivePoints(
 
   const mins = Math.max(0, Math.floor(elapsedMinutes));
   const completedHours = Math.floor(mins / 60);
-  const rawPts = completedHours * hourlyPtsRate;
-  const pointsEarned = Math.min(MAX_RIDE_POINTS, rawPts);
+  const pointsEarned = computeRidePoints({
+    durationMinutes: mins,
+    isDaily: false,
+    hourlyRatePoints: hourlyPtsRate,
+  });
   const isCapped = pointsEarned >= MAX_RIDE_POINTS;
 
-  // Minutes remaining until the next full hour ticks
-  const minsInCurrentHour = mins % 60;
-  const minutesToNextMilestone = isCapped ? null : 60 - minsInCurrentHour;
+  let minutesToNextMilestone: number | null = null;
+  if (!isCapped && hourlyPtsRate > 0) {
+    if (mins < 5) {
+      minutesToNextMilestone = 5 - mins;
+    } else {
+      const minsPerPt = 60 / hourlyPtsRate;
+      const nextTargetPts = pointsEarned + 1;
+      const nextThresholdMins = Math.ceil(((nextTargetPts - 0.5) / hourlyPtsRate) * 60);
+      minutesToNextMilestone = Math.max(1, Math.min(Math.ceil(minsPerPt), nextThresholdMins - mins));
+    }
+  }
 
   let label: string;
-  if (pointsEarned === 0) {
-    const minsLeft = 60 - minsInCurrentHour;
-    label = `0 pts — first milestone in ${minsLeft} min`;
+  if (mins < 5) {
+    label = `0 pts — first point in ${5 - mins} min`;
   } else if (isCapped) {
-    label = `${pointsEarned} pts — max reached (${completedHours} hrs)`;
+    label = `${pointsEarned} pts — max reached`;
   } else {
-    label = `${pointsEarned} pts — next +${hourlyPtsRate} in ${minutesToNextMilestone} min`;
+    label = `${pointsEarned} pts — next +1 pt in ${minutesToNextMilestone} min (paid on checkout)`;
   }
 
   return {

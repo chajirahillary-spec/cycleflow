@@ -15,7 +15,8 @@ import {
   serverTimestamp,
   getDocs,
   limit,
-  writeBatch
+  writeBatch,
+  Timestamp
 } from 'firebase/firestore';
 import { db } from '@/lib/firebase/client';
 import { useAuth } from '@/context/AuthContext';
@@ -39,6 +40,7 @@ import AddDrinkToBookingModal from '@/components/common/AddDrinkToBookingModal';
 import PlatformLogo from '@/components/common/PlatformLogo';
 import MpesaPromptCheckoutPanel from '@/components/payments/MpesaPromptCheckoutPanel';
 import { generatePhoneLookupKeys } from '@/lib/phoneUtils';
+import { getMpesaReceiptUiState, sanitizeMpesaReceipt } from '@/lib/mpesa/receipt';
 import { useRouter } from 'next/navigation';
 import { 
   ShoppingCart, 
@@ -381,11 +383,19 @@ export default function POSPage() {
 
   // WhatsApp Digital Receipt Link Generator
   const getWhatsAppShareUrl = (sale: POSSale) => {
-    const refCode = sale.mpesaReceiptNumber || sale.transactionCode || sale.paymentReference;
+    const state = getMpesaReceiptUiState(sale);
+    const refLine =
+      state.kind === 'genuine'
+        ? [`M-Pesa Receipt: ${state.receipt}`]
+        : state.kind === 'pending_callback'
+          ? ['M-Pesa Receipt: Receipt pending']
+          : state.kind === 'non_mpesa_ref'
+            ? [`Transaction Ref: ${state.ref}`]
+            : [];
     const lines = [
       `*${(currentBusiness?.name || 'CAMPUSCRUISERS').toUpperCase()} RECEIPT*`,
       `Receipt: ${sale.saleCode}`,
-      ...(refCode ? [`Transaction Ref: ${refCode}`] : []),
+      ...refLine,
       `Date: ${sale.dateStr || getKenyaDateString()} at ${getKenyaTimeString()}`,
       `Customer: ${sale.customerName}`,
       '--------------------------------',
@@ -557,24 +567,22 @@ export default function POSPage() {
     }
   };
 
-  // Complete Sale Checkout
+  // Complete Sale Checkout (Server-Authoritative POS API with atomic inventory, payments & receipt)
   const handleCheckout = async () => {
     if (cart.length === 0 || !businessId) return;
     setProcessing(true);
 
     try {
-      const codeSuffix = Math.floor(1000 + Math.random() * 9000);
-      const saleCode = `POS-${codeSuffix}`;
-      const manualRefCode = `${paymentMethod === 'mpesa' ? 'MP' : paymentMethod === 'card' ? 'CRD' : 'CSH'}-${Date.now().toString(36).slice(-6).toUpperCase()}`;
+      const token = await user?.getIdToken();
+      if (!token) throw new Error('Authentication required to complete POS sale.');
 
-      // Determine main sale type
-      const hasRepair = cart.some(i => i.category === 'repair');
-      const hasParts = cart.some(i => i.category === 'spare_part');
-      const hasGaming = cart.some(i => i.category === 'gaming');
-      const hasDrinks = cart.some(i => i.category === 'drink');
+      const hasRepair = cart.some((i) => i.category === 'repair');
+      const hasParts = cart.some((i) => i.category === 'spare_part');
+      const hasGaming = cart.some((i) => i.category === 'gaming');
+      const hasDrinks = cart.some((i) => i.category === 'drink');
 
       const isInternal = isInternalMode;
-      const targetBike = fleetBikes.find(b => b.id === targetBikeId);
+      const targetBike = fleetBikes.find((b) => b.id === targetBikeId);
       const targetBikeCode = targetBike?.bikeCode || '';
 
       let determinedType: SaleType = 'general';
@@ -595,116 +603,75 @@ export default function POSPage() {
         total: i.total,
       }));
 
-      const salePayload: any = {
+      const res = await fetch('/api/pos/sales', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'x-business-id': businessId,
+        },
+        body: JSON.stringify({
+          customerName: customerName.trim(),
+          customerPhone: customerPhone.trim(),
+          saleType: determinedType,
+          isInternal,
+          ...(isInternal && targetBikeId ? { targetBikeId, targetBikeCode } : {}),
+          items: cleanItems,
+          discount: isInternal ? 0 : discountAmount,
+          paymentMethod: isInternal ? 'cash' : paymentMethod,
+          paymentStatus: isInternal ? 'PAID' : paymentStatus,
+          notes: saleNotes.trim(),
+          dateStr: todayDateStr,
+          ...(linkToBooking && selectedBookingId ? { linkedBookingId: selectedBookingId } : {}),
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.error || 'Failed to record POS sale.');
+      }
+
+      const saleCode = data.saleCode || 'POS-SALE';
+
+      // Log Audit Trail via server endpoint
+      await logAuditEvent({
+        businessId,
+        action: 'POS_SALE',
+        performedByUid: user?.uid || 'anonymous',
+        performedByEmail: user?.email || 'unknown',
+        entityId: data.id,
+        details: {
+          saleCode,
+          receiptNumber: data.receiptNumber || null,
+          grandTotal,
+          paymentMethod,
+          itemsCount: cart.length,
+          customer: customerName || 'Walk-in',
+          ...(linkToBooking && selectedBookingId ? { linkedBookingId: selectedBookingId } : {}),
+        },
+      });
+
+      const completedRecord: POSSale = {
+        id: data.id,
         businessId,
         saleCode,
-        customerName: isInternal 
-          ? `Internal Fleet (${targetBikeCode || 'Shop Bike'})` 
-          : (customerName.trim() || 'Walk-in Customer'),
-        customerPhone: isInternal ? '' : (customerPhone.trim() || ''),
+        customerName: isInternal
+          ? `Internal Fleet (${targetBikeCode || 'Shop Bike'})`
+          : customerName.trim() || 'Walk-in Customer',
+        customerPhone: isInternal ? '' : customerPhone.trim() || '',
         saleType: determinedType,
         isInternal,
-        ...(isInternal && targetBikeId ? { targetBikeId, targetBikeCode } : {}),
         items: cleanItems,
         subtotal: cartSubtotal,
         discount: isInternal ? 0 : discountAmount,
         totalAmount: grandTotal,
         paymentMethod: isInternal ? 'cash' : paymentMethod,
         paymentStatus: 'PAID',
-        paymentReference: isInternal ? null : manualRefCode,
-        transactionCode: isInternal ? null : manualRefCode,
-        notes: isInternal
-          ? `Internal fleet maintenance for bike ${targetBikeCode || 'shop bike'}. Consumed at acquisition cost (KES ${grandTotal}) — zero profit counted. ${saleNotes}`.trim()
-          : (saleNotes.trim() || ''),
+        paymentReference: data.receiptNumber || null,
+        transactionCode: data.receiptNumber || null,
+        notes: saleNotes.trim() || '',
         servedBy: user?.displayName || user?.email || 'Staff',
         dateStr: todayDateStr,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-        ...(linkToBooking && selectedBookingId ? { linkedBookingId: selectedBookingId } : {}),
-      };
-
-      // 1. Write sale document
-      const docRef = await addDoc(
-        collection(db, 'businesses', businessId, 'pos_sales'),
-        salePayload
-      );
-
-      // 2. If linked to a booking, forward drinks/snacks to booking record
-      const drinksToAttach = cleanItems
-        .filter((item: any) => item.category === 'drink' || item.category === 'snack')
-        .map((item: any) => ({
-          itemId: item.itemId,
-          name: item.name,
-          quantity: item.quantity,
-          unitPrice: item.unitPrice,
-          total: item.total,
-        }));
-
-      const hasLinkedBookingDrinks = linkToBooking && selectedBookingId && drinksToAttach.length > 0;
-
-      if (hasLinkedBookingDrinks) {
-        try {
-          const token = await user?.getIdToken();
-          await fetch(`/api/bookings/${selectedBookingId}`, {
-            method: 'PATCH',
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': `Bearer ${token}`,
-              'x-business-id': businessId,
-            },
-            body: JSON.stringify({
-              action: 'add-drinks',
-              selectedDrinks: drinksToAttach,
-              paid: paymentStatus === 'PAID',
-              paymentMethod,
-            }),
-          });
-        } catch (bookingErr) {
-          console.error('Failed to attach items to booking:', bookingErr);
-        }
-      }
-
-      // 3. Decrement inventory for physical items atomically (skip items handled by add-drinks to prevent double deduction)
-      const batch = writeBatch(db);
-      let hasInventoryUpdates = false;
-      for (const item of cart) {
-        if (item.itemId) {
-          const isDecrementedByBooking = hasLinkedBookingDrinks && (item.category === 'drink' || item.category === 'snack');
-          if (!isDecrementedByBooking) {
-            const itemDocRef = doc(db, 'businesses', businessId, 'inventory', item.itemId);
-            batch.update(itemDocRef, {
-              remainingStock: increment(-item.quantity),
-              stockOutTotal: increment(item.quantity),
-              updatedAt: serverTimestamp(),
-            });
-            hasInventoryUpdates = true;
-          }
-        }
-      }
-      if (hasInventoryUpdates) {
-        await batch.commit();
-      }
-
-      // 4. Log Audit Trail
-      await logAuditEvent({
-        businessId,
-        action: 'POS_SALE',
-        performedByUid: user?.uid || 'anonymous',
-        performedByEmail: user?.email || 'unknown',
-        entityId: docRef.id,
-        details: {
-          saleCode,
-          grandTotal,
-          paymentMethod,
-          itemsCount: cart.length,
-          customer: customerName || 'Walk-in',
-          ...(linkToBooking && selectedBookingId ? { linkedBookingId: selectedBookingId } : {}),
-        }
-      });
-
-      const completedRecord: POSSale = {
-        id: docRef.id,
-        ...salePayload,
         createdAt: { toDate: () => new Date() } as any,
       };
 
@@ -715,16 +682,22 @@ export default function POSPage() {
       setIsInternalMode(false);
       setTargetBikeId('');
       clearCart();
-      showSuccess(isInternal ? 'Internal fleet maintenance recorded at cost.' : 'Sale recorded successfully!');
-    } catch (err) {
+      showSuccess(
+        isInternal
+          ? 'Internal fleet maintenance recorded at cost.'
+          : data.receiptNumber
+          ? `Sale recorded (${data.receiptNumber})!`
+          : 'Sale recorded successfully!'
+      );
+    } catch (err: any) {
       console.error('Failed to complete sale:', err);
-      showError('Error recording sale. Please check your connection and retry.');
+      showError(err?.message || 'Error recording sale. Please check your connection and retry.');
     } finally {
       setProcessing(false);
     }
   };
 
-  // Create or reuse a PENDING POS sale record before sending an M-Pesa STK Push prompt
+  // Create or reuse a PENDING POS sale record before sending an M-Pesa STK Push prompt (via server API)
   const ensurePendingPosSaleForMpesa = async (): Promise<{
     ok: boolean;
     posSaleId?: string;
@@ -744,8 +717,8 @@ export default function POSPage() {
 
     setProcessing(true);
     try {
-      const codeSuffix = Math.floor(1000 + Math.random() * 9000);
-      const saleCode = `POS-${codeSuffix}`;
+      const token = await user?.getIdToken();
+      if (!token) throw new Error('Authentication required to initiate M-Pesa POS checkout.');
 
       const hasRepair = cart.some((i) => i.category === 'repair');
       const hasParts = cart.some((i) => i.category === 'spare_part');
@@ -769,7 +742,36 @@ export default function POSPage() {
         total: i.total,
       }));
 
-      const salePayload: any = {
+      const res = await fetch('/api/pos/sales', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'x-business-id': businessId,
+        },
+        body: JSON.stringify({
+          customerName: customerName.trim(),
+          customerPhone: customerPhone.trim(),
+          saleType: determinedType,
+          isInternal: false,
+          items: cleanItems,
+          discount: discountAmount,
+          paymentMethod: 'mpesa',
+          paymentStatus: 'PENDING',
+          notes: saleNotes.trim(),
+          dateStr: todayDateStr,
+          ...(linkToBooking && selectedBookingId ? { linkedBookingId: selectedBookingId } : {}),
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.error || 'Failed to prepare POS sale.');
+      }
+
+      const saleCode = data.saleCode || 'POS-SALE';
+      const pendingRecord: POSSale = {
+        id: data.id,
         businessId,
         saleCode,
         customerName: customerName.trim() || 'Walk-in Customer',
@@ -785,84 +787,13 @@ export default function POSPage() {
         notes: saleNotes.trim() || '',
         servedBy: user?.displayName || user?.email || 'Staff',
         dateStr: todayDateStr,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-        ...(linkToBooking && selectedBookingId ? { linkedBookingId: selectedBookingId } : {}),
-      };
-
-      const docRef = await addDoc(
-        collection(db, 'businesses', businessId, 'pos_sales'),
-        salePayload
-      );
-
-      // Attach drinks to linked booking if requested
-      const drinksToAttach = cleanItems
-        .filter((item: any) => item.category === 'drink' || item.category === 'snack')
-        .map((item: any) => ({
-          itemId: item.itemId,
-          name: item.name,
-          quantity: item.quantity,
-          unitPrice: item.unitPrice,
-          total: item.total,
-        }));
-
-      const hasLinkedBookingDrinks =
-        linkToBooking && selectedBookingId && drinksToAttach.length > 0;
-
-      if (hasLinkedBookingDrinks) {
-        try {
-          const token = await user?.getIdToken();
-          await fetch(`/api/bookings/${selectedBookingId}`, {
-            method: 'PATCH',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-              'x-business-id': businessId,
-            },
-            body: JSON.stringify({
-              action: 'add-drinks',
-              selectedDrinks: drinksToAttach,
-              paid: true,
-              paymentMethod: 'mpesa',
-            }),
-          });
-        } catch (bookingErr) {
-          console.error('Failed to attach items to booking:', bookingErr);
-        }
-      }
-
-      // Decrement inventory once
-      const batch = writeBatch(db);
-      let hasInventoryUpdates = false;
-      for (const item of cart) {
-        if (item.itemId) {
-          const isDecrementedByBooking =
-            hasLinkedBookingDrinks && (item.category === 'drink' || item.category === 'snack');
-          if (!isDecrementedByBooking) {
-            const itemDocRef = doc(db, 'businesses', businessId, 'inventory', item.itemId);
-            batch.update(itemDocRef, {
-              remainingStock: increment(-item.quantity),
-              stockOutTotal: increment(item.quantity),
-              updatedAt: serverTimestamp(),
-            });
-            hasInventoryUpdates = true;
-          }
-        }
-      }
-      if (hasInventoryUpdates) {
-        await batch.commit();
-      }
-
-      const pendingRecord: POSSale = {
-        id: docRef.id,
-        ...salePayload,
         createdAt: { toDate: () => new Date() } as any,
       };
       setPendingPosSale(pendingRecord);
 
       return {
         ok: true,
-        posSaleId: docRef.id,
+        posSaleId: data.id,
         saleCode,
       };
     } catch (err: any) {
@@ -874,6 +805,46 @@ export default function POSPage() {
     } finally {
       setProcessing(false);
     }
+  };
+
+  const finalizePosMpesaSale = (
+    mpesaReceiptNumber: string | null | undefined,
+    isDrawer: boolean
+  ) => {
+    const resolvedCode = pendingPosSale?.saleCode || 'POS-SALE';
+    const genuineReceipt = sanitizeMpesaReceipt(mpesaReceiptNumber, resolvedCode);
+    const finalizedSale: POSSale = {
+      ...(pendingPosSale || {
+        id: 'pos-mpesa',
+        businessId: businessId || '',
+        saleCode: resolvedCode,
+        customerName: customerName.trim() || 'Walk-in Customer',
+        customerPhone: customerPhone.trim() || '',
+        saleType: 'general',
+        items: cart,
+        subtotal: cartSubtotal,
+        discount: discountAmount,
+        totalAmount: grandTotal,
+        paymentMethod: 'mpesa',
+        paymentStatus: 'PAID',
+        servedBy: user?.displayName || user?.email || 'Staff',
+        dateStr: todayDateStr,
+        createdAt: Timestamp.now(),
+      }),
+      paymentStatus: 'PAID',
+      paymentMethod: 'mpesa',
+      mpesaReceiptNumber: genuineReceipt || undefined,
+      mpesaReceiptPending: !genuineReceipt,
+      paymentReference: genuineReceipt || undefined,
+      transactionCode: genuineReceipt || undefined,
+    };
+    setCompletedSale(finalizedSale);
+    setPendingPosSale(null);
+    setReceiptModalOpen(true);
+    clearCart();
+    setLinkToBooking(false);
+    setSelectedBookingId('');
+    if (isDrawer) setMobileCartOpen(false);
   };
 
   // Reusable Cart & Checkout Register Component (used for desktop side-rail and mobile bottom sheet)
@@ -1243,40 +1214,15 @@ export default function POSPage() {
                 if (isDrawer) setMobileCartOpen(false);
               }}
               onPaymentConfirmed={({ mpesaReceiptNumber }) => {
-                const resolvedCode = pendingPosSale?.saleCode || `POS-${Math.floor(1000 + Math.random() * 9000)}`;
-                const finalizedSale: POSSale = {
-                  ...(pendingPosSale || {
-                    id: 'pos-mpesa',
-                    businessId: businessId || '',
-                    saleCode: resolvedCode,
-                    customerName: customerName.trim() || 'Walk-in Customer',
-                    customerPhone: customerPhone.trim() || '',
-                    saleType: 'general',
-                    items: cart,
-                    subtotal: cartSubtotal,
-                    discount: discountAmount,
-                    totalAmount: grandTotal,
-                    paymentMethod: 'mpesa',
-                    paymentStatus: 'PAID',
-                    servedBy: user?.displayName || user?.email || 'Staff',
-                    dateStr: todayDateStr,
-                    createdAt: { toDate: () => new Date() } as any,
-                  }),
-                  paymentStatus: 'PAID',
-                  paymentMethod: 'mpesa',
-                  mpesaReceiptNumber: mpesaReceiptNumber || undefined,
-                  paymentReference: mpesaReceiptNumber || undefined,
-                  transactionCode: mpesaReceiptNumber || undefined,
-                };
+                const resolvedCode = pendingPosSale?.saleCode || 'POS';
+                const genuineReceipt = sanitizeMpesaReceipt(mpesaReceiptNumber, resolvedCode);
+                if (!genuineReceipt) return;
                 setTimeout(() => {
-                  setCompletedSale(finalizedSale);
-                  setPendingPosSale(null);
-                  setReceiptModalOpen(true);
-                  clearCart();
-                  setLinkToBooking(false);
-                  setSelectedBookingId('');
-                  if (isDrawer) setMobileCartOpen(false);
+                  finalizePosMpesaSale(genuineReceipt, isDrawer);
                 }, 2400);
+              }}
+              onContinueWithoutReceipt={() => {
+                finalizePosMpesaSale(null, isDrawer);
               }}
             />
           )
@@ -1923,11 +1869,31 @@ export default function POSPage() {
                             <span className="font-mono font-semibold text-[#17201D]">
                               {sale.saleCode}
                             </span>
-                            {(sale.mpesaReceiptNumber || sale.transactionCode || sale.paymentReference) && (
-                              <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-50 text-[#087F5B] border border-emerald-200">
-                                Ref: {sale.mpesaReceiptNumber || sale.transactionCode || sale.paymentReference}
-                              </span>
-                            )}
+                            {(() => {
+                              const state = getMpesaReceiptUiState(sale);
+                              if (state.kind === 'genuine') {
+                                return (
+                                  <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-50 text-[#087F5B] border border-emerald-200">
+                                    M-Pesa: {state.receipt}
+                                  </span>
+                                );
+                              }
+                              if (state.kind === 'pending_callback') {
+                                return (
+                                  <span className="font-mono text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                                    Receipt pending
+                                  </span>
+                                );
+                              }
+                              if (state.kind === 'non_mpesa_ref') {
+                                return (
+                                  <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-stone-100 text-stone-700 border border-stone-200">
+                                    Ref: {state.ref}
+                                  </span>
+                                );
+                              }
+                              return null;
+                            })()}
                             <span className="text-[10px] font-semibold px-1.5 py-0.2 rounded bg-stone-100 text-[#68736F] uppercase">
                               {sale.saleType.replace('_', ' ')}
                             </span>
@@ -2137,14 +2103,34 @@ export default function POSPage() {
                       <span>METHOD:</span>
                       <span className="uppercase">{completedSale.paymentMethod}</span>
                     </div>
-                    {(completedSale.mpesaReceiptNumber || completedSale.transactionCode || completedSale.paymentReference) && (
-                      <div className="flex justify-between text-[10px] text-stone-600 font-semibold">
-                        <span>REF CODE:</span>
-                        <span className="font-mono text-[#087F5B]">
-                          {completedSale.mpesaReceiptNumber || completedSale.transactionCode || completedSale.paymentReference}
-                        </span>
-                      </div>
-                    )}
+                    {(() => {
+                      const state = getMpesaReceiptUiState(completedSale);
+                      if (state.kind === 'genuine') {
+                        return (
+                          <div className="flex justify-between text-[10px] text-stone-600 font-semibold">
+                            <span>M-PESA RECEIPT:</span>
+                            <span className="font-mono text-[#087F5B]">{state.receipt}</span>
+                          </div>
+                        );
+                      }
+                      if (state.kind === 'pending_callback') {
+                        return (
+                          <div className="flex justify-between text-[10px] text-amber-700 font-semibold">
+                            <span>M-PESA RECEIPT:</span>
+                            <span className="font-mono italic">Receipt pending</span>
+                          </div>
+                        );
+                      }
+                      if (state.kind === 'non_mpesa_ref') {
+                        return (
+                          <div className="flex justify-between text-[10px] text-stone-600 font-semibold">
+                            <span>REF CODE:</span>
+                            <span className="font-mono text-[#087F5B]">{state.ref}</span>
+                          </div>
+                        );
+                      }
+                      return null;
+                    })()}
                   </div>
 
                   <div className="border-t border-stone-200 pt-2 text-center text-[10px] text-stone-400 space-y-1">

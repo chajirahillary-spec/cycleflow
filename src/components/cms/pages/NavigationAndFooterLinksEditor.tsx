@@ -152,13 +152,15 @@ export function NavigationLinksCmsSection({
               ) : (
                 <Upload className="w-3.5 h-3.5" />
               )}
-              <span>Upload Navbar Crest</span>
+              <span>{uploadingKey === 'nav-logo-upload' ? 'Uploading...' : 'Upload Navbar Crest'}</span>
               <input
                 type="file"
-                accept="image/*,.svg"
+                accept="image/png,image/jpeg,image/webp,image/svg+xml,image/gif,.svg,.png,.jpg,.jpeg,.webp"
                 className="hidden"
+                disabled={uploadingKey === 'nav-logo-upload'}
                 onChange={(e) => {
                   const f = e.target.files?.[0];
+                  e.currentTarget.value = '';
                   if (f) {
                     handleImageFileUpload(f, 'nav-logo-upload', (url) =>
                       setNavData((prev) => ({ ...prev, logoUrl: url }))

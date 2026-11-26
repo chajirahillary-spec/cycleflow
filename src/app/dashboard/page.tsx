@@ -22,9 +22,11 @@ import { useOperationalData } from '@/context/OperationalDataContext';
 import { useToast } from '@/context/ToastContext';
 import { useFinancialPrivacy } from '@/context/FinancialPrivacyContext';
 import { fetchWithSWR, getCachedSWR, invalidateSWR, getFastIdToken } from '@/lib/swrCache';
+import { normalizeMpesaReceipt } from '@/lib/mpesa/receipt';
 import { Bike, Booking, SystemNotification, BIKE_STATUS_STYLES, POSSale, Expense, BookingAttachedDrink } from '@/lib/types';
 import AdminGuard from '@/components/layout/AdminGuard';
 import SidebarLayout from '@/components/layout/SidebarLayout';
+import BookingReceiptBadge from '@/components/payments/BookingReceiptBadge';
 import dynamic from 'next/dynamic';
 
 const QRScannerModal = dynamic(() => import('@/components/common/QRScannerModal'), { ssr: false });
@@ -90,6 +92,7 @@ import { fetchBookingCustomerPoints, fetchBusinessLoyaltyConfig } from '@/lib/cu
 import { generatePhoneLookupKeys } from '@/lib/phoneUtils';
 const BikeSwapModal = dynamic(() => import('@/components/common/BikeSwapModal'), { ssr: false });
 import PlatformLogo from '@/components/common/PlatformLogo';
+import TimeSelector, { validateTimeValue, getSameDayMinTime } from '@/components/common/TimeSelector';
 import MpesaPromptCheckoutPanel from '@/components/payments/MpesaPromptCheckoutPanel';
 
 const LiveClockBadge = memo(function LiveClockBadge() {
@@ -147,7 +150,7 @@ const ReservationCountdownBadge = memo(function ReservationCountdownBadge({ expi
 
 export default function DashboardPage() {
   const { user } = useAuth();
-  const { currentBusiness, formatCurrency, currentRole } = useTenant();
+  const { currentBusiness, formatCurrency, currentRole, hasPerm } = useTenant();
   const { showSuccess, showError } = useToast();
   const { isRevealed, mask } = useFinancialPrivacy();
   const router = useRouter();
@@ -618,6 +621,28 @@ export default function DashboardPage() {
   const handleReturnSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedBooking) return;
+    const returnTimeError = validateTimeValue(returnTime, {
+      min: getSameDayMinTime(selectedBooking.actualStartAt?.toDate?.() ?? selectedBooking.scheduledStartAt?.toDate?.()),
+    });
+    if (returnTimeError) {
+      showError(returnTimeError);
+      return;
+    }
+
+    const usesMpesa =
+      isPaid &&
+      (returnPaymentMethod === 'mpesa' ||
+        (returnPaymentMethod === 'loyalty_points' && returnRemainderMethod === 'mpesa'));
+    let normalizedReturnRef = '';
+    if (usesMpesa && returnPaymentRef.trim()) {
+      const clean = normalizeMpesaReceipt(returnPaymentRef);
+      if (!clean) {
+        showError('Enter a valid 10-character M-Pesa SMS receipt code (e.g. UA28K7XYZ1) or leave blank.');
+        return;
+      }
+      normalizedReturnRef = clean;
+    }
+
     setSubmittingReturn(true);
 
     const today = getKenyaDateString();
@@ -638,7 +663,7 @@ export default function DashboardPage() {
         paymentMethod: (returnPaymentMethod === 'loyalty_points')
           ? (isReturn100PercentPoints ? 'loyalty_points' : returnRemainderMethod)
           : returnPaymentMethod,
-        paymentReference: ((returnPaymentMethod === 'mpesa') || (returnPaymentMethod === 'loyalty_points' && returnRemainderMethod === 'mpesa')) ? returnPaymentRef.trim() : '',
+        paymentReference: usesMpesa ? normalizedReturnRef : '',
         redeemLoyalty: (returnPaymentMethod === 'loyalty_points' || returnRedeemPoints) && returnPointsToUse > 0,
         pointsToRedeem: returnPointsToUse,
         loyaltyDiscountAmount: returnDiscountToApply,
@@ -1665,14 +1690,19 @@ export default function DashboardPage() {
                                 }`}>
                                   {b.bookingStatus}
                                 </span>
-                                {(b.mpesaReceiptNumber || b.transactionCode || b.paymentReference) && (
-                                  <span
-                                    className="inline-flex px-1.5 py-0.5 rounded bg-stone-100 text-stone-700 border border-stone-200 text-[9px] font-mono font-bold tracking-wider"
-                                    title="Transaction / Payment Reference Code"
-                                  >
-                                    Ref: {b.mpesaReceiptNumber || b.transactionCode || b.paymentReference}
-                                  </span>
-                                )}
+                                <BookingReceiptBadge
+                                  booking={b}
+                                  businessId={businessId}
+                                  allowAttach={hasPerm('RECORD_PAYMENT')}
+                                  onAttached={(receipt) =>
+                                    applyOptimisticBookingPatch(b.id, {
+                                      mpesaReceiptNumber: receipt,
+                                      mpesaReceiptPending: false,
+                                      paymentReference: receipt,
+                                      transactionCode: receipt,
+                                    })
+                                  }
+                                />
                               </div>
                             </td>
                             <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap">
@@ -2085,13 +2115,12 @@ export default function DashboardPage() {
               })()}
 
               <div>
-                <label className="block text-xs font-semibold text-stone-600 mb-1">Return Time *</label>
-                <input
-                  type="time"
-                  required
+                <label className="block text-xs font-semibold text-stone-600 mb-1.5">Return Time *</label>
+                <TimeSelector
+                  kind="return"
                   value={returnTime}
-                  onChange={(e) => setReturnTime(e.target.value)}
-                  className="block w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#174A3A]/20 focus:border-[#174A3A] font-mono transition-all"
+                  onChange={setReturnTime}
+                  min={getSameDayMinTime(selectedBooking?.actualStartAt?.toDate?.() ?? selectedBooking?.scheduledStartAt?.toDate?.())}
                 />
                 <p className="text-[10px] text-stone-500 mt-1">Date is automatically set to today.</p>
               </div>
@@ -2229,6 +2258,7 @@ export default function DashboardPage() {
                           ? `M-Pesa payment confirmed (Ref: ${mpesaReceiptNumber})! Bicycle return completed.`
                           : 'M-Pesa payment confirmed! Bicycle return completed.'
                       );
+                      if (!mpesaReceiptNumber) return;
                       setTimeout(() => {
                         setReturnModalOpen(false);
                         setSelectedBooking(null);
@@ -2486,13 +2516,14 @@ export default function DashboardPage() {
                       {(returnPaymentMethod === 'mpesa' || (returnPaymentMethod === 'loyalty_points' && returnRemainderMethod === 'mpesa' && !isReturn100PercentPoints)) && (
                         <div className="pt-1">
                           <label className="block text-[11px] font-semibold text-stone-600 mb-1">
-                            M-Pesa Transaction Code / Ref (Optional)
+                            M-Pesa Receipt Code from SMS (Optional)
                           </label>
                           <input
                             type="text"
                             value={returnPaymentRef}
-                            onChange={(e) => setReturnPaymentRef(e.target.value.toUpperCase())}
-                            placeholder="e.g. QKJ12ABC34"
+                            maxLength={10}
+                            onChange={(e) => setReturnPaymentRef(e.target.value.toUpperCase().replace(/\s+/g, ''))}
+                            placeholder="10-char code e.g. UA28K7XYZ1"
                             className="w-full px-3 py-1.5 bg-white border border-stone-200 rounded-lg text-xs font-mono uppercase focus:ring-2 focus:ring-emerald-600 focus:outline-none"
                           />
                         </div>

@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import Link from 'next/link';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import {
   Camera,
   MapPin,
@@ -26,43 +27,86 @@ import { useEgertonPageCms } from '@/context/EgertonCmsContext';
 import { VisualEditableText, VisualEditableImage } from '@/components/cms/VisualEditable';
 import ScrollReveal from '@/components/common/ScrollReveal';
 import { GalleryMediaItem } from '@/lib/cms/types';
+import PageHero from '@/components/public/PageHero';
+import { sanitizeCmsImageUrl } from '@/lib/cms/imagePolicy';
 
 export default function EgertonGalleryPage() {
   const { content } = useEgertonPageCms('gallery');
-  const [selectedCategory, setSelectedCategory] = useState<string>('All');
+  const searchParams = useSearchParams();
+  const router = useRouter();
+  const pathname = usePathname();
+  const currentQuery = searchParams?.toString() || '';
+  const [optimisticCategory, setOptimisticCategory] = useState<{
+    query: string;
+    category: string;
+  } | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [zoomLevel, setZoomLevel] = useState<number>(1);
   const [copiedLink, setCopiedLink] = useState(false);
+  const swipeStartXRef = useRef<number | null>(null);
 
-  const rawCategories =
-    content.categories && content.categories.length > 0
-      ? content.categories
-      : ['Expeditions', 'Campus Life', 'Heritage', 'Events', 'Workshops', 'Portraits'];
-  const categories = Array.from(
-    new Set([
-      'All',
-      ...rawCategories
-        .map((c) => (typeof c === 'string' ? c.trim() : ''))
-        .filter((c) => c.length > 0 && c.toLowerCase() !== 'all'),
-    ])
+  const categories = useMemo(() => {
+    const rawCategories =
+      content.categories && content.categories.length > 0
+        ? content.categories
+        : ['Expeditions', 'Campus Life', 'Heritage', 'Events', 'Workshops', 'Portraits'];
+    return Array.from(
+      new Set([
+        'All',
+        ...rawCategories
+          .map((c) => (typeof c === 'string' ? c.trim() : ''))
+          .filter((c) => c.length > 0 && c.toLowerCase() !== 'all'),
+      ])
+    );
+  }, [content.categories]);
+
+  const urlMatchedCategory = useMemo(() => {
+    const paramCat = searchParams?.get('category')?.trim();
+    if (!paramCat) return 'All';
+    return categories.find((c) => c.toLowerCase() === paramCat.toLowerCase()) || 'All';
+  }, [searchParams, categories]);
+
+  const selectedCategory =
+    optimisticCategory && optimisticCategory.query === currentQuery
+      ? optimisticCategory.category
+      : urlMatchedCategory;
+
+  const handleCategoryChange = (cat: string) => {
+    setOptimisticCategory({ query: currentQuery, category: cat });
+    const params = new URLSearchParams(currentQuery);
+    if (cat === 'All') {
+      params.delete('category');
+    } else {
+      params.set('category', cat);
+    }
+    const qs = params.toString();
+    router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
+  };
+
+  const allItems = useMemo(
+    () =>
+      (content.items && content.items.length > 0 ? content.items : []).filter((item) =>
+        Boolean(sanitizeCmsImageUrl(item.imageUrl))
+      ),
+    [content.items]
   );
 
-  const allItems = content.items && content.items.length > 0 ? content.items : [];
-
   // Filter items based on active category and search query
-  const filteredItems = allItems.filter((item) => {
-    if (item.isPublished === false) return false;
-    const matchesCat = selectedCategory === 'All' || item.category === selectedCategory;
+  const filteredItems = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
-    const matchesSearch =
-      q === '' ||
-      item.title.toLowerCase().includes(q) ||
-      item.caption.toLowerCase().includes(q) ||
-      (item.photographer && item.photographer.toLowerCase().includes(q)) ||
-      (item.location && item.location.toLowerCase().includes(q));
-    return matchesCat && matchesSearch;
-  });
+    return allItems.filter((item) => {
+      if (item.isPublished === false) return false;
+      const matchesCat = selectedCategory === 'All' || item.category === selectedCategory;
+      const matchesSearch =
+        q === '' ||
+        item.title.toLowerCase().includes(q) ||
+        item.caption.toLowerCase().includes(q) ||
+        (item.photographer && item.photographer.toLowerCase().includes(q)) ||
+        (item.location && item.location.toLowerCase().includes(q));
+      return matchesCat && matchesSearch;
+    });
+  }, [allItems, selectedCategory, searchQuery]);
 
   // Lightbox navigation helpers
   const openLightbox = (index: number) => {
@@ -70,32 +114,38 @@ export default function EgertonGalleryPage() {
     setZoomLevel(1);
   };
 
-  const closeLightbox = useCallback(() => {
+  const closeLightbox = () => {
     setLightboxIndex(null);
-  }, []);
+  };
 
-  const showNext = useCallback(() => {
-    if (lightboxIndex === null || filteredItems.length === 0) return;
-    setLightboxIndex((prev) => ((prev! + 1) % filteredItems.length));
-  }, [lightboxIndex, filteredItems.length]);
+  const filteredCount = filteredItems.length;
 
-  const showPrev = useCallback(() => {
-    if (lightboxIndex === null || filteredItems.length === 0) return;
-    setLightboxIndex((prev) => ((prev! - 1 + filteredItems.length) % filteredItems.length));
-  }, [lightboxIndex, filteredItems.length]);
+  const showNext = () => {
+    if (filteredCount === 0) return;
+    setLightboxIndex((prev) => (prev === null ? null : (prev + 1) % filteredCount));
+  };
+
+  const showPrev = () => {
+    if (filteredCount === 0) return;
+    setLightboxIndex((prev) => (prev === null ? null : (prev - 1 + filteredCount) % filteredCount));
+  };
 
   // Keyboard navigation for Lightbox
   useEffect(() => {
+    if (lightboxIndex === null) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (lightboxIndex === null) return;
-      if (e.key === 'Escape') closeLightbox();
-      if (e.key === 'ArrowRight') showNext();
-      if (e.key === 'ArrowLeft') showPrev();
+      if (e.key === 'Escape') {
+        setLightboxIndex(null);
+      } else if (e.key === 'ArrowRight' && filteredCount > 0) {
+        setLightboxIndex((prev) => (prev === null ? null : (prev + 1) % filteredCount));
+      } else if (e.key === 'ArrowLeft' && filteredCount > 0) {
+        setLightboxIndex((prev) => (prev === null ? null : (prev - 1 + filteredCount) % filteredCount));
+      }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [lightboxIndex, closeLightbox, showNext, showPrev]);
+  }, [lightboxIndex, filteredCount]);
 
   // Lock body scroll when lightbox is open
   useEffect(() => {
@@ -119,11 +169,26 @@ export default function EgertonGalleryPage() {
   const currentItem = lightboxIndex !== null ? filteredItems[lightboxIndex] : null;
 
   return (
-    <div className="w-full min-h-screen bg-[#FFF8EF] pt-24 sm:pt-28 pb-20">
-      {/* ── 1. HERO SECTION ── */}
-      <section className="relative w-full px-4 sm:px-6 lg:px-12 py-12 lg:py-20 max-w-[1280px] mx-auto text-center">
-        <ScrollReveal variant="up">
-          <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-[#174D3A]/10 border border-[#174D3A]/20 text-[#174D3A] text-xs font-semibold uppercase tracking-widest mb-6">
+    <div className="w-full min-h-screen bg-[#FFF8EF] pb-20">
+      {/* ── 1. HERO SECTION (Firebase Gallery + Adaptive Deep Jungle Scrim) ── */}
+      <PageHero
+        variant="compact"
+        directImageUrl={content.heroCoverImage}
+        explicitSlides={content.heroSlides}
+        placement="gallery_hero"
+        galleryItems={allItems}
+        preferredContrastMode={content.heroContrastMode}
+        preferredFocalPoint={content.heroFocalPoint}
+        defaultTitle={content.heroHeadline || 'Moments Captured Across Rift Valley Trails.'}
+        defaultSubtitle={content.heroDescription}
+        fallbackAlt="Egerton Campus Cruisers photography archive"
+        breadcrumbs={[
+          { label: 'Home', href: '/egerton' },
+          { label: 'Gallery' },
+        ]}
+      >
+        <div className="text-center flex flex-col items-center">
+          <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-[#174D3A]/90 border border-white/20 backdrop-blur-md text-[#E2EFE7] text-xs font-semibold uppercase tracking-widest mb-5 shadow-md">
             <Camera className="w-3.5 h-3.5 text-[#F47A20]" />
             <VisualEditableText
               pageKey="gallery"
@@ -133,20 +198,16 @@ export default function EgertonGalleryPage() {
               as="span"
             />
           </div>
-        </ScrollReveal>
 
-        <ScrollReveal variant="up" delay={150}>
           <VisualEditableText
             pageKey="gallery"
             path="heroHeadline"
             label="Gallery Hero Headline"
             value={content.heroHeadline || 'Moments Captured Across Rift Valley Trails.'}
-            className="text-3xl sm:text-4xl md:text-5xl lg:text-6xl font-extrabold text-[#0F3628] tracking-tight leading-[1.15] max-w-4xl mx-auto mb-6"
+            className="text-3xl sm:text-4xl md:text-5xl lg:text-6xl font-extrabold text-white tracking-tight leading-[1.15] max-w-4xl mx-auto mb-5"
             as="h1"
           />
-        </ScrollReveal>
 
-        <ScrollReveal variant="up" delay={225}>
           <VisualEditableText
             pageKey="gallery"
             path="heroDescription"
@@ -155,34 +216,32 @@ export default function EgertonGalleryPage() {
               content.heroDescription ||
               'A high-definition visual chronicle of student pelotons, escarpment sunrise rides, mechanical masterclasses, and vibrant campus life at Egerton University.'
             }
-            className="text-base sm:text-lg text-[#555A50] max-w-2xl mx-auto leading-relaxed mb-10"
+            className="text-sm sm:text-base md:text-lg text-[#E2EFE7] max-w-2xl mx-auto leading-relaxed mb-8"
             isMultiline
             as="p"
           />
-        </ScrollReveal>
 
-        {/* Quick Stats Pill Bar */}
-        <ScrollReveal variant="scale" delay={300}>
-          <div className="inline-flex flex-wrap items-center justify-center gap-4 sm:gap-8 bg-white/90 border border-[#E5D6C1] shadow-sm rounded-2xl px-6 py-3.5 max-w-xl mx-auto text-xs sm:text-sm font-medium text-[#242821]">
+          {/* Quick Stats Pill Bar */}
+          <div className="inline-flex flex-wrap items-center justify-center gap-4 sm:gap-8 bg-black/35 backdrop-blur-md border border-white/15 shadow-lg rounded-2xl px-6 py-3.5 text-xs sm:text-sm font-medium text-white">
             <div className="flex items-center gap-2">
               <span className="w-2.5 h-2.5 rounded-full bg-[#F47A20]" />
-              <span className="font-bold text-[#174D3A]">{allItems.length}</span>
-              <span>Photographic Frames</span>
+              <span className="font-bold text-white">{allItems.length}</span>
+              <span className="text-[#E2EFE7]">Photographic Frames</span>
             </div>
-            <div className="hidden xs:block w-px h-4 bg-[#E5D6C1]" />
-            <div className="flex items-center gap-2">
-              <span className="w-2.5 h-2.5 rounded-full bg-[#174D3A]" />
-              <span className="font-bold text-[#174D3A]">{categories.length - 1}</span>
-              <span>Categories</span>
-            </div>
-            <div className="hidden xs:block w-px h-4 bg-[#E5D6C1]" />
+            <div className="hidden xs:block w-px h-4 bg-white/20" />
             <div className="flex items-center gap-2">
               <span className="w-2.5 h-2.5 rounded-full bg-[#7BAE72]" />
-              <span>Full-Screen Lightbox View</span>
+              <span className="font-bold text-white">{Math.max(0, categories.length - 1)}</span>
+              <span className="text-[#E2EFE7]">Categories</span>
+            </div>
+            <div className="hidden xs:block w-px h-4 bg-white/20" />
+            <div className="flex items-center gap-2">
+              <span className="w-2.5 h-2.5 rounded-full bg-emerald-400" />
+              <span className="text-[#E2EFE7]">Swipe &amp; Lightbox Ready</span>
             </div>
           </div>
-        </ScrollReveal>
-      </section>
+        </div>
+      </PageHero>
 
       {/* ── 2. CATEGORY & SEARCH FILTER STRIP ── */}
       <section className="sticky top-20 sm:top-24 z-30 px-4 sm:px-6 lg:px-12 py-3 bg-[#FFF8EF]/95 backdrop-blur-md border-y border-[#E5D6C1]/60 shadow-sm">
@@ -200,7 +259,7 @@ export default function EgertonGalleryPage() {
                 <button
                   key={cat}
                   type="button"
-                  onClick={() => setSelectedCategory(cat)}
+                  onClick={() => handleCategoryChange(cat)}
                   className={`flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs sm:text-sm font-semibold tracking-wide whitespace-nowrap transition-all duration-200 cursor-pointer ${
                     active
                       ? 'bg-[#174D3A] text-white shadow-md shadow-[#174D3A]/25 scale-102'
@@ -254,7 +313,7 @@ export default function EgertonGalleryPage() {
             </p>
             <button
               type="button"
-              onClick={() => setSelectedCategory('All')}
+              onClick={() => handleCategoryChange('All')}
               className="px-5 py-2 rounded-full bg-[#174D3A] text-white text-xs font-semibold uppercase tracking-wider hover:bg-[#0F3628] transition-colors"
             >
               Reset to All Photos
@@ -419,7 +478,22 @@ export default function EgertonGalleryPage() {
           </div>
 
           {/* Lightbox Main Stage */}
-          <div className="relative flex-1 flex items-center justify-center p-4 sm:p-8 overflow-hidden">
+          <div
+            className="relative flex-1 flex items-center justify-center p-4 sm:p-8 overflow-hidden"
+            onTouchStart={(e) => {
+              swipeStartXRef.current = e.touches[0]?.clientX ?? null;
+            }}
+            onTouchEnd={(e) => {
+              if (swipeStartXRef.current === null || zoomLevel > 1) return;
+              const endX = e.changedTouches[0]?.clientX ?? swipeStartXRef.current;
+              const delta = endX - swipeStartXRef.current;
+              swipeStartXRef.current = null;
+              if (Math.abs(delta) >= 45) {
+                if (delta < 0) showNext();
+                else showPrev();
+              }
+            }}
+          >
             {/* Prev Button */}
             <button
               type="button"

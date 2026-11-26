@@ -7,6 +7,11 @@ import { formatKenyaDate, getKenyaDateString } from '@/lib/kenyaTime';
 import { logAuditEvent } from '@/lib/auditLogger';
 import { useAuth } from '@/context/AuthContext';
 import PlatformLogo from '@/components/common/PlatformLogo';
+import {
+  getBookingGrossFare,
+  getBookingPaidCashAmount,
+  getBookingOutstandingBalance,
+} from '@/lib/metrics/definitions';
 
 interface ShiftReconciliationModalProps {
   isOpen: boolean;
@@ -51,17 +56,21 @@ export default function ShiftReconciliationModal({
     let unpaidPending = 0;
 
     for (const b of completed) {
-      const fare = b.totalFare || 0;
+      const fare = getBookingGrossFare(b);
       expectedRevenue += fare;
       if (b.paymentStatus === 'PAID') {
-        paidRevenue += fare;
+        const cashCollected = getBookingPaidCashAmount(b);
+        paidRevenue += cashCollected;
         if (b.paymentMethod === 'mpesa') {
-          mpesaRevenue += Number(b.amountPaid ?? fare);
+          mpesaRevenue += cashCollected;
+        } else if (b.paymentMethod === 'mixed') {
+          if (b.secondaryPaymentMethod === 'mpesa') mpesaRevenue += cashCollected;
+          else cashRevenue += cashCollected;
         } else if (b.paymentMethod !== 'loyalty_points') {
-          cashRevenue += Number(b.amountPaid ?? fare);
+          cashRevenue += cashCollected;
         }
       } else {
-        unpaidPending += fare;
+        unpaidPending += getBookingOutstandingBalance(b);
       }
     }
 

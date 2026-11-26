@@ -39,6 +39,7 @@ import {
 import { BlogPostItem, BlogPostType, BlogArticleTemplate } from '@/lib/cms/types';
 import { uploadCmsImage, saveBlogPost, unpublishBlogPost, DEFAULT_ORGANISATION_ID } from '@/lib/cms/egertonCmsService';
 import { sanitizeArticleHtml } from '@/lib/cms/blogSanitizer';
+import GalleryPickerModal from '@/components/cms/gallery/GalleryPickerModal';
 
 interface GoogleDocsBlogEditorProps {
   initialPost?: BlogPostItem | null;
@@ -78,12 +79,12 @@ export default function GoogleDocsBlogEditor({
       excerpt: '',
       content:
         '<h2>Embarking on the Expedition</h2><p>Begin documenting your ride, technical maintenance insights, or campus cycling community chronicles here...</p>',
-      coverImage: 'https://images.unsplash.com/photo-1544161515-4ab6ce6db874?auto=format&fit=crop&w=1200&q=80',
+      coverImage: '',
       coverImageAlt: 'Egerton Campus Cruisers trail excursion',
       category: 'Trail Guides',
       authorName: 'Cruiser Route Marshal',
       authorRole: 'Senior Ride Captain',
-      authorAvatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=200&q=80',
+      authorAvatar: '',
       publishDate: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
       readTime: '4 min read',
       isFeatured: false,
@@ -103,6 +104,7 @@ export default function GoogleDocsBlogEditor({
 
   const [uploadingCover, setUploadingCover] = useState(false);
   const [uploadingInline, setUploadingInline] = useState(false);
+  const [galleryPickerTarget, setGalleryPickerTarget] = useState<'cover' | 'avatar' | null>(null);
   const [newTagInput, setNewTagInput] = useState('');
   const [previewDevice, setPreviewDevice] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
 
@@ -560,25 +562,42 @@ export default function GoogleDocsBlogEditor({
             <div className="space-y-6">
               {/* Cover Image Uploader */}
               <div className="bg-white border border-[#E2E5E2] rounded-2xl p-5 shadow-xs space-y-4">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold uppercase tracking-wider text-[#17201D]">
                     Article Cover Photograph
                   </span>
-                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-semibold cursor-pointer transition-colors">
-                    <Upload className="w-3.5 h-3.5" />
-                    <span>{uploadingCover ? 'Optimizing...' : 'Upload Cover'}</span>
-                    <input
-                      type="file"
-                      accept="image/*"
-                      onChange={handleCoverUpload}
-                      disabled={uploadingCover}
-                      className="hidden"
-                    />
-                  </label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setGalleryPickerTarget('cover')}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-[#087F5B]/30 hover:bg-[#EAF7F2] text-[#087F5B] text-xs font-semibold cursor-pointer transition-colors"
+                    >
+                      <ImageIcon className="w-3.5 h-3.5" />
+                      <span>Choose from Gallery</span>
+                    </button>
+                    <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-semibold cursor-pointer transition-colors">
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>{uploadingCover ? 'Optimizing...' : 'Upload Cover'}</span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={handleCoverUpload}
+                        disabled={uploadingCover}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
                 </div>
 
-                <div className="relative h-60 w-full rounded-xl overflow-hidden bg-stone-100 border border-stone-200">
-                  <img src={post.coverImage} alt={post.coverImageAlt || ''} className="w-full h-full object-cover" />
+                <div className="relative h-60 w-full rounded-xl overflow-hidden bg-stone-100 border border-stone-200 flex items-center justify-center">
+                  {post.coverImage ? (
+                    <img src={post.coverImage} alt={post.coverImageAlt || ''} className="w-full h-full object-cover" />
+                  ) : (
+                    <div className="text-center space-y-1 text-stone-400">
+                      <ImageIcon className="w-8 h-8 mx-auto" />
+                      <p className="text-xs font-medium">No cover image selected yet — pick from Gallery or upload</p>
+                    </div>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -870,15 +889,26 @@ export default function GoogleDocsBlogEditor({
 
                   <div className="space-y-1">
                     <label className="text-xs font-semibold text-[#68736F]">Author Avatar URL</label>
-                    <input
-                      type="text"
-                      value={post.authorAvatar || ''}
-                      onChange={(e) => {
-                        setPost((prev) => ({ ...prev, authorAvatar: e.target.value }));
-                        setCloudStatus('unsaved');
-                      }}
-                      className="w-full bg-white border border-[#E2E5E2] rounded-xl px-3 py-2 text-xs text-[#17201D] outline-none"
-                    />
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={post.authorAvatar || ''}
+                        onChange={(e) => {
+                          setPost((prev) => ({ ...prev, authorAvatar: e.target.value }));
+                          setCloudStatus('unsaved');
+                        }}
+                        placeholder="https://firebasestorage.googleapis.com/..."
+                        className="flex-1 min-w-0 bg-white border border-[#E2E5E2] rounded-xl px-3 py-2 text-xs text-[#17201D] outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setGalleryPickerTarget('avatar')}
+                        className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-white border border-[#087F5B]/30 hover:bg-[#EAF7F2] text-[#087F5B] text-xs font-semibold cursor-pointer shrink-0"
+                      >
+                        <ImageIcon className="w-3.5 h-3.5" />
+                        <span>Gallery</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1208,6 +1238,33 @@ export default function GoogleDocsBlogEditor({
           </div>
         </div>
       )}
+
+      <GalleryPickerModal
+        isOpen={Boolean(galleryPickerTarget)}
+        onClose={() => setGalleryPickerTarget(null)}
+        orgId={orgId}
+        requireHeroEligible={galleryPickerTarget === 'cover'}
+        selectedUrl={
+          galleryPickerTarget === 'cover'
+            ? post.coverImage
+            : galleryPickerTarget === 'avatar'
+              ? post.authorAvatar || ''
+              : ''
+        }
+        onSelect={(picked) => {
+          if (galleryPickerTarget === 'cover') {
+            setPost((prev) => ({
+              ...prev,
+              coverImage: picked.imageUrl,
+              coverImageAlt: prev.coverImageAlt || picked.altText || picked.title || '',
+            }));
+          } else if (galleryPickerTarget === 'avatar') {
+            setPost((prev) => ({ ...prev, authorAvatar: picked.imageUrl }));
+          }
+          setCloudStatus('unsaved');
+          setGalleryPickerTarget(null);
+        }}
+      />
     </div>
   );
 }

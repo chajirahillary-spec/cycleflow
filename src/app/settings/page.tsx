@@ -25,7 +25,8 @@ import {
   Globe,
   Lock,
   Share2,
-  Shield
+  Shield,
+  Users
 } from 'lucide-react';
 import Link from 'next/link';
 import { compressImage } from '@/lib/imageCompressor';
@@ -55,6 +56,9 @@ interface SettingsFormData {
   operatingHoursEnd: string;
   welcomeBanner: string;
   requireReturnPhoto: boolean;
+  // Group Check-Out
+  groupCheckoutMaxBikes: number;
+  groupCheckoutMinCollateral: number;
 }
 
 const THEME_PRESETS = [
@@ -94,6 +98,8 @@ export default function SettingsPage() {
     operatingHoursEnd: '20:00',
     welcomeBanner: 'Welcome! Reserve your bike online with our express hold pass.',
     requireReturnPhoto: false,
+    groupCheckoutMaxBikes: 10,
+    groupCheckoutMinCollateral: 1,
   });
 
   const [loading, setLoading] = useState(true);
@@ -101,6 +107,7 @@ export default function SettingsPage() {
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [togglingMpesa, setTogglingMpesa] = useState(false);
+  const [togglingGroupCheckout, setTogglingGroupCheckout] = useState(false);
 
   // Logo upload state
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -113,6 +120,13 @@ export default function SettingsPage() {
       ? Boolean(currentBusiness.mpesaEnabled)
       : currentBusiness?.settings?.modules?.mpesaStkPush !== undefined
       ? Boolean(currentBusiness.settings.modules.mpesaStkPush)
+      : false;
+
+  const isGroupCheckoutAllowed =
+    currentBusiness?.groupCheckoutEnabled !== undefined
+      ? Boolean(currentBusiness.groupCheckoutEnabled)
+      : currentBusiness?.settings?.modules?.groupCheckout !== undefined
+      ? Boolean(currentBusiness.settings.modules.groupCheckout)
       : false;
 
   const handleToggleMpesa = async () => {
@@ -142,6 +156,36 @@ export default function SettingsPage() {
       setError(err.message || 'Failed to update M-Pesa integration status');
     } finally {
       setTogglingMpesa(false);
+    }
+  };
+
+  const handleToggleGroupCheckout = async () => {
+    if (!user || !currentBusiness || !isPlatformAdmin) return;
+    setTogglingGroupCheckout(true);
+    setError(null);
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch('/api/businesses', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'x-business-id': currentBusiness.id,
+        },
+        body: JSON.stringify({
+          businessId: currentBusiness.id,
+          groupCheckoutEnabled: !isGroupCheckoutAllowed,
+        }),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || 'Failed to update Group Check-Out module status');
+      }
+      await refreshBusiness();
+    } catch (err: any) {
+      setError(err.message || 'Failed to update Group Check-Out module status');
+    } finally {
+      setTogglingGroupCheckout(false);
     }
   };
 
@@ -175,6 +219,8 @@ export default function SettingsPage() {
         operatingHoursEnd: portal.operatingHoursEnd || '20:00',
         welcomeBanner: portal.welcomeBanner || `Welcome to ${currentBusiness.name}! Reserve bikes live from home.`,
         requireReturnPhoto: portal.requireReturnPhoto ?? false,
+        groupCheckoutMaxBikes: bSettings.groupCheckout?.maxBikes ?? 10,
+        groupCheckoutMinCollateral: bSettings.groupCheckout?.minCollateralItems ?? 1,
       });
       setLoading(false);
     }
@@ -188,7 +234,7 @@ export default function SettingsPage() {
     } else {
       setForm((prev) => ({
         ...prev,
-        [name]: name.includes('Rate') || name === 'holdWindowMinutes' ? Number(value) : value,
+        [name]: name.includes('Rate') || name === 'holdWindowMinutes' || name.startsWith('groupCheckout') ? Number(value) : value,
       }));
     }
   };
@@ -305,6 +351,10 @@ export default function SettingsPage() {
             operatingHoursEnd: form.operatingHoursEnd,
             welcomeBanner: form.welcomeBanner,
             requireReturnPhoto: form.requireReturnPhoto,
+          },
+          groupCheckout: {
+            maxBikes: Number(form.groupCheckoutMaxBikes) || 10,
+            minCollateralItems: Number(form.groupCheckoutMinCollateral) || 1,
           },
         },
       };
@@ -675,6 +725,141 @@ export default function SettingsPage() {
                     </p>
                     <p>
                       Customers and staff will use standard Cash / manual M-Pesa verification until a CycleFlow Super-Admin enables automated Daraja STK Push for this organization.
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              {/* Group Check-Out & Multi-Bike Fleet Dispatch Section */}
+              <div className="bg-white border border-stone-200 rounded-xl p-6 shadow-xs space-y-6">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-stone-100 pb-3">
+                  <div className="flex items-center gap-2">
+                    <Users className="w-5 h-5 text-[#174A3A]" />
+                    <div>
+                      <h2 className="text-sm font-bold text-stone-800 uppercase tracking-wider">
+                        Group Check-Out & Multi-Bike Rides
+                      </h2>
+                      <p className="text-xs text-stone-500">
+                        Dispatch multiple bikes under one liable group leader with physical collateral holding and verified presence return.
+                      </p>
+                    </div>
+                  </div>
+                  <div>
+                    {isGroupCheckoutAllowed ? (
+                      <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Super-Admin Authorized
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider bg-stone-100 text-stone-600 border border-stone-300">
+                        <Lock className="w-3.5 h-3.5 text-stone-500" /> Disabled by Super-Admin
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {isPlatformAdmin && (
+                  <div className="p-4 rounded-xl bg-slate-900 text-white border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2">
+                        <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase bg-purple-500/20 text-purple-300 border border-purple-500/30 flex items-center gap-1">
+                          <Shield className="w-3 h-3 text-purple-400" /> Super-Admin Control
+                        </span>
+                        <span className="text-xs font-bold text-white">
+                          Enable Group Rides for {currentBusiness?.name}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-300 font-mono">
+                        Grant this organization access to group check-outs, multi-bike selection, and physical collateral custody flows.
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-3 self-end sm:self-auto shrink-0">
+                      <span className={`text-xs font-mono font-bold ${isGroupCheckoutAllowed ? 'text-emerald-400' : 'text-slate-400'}`}>
+                        {isGroupCheckoutAllowed ? 'ENABLED' : 'DISABLED'}
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={isGroupCheckoutAllowed}
+                        disabled={togglingGroupCheckout}
+                        onClick={handleToggleGroupCheckout}
+                        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none disabled:opacity-50 ${
+                          isGroupCheckoutAllowed ? 'bg-emerald-500' : 'bg-slate-700'
+                        }`}
+                      >
+                        <span
+                          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-md ring-0 transition duration-200 ease-in-out ${
+                            isGroupCheckoutAllowed ? 'translate-x-5' : 'translate-x-0'
+                          }`}
+                        />
+                      </button>
+                      <Link
+                        href="/platform"
+                        className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-lg border border-slate-700 transition-colors"
+                      >
+                        Platform HQ
+                      </Link>
+                    </div>
+                  </div>
+                )}
+
+                {isGroupCheckoutAllowed ? (
+                  <div className="space-y-4">
+                    <div className="p-4 rounded-xl bg-amber-50/70 border border-amber-200 text-xs text-stone-700 space-y-2">
+                      <div className="flex items-center gap-1.5 font-bold text-amber-900 text-sm">
+                        <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                        Station Manager Fraud & Loss Prevention Protocol
+                      </div>
+                      <p className="text-stone-700 leading-relaxed">
+                        Group rides enable fast dispatch during peak station congestion by registering only <strong>one group leader</strong> who is legally and financially responsible for all bikes. To eliminate impostor fraud and bike theft, station managers must hold the leader&apos;s physical credentials plus guarantee items, and return check-in strictly requires the group leader to be physically present.
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
+                      <div>
+                        <label className="block text-xs font-bold text-stone-700 mb-1">
+                          Max Bikes per Group Ride
+                        </label>
+                        <input
+                          type="number"
+                          min={2}
+                          max={30}
+                          name="groupCheckoutMaxBikes"
+                          value={form.groupCheckoutMaxBikes}
+                          onChange={handleChange}
+                          className="w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-sm font-mono focus:outline-none focus:ring-2 focus:ring-[#174A3A]/20 focus:border-[#174A3A]"
+                        />
+                        <p className="text-[11px] text-stone-400 mt-1">
+                          Default is 10 bikes (allowed range: 2 to 30 bikes per single group).
+                        </p>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-stone-700 mb-1">
+                          Min Collateral Items Required
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={5}
+                          name="groupCheckoutMinCollateral"
+                          value={form.groupCheckoutMinCollateral}
+                          onChange={handleChange}
+                          className="w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-sm font-mono focus:outline-none focus:ring-2 focus:ring-[#174A3A]/20 focus:border-[#174A3A]"
+                        />
+                        <p className="text-[11px] text-stone-400 mt-1">
+                          Possessions held in safe custody beyond National/Student ID (1 to 5 items).
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="p-4 rounded-xl bg-stone-50 border border-stone-200 text-xs text-stone-600 space-y-1.5">
+                    <p className="font-semibold text-stone-800">
+                      Group Check-Out is currently disabled for {currentBusiness?.name}.
+                    </p>
+                    <p>
+                      A CycleFlow platform Super-Admin must authorize Group Check-Out access for this organization before station managers can perform multi-bike dispatches under a single group leader.
                     </p>
                   </div>
                 )}

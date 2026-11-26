@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue } from 'firebase-admin/firestore';
+import { prepareCustomerResolutionInTx, commitCustomerResolutionInTx } from '@/lib/customerResolver';
 
 async function getBusinessId(slug: string): Promise<string | null> {
   if (!adminDb) return null;
@@ -101,13 +102,23 @@ export async function POST(req: Request, ctx: { params: Promise<{ slug: string; 
       }
 
       const memberRef = adminDb!.collection('groupRideMembers').doc(memberId);
-      const memberSnap = await transaction.get(memberRef);
+      const [memberSnap, customerCandidate] = await Promise.all([
+        transaction.get(memberRef),
+        prepareCustomerResolutionInTx(transaction, businessId, customerPhone),
+      ]);
+
+      const resolvedCustomer = commitCustomerResolutionInTx(transaction, customerCandidate, {
+        businessId,
+        phone: customerPhone,
+        name: customerName,
+      });
 
       const isOrganizer = rData.organizerPhone === customerPhone;
 
       if (memberSnap.exists) {
         transaction.update(memberRef, {
           status: 'ACTIVE',
+          customerId: resolvedCustomer.customerId,
           customerName,
           safetyGuidelineVersion: Number(safetyGuidelineVersion),
           safetyAcknowledgedAt: FieldValue.serverTimestamp(),
@@ -118,7 +129,9 @@ export async function POST(req: Request, ctx: { params: Promise<{ slug: string; 
           id: memberId,
           groupRideId: rideId,
           businessId,
-          customerPhone,
+          customerId: resolvedCustomer.customerId,
+          customerPhone: resolvedCustomer.localPhone || customerPhone,
+          canonicalCustomerPhone: resolvedCustomer.canonicalPhone || null,
           customerName,
           role: isOrganizer ? 'ORGANIZER' : 'MEMBER',
           status: 'ACTIVE',

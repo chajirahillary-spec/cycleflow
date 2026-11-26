@@ -12,6 +12,10 @@ import {
   ROLE_DEFINITIONS,
   PERMISSION_GROUPS,
   DEFAULT_ROLE_PERMISSIONS,
+  GROUP_CHECKOUT_PERMISSIONS,
+  PERMISSION_META_BY_KEY,
+  applyPermissionToggle,
+  applyPermissionGroupToggle,
   normalizeBusinessRole,
   getRolePermissions,
   resolveEffectivePermissions,
@@ -193,29 +197,32 @@ export default function StaffPage() {
     setMemberDraftPerms(effective);
   };
 
+  const notifyCascadeChanges = (autoAdded: Permission[], autoRemoved: Permission[]) => {
+    if (autoAdded.length > 0) {
+      const labels = autoAdded.map((p) => PERMISSION_META_BY_KEY[p]?.label || p).join(', ');
+      showSuccess(`Also enabled required prerequisite(s): ${labels}`);
+    }
+    if (autoRemoved.length > 0) {
+      const labels = autoRemoved.map((p) => PERMISSION_META_BY_KEY[p]?.label || p).join(', ');
+      showSuccess(`Also disabled dependent permission(s): ${labels}`);
+    }
+  };
+
   // Toggle individual permission checkbox inside the per-staff modal
   const toggleDraftMemberPerm = (perm: Permission) => {
     if (memberDraftRole === 'owner') return;
+    const res = applyPermissionToggle(memberDraftPerms, perm);
     setMemberUseCustomPerms(true);
-    setMemberDraftPerms((prev) =>
-      prev.includes(perm) ? prev.filter((p) => p !== perm) : [...prev, perm]
-    );
+    setMemberDraftPerms(res.permissions);
+    notifyCascadeChanges(res.autoAdded, res.autoRemoved);
   };
 
   const toggleAllGroupInMemberModal = (groupPermissions: Permission[], selectAll: boolean) => {
     if (memberDraftRole === 'owner') return;
+    const res = applyPermissionGroupToggle(memberDraftPerms, groupPermissions, selectAll);
     setMemberUseCustomPerms(true);
-    setMemberDraftPerms((prev) => {
-      const nextSet = new Set<Permission>(prev);
-      for (const p of groupPermissions) {
-        if (selectAll) {
-          nextSet.add(p);
-        } else {
-          nextSet.delete(p);
-        }
-      }
-      return Array.from(nextSet);
-    });
+    setMemberDraftPerms(res.permissions);
+    notifyCascadeChanges(res.autoAdded, res.autoRemoved);
   };
 
   const resetDraftMemberToStaffDefaults = () => {
@@ -268,30 +275,22 @@ export default function StaffPage() {
 
   const toggleDefaultStaffPermission = (perm: Permission) => {
     const currentList = getRolePermissions('staff', orgRoleOverrides);
-    const nextList = currentList.includes(perm)
-      ? currentList.filter((p) => p !== perm)
-      : [...currentList, perm];
-
+    const res = applyPermissionToggle(currentList, perm);
     setOrgRoleOverrides((prev) => ({
       ...prev,
-      staff: nextList,
+      staff: res.permissions,
     }));
+    notifyCascadeChanges(res.autoAdded, res.autoRemoved);
   };
 
   const toggleAllGroupInDefaultStaff = (groupPermissions: Permission[], selectAll: boolean) => {
     const currentList = getRolePermissions('staff', orgRoleOverrides);
-    const nextSet = new Set<Permission>(currentList);
-    for (const p of groupPermissions) {
-      if (selectAll) {
-        nextSet.add(p);
-      } else {
-        nextSet.delete(p);
-      }
-    }
+    const res = applyPermissionGroupToggle(currentList, groupPermissions, selectAll);
     setOrgRoleOverrides((prev) => ({
       ...prev,
-      staff: Array.from(nextSet),
+      staff: res.permissions,
     }));
+    notifyCascadeChanges(res.autoAdded, res.autoRemoved);
   };
 
   const handleResetDefaultStaffPermissions = () => {
@@ -929,6 +928,32 @@ export default function StaffPage() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {(() => {
+                    const orgGroupCheckoutAllOn = GROUP_CHECKOUT_PERMISSIONS.every((p) =>
+                      defaultStaffEffectivePerms.includes(p)
+                    );
+                    return (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          toggleAllGroupInDefaultStaff(
+                            GROUP_CHECKOUT_PERMISSIONS,
+                            !orgGroupCheckoutAllOn
+                          )
+                        }
+                        className={`px-3 py-2 border rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
+                          orgGroupCheckoutAllOn
+                            ? 'bg-emerald-50 border-emerald-300 text-emerald-900 hover:bg-emerald-100'
+                            : 'bg-white border-stone-300 text-stone-700 hover:bg-stone-100'
+                        }`}
+                      >
+                        <Users className="w-3.5 h-3.5" />
+                        <span>
+                          Group Check-Out Access: {orgGroupCheckoutAllOn ? 'Full On' : 'Off / Partial'}
+                        </span>
+                      </button>
+                    );
+                  })()}
                   <button
                     type="button"
                     onClick={handleResetDefaultStaffPermissions}
@@ -1007,6 +1032,14 @@ export default function StaffPage() {
                                   {perm.isSidebarView && (
                                     <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider bg-blue-50 text-blue-700 border border-blue-200">
                                       Sidebar Page
+                                    </span>
+                                  )}
+                                  {perm.dependsOn && perm.dependsOn.length > 0 && (
+                                    <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                                      Requires:{' '}
+                                      {perm.dependsOn
+                                        .map((d) => PERMISSION_META_BY_KEY[d]?.label || d)
+                                        .join(' + ')}
                                     </span>
                                   )}
                                 </div>
@@ -1098,15 +1131,46 @@ export default function StaffPage() {
                         Check or uncheck any box below to approve or hide specific sidebar pages and actions for this staff member.
                       </p>
                     </div>
-                    {memberDraftRole === 'staff' && memberUseCustomPerms && (
-                      <button
-                        type="button"
-                        onClick={resetDraftMemberToStaffDefaults}
-                        className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-lg text-[11px] font-bold flex items-center gap-1.5 self-start cursor-pointer"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        <span>Reset to Default Staff Checkboxes</span>
-                      </button>
+                    {memberDraftRole === 'staff' && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {(() => {
+                          const memberGroupCheckoutAllOn = GROUP_CHECKOUT_PERMISSIONS.every((p) =>
+                            memberDraftPerms.includes(p)
+                          );
+                          return (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                toggleAllGroupInMemberModal(
+                                  GROUP_CHECKOUT_PERMISSIONS,
+                                  !memberGroupCheckoutAllOn
+                                )
+                              }
+                              className={`px-3 py-1.5 border rounded-lg text-[11px] font-bold flex items-center gap-1.5 cursor-pointer ${
+                                memberGroupCheckoutAllOn
+                                  ? 'bg-emerald-50 border-emerald-300 text-emerald-900 hover:bg-emerald-100'
+                                  : 'bg-white border-stone-300 text-stone-700 hover:bg-stone-100'
+                              }`}
+                            >
+                              <Users className="w-3.5 h-3.5" />
+                              <span>
+                                Group Check-Out:{' '}
+                                {memberGroupCheckoutAllOn ? 'Full On' : 'Grant All'}
+                              </span>
+                            </button>
+                          );
+                        })()}
+                        {memberUseCustomPerms && (
+                          <button
+                            type="button"
+                            onClick={resetDraftMemberToStaffDefaults}
+                            className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-lg text-[11px] font-bold flex items-center gap-1.5 self-start cursor-pointer"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>Reset to Default Staff Checkboxes</span>
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
 
@@ -1166,6 +1230,14 @@ export default function StaffPage() {
                                       {perm.isSidebarView && (
                                         <span className="px-1.5 py-0.2 rounded text-[9px] font-bold uppercase bg-blue-50 text-blue-700 border border-blue-200">
                                           Sidebar Page
+                                        </span>
+                                      )}
+                                      {perm.dependsOn && perm.dependsOn.length > 0 && (
+                                        <span className="px-1.5 py-0.2 rounded text-[9px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                                          Requires:{' '}
+                                          {perm.dependsOn
+                                            .map((d) => PERMISSION_META_BY_KEY[d]?.label || d)
+                                            .join(' + ')}
                                         </span>
                                       )}
                                     </div>

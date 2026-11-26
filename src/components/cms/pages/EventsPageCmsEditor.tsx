@@ -23,8 +23,11 @@ import {
 import {
   EgertonEventsPageContent,
   EventItem,
+  GalleryMediaItem,
+  HeroContrastMode,
   WeeklyCadenceItem,
 } from '@/lib/cms/types';
+import GalleryPickerModal from '@/components/cms/gallery/GalleryPickerModal';
 
 interface EventsPageCmsEditorProps {
   eventsData: EgertonEventsPageContent;
@@ -36,7 +39,15 @@ interface EventsPageCmsEditorProps {
   ) => Promise<void>;
   uploadingKey: string | null;
   uploadProgress: Record<string, number>;
+  galleryItems?: GalleryMediaItem[];
+  orgId?: string;
 }
+
+type EventsPickerTarget =
+  | { kind: 'heroBg' }
+  | { kind: 'marqueeImg' }
+  | { kind: 'event'; id: string }
+  | null;
 
 export default function EventsPageCmsEditor({
   eventsData,
@@ -44,6 +55,8 @@ export default function EventsPageCmsEditor({
   handleImageFileUpload,
   uploadingKey,
   uploadProgress,
+  galleryItems,
+  orgId,
 }: EventsPageCmsEditorProps) {
   const [expandedEventId, setExpandedEventId] = useState<string | null>(
     eventsData.events?.[0]?.id || null
@@ -51,6 +64,7 @@ export default function EventsPageCmsEditor({
   const [categoryFilter, setCategoryFilter] = useState<string>('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [newMarqueeActivity, setNewMarqueeActivity] = useState('');
+  const [pickerTarget, setPickerTarget] = useState<EventsPickerTarget>(null);
 
   const events = eventsData.events || [];
   const weeklyCadence = eventsData.weeklyCadence || [];
@@ -91,8 +105,7 @@ export default function EventsPageCmsEditor({
       pace: '18 km/h Social Pace',
       description:
         'Provide a clear overview of the ride or workshop, who should attend, and what riders will experience.',
-      image:
-        'https://images.unsplash.com/photo-1517649763962-0c623066013b?auto=format&fit=crop&w=1200&q=85',
+      image: '',
       logistics: 'Assemble at Kilimo Hall Archway 15 minutes prior to departure.',
       spotsLeft: 20,
     };
@@ -302,35 +315,85 @@ export default function EventsPageCmsEditor({
                   onChange={(e) =>
                     setEventsData((prev) => ({ ...prev, heroBackgroundImage: e.target.value }))
                   }
-                  placeholder="https://images.unsplash.com/..."
+                  placeholder="https://firebasestorage.googleapis.com/..."
                   className="w-full px-3.5 py-2 rounded-xl bg-white border border-[#E2E5E2] text-xs font-mono text-[#17201D] focus:border-[#087F5B] outline-none"
                 />
-                <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EAF7F2] hover:bg-[#D5EFE6] text-[#087F5B] text-xs font-semibold cursor-pointer transition-colors">
-                  {uploadingKey === 'events-hero-bg' ? (
-                    <>
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                      <span>Uploading ({uploadProgress['events-hero-bg'] || 0}%)</span>
-                    </>
-                  ) : (
-                    <>
-                      <Upload className="w-3.5 h-3.5" />
-                      <span>Upload Hero Image</span>
-                    </>
-                  )}
-                  <input
-                    type="file"
-                    accept="image/*"
-                    className="hidden"
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (file) {
-                        handleImageFileUpload(file, 'events-hero-bg', (url) =>
-                          setEventsData((prev) => ({ ...prev, heroBackgroundImage: url }))
-                        );
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPickerTarget({ kind: 'heroBg' })}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-[#087F5B]/30 hover:bg-[#EAF7F2] text-[#087F5B] text-xs font-semibold cursor-pointer transition-colors"
+                  >
+                    <ImageIcon className="w-3.5 h-3.5" />
+                    <span>Choose from Gallery</span>
+                  </button>
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EAF7F2] hover:bg-[#D5EFE6] text-[#087F5B] text-xs font-semibold cursor-pointer transition-colors">
+                    {uploadingKey === 'events-hero-bg' ? (
+                      <>
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        <span>Uploading ({uploadProgress['events-hero-bg'] || 0}%)</span>
+                      </>
+                    ) : (
+                      <>
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>Upload Hero Image</span>
+                      </>
+                    )}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (file) {
+                          handleImageFileUpload(file, 'events-hero-bg', (url) =>
+                            setEventsData((prev) => ({ ...prev, heroBackgroundImage: url }))
+                          );
+                        }
+                      }}
+                    />
+                  </label>
+                </div>
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-semibold uppercase tracking-wider text-[#68736F]">
+                      Hero Focal Point
+                    </label>
+                    <select
+                      value={eventsData.heroFocalPoint || 'center center'}
+                      onChange={(e) =>
+                        setEventsData((prev) => ({ ...prev, heroFocalPoint: e.target.value }))
                       }
-                    }}
-                  />
-                </label>
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#E2E5E2] text-xs text-[#17201D]"
+                    >
+                      <option value="center center">Center</option>
+                      <option value="center top">Top Center</option>
+                      <option value="center bottom">Bottom Center</option>
+                      <option value="left center">Left</option>
+                      <option value="right center">Right</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-semibold uppercase tracking-wider text-[#68736F]">
+                      Scrim Contrast
+                    </label>
+                    <select
+                      value={eventsData.heroContrastMode || 'auto'}
+                      onChange={(e) =>
+                        setEventsData((prev) => ({
+                          ...prev,
+                          heroContrastMode: e.target.value as HeroContrastMode,
+                        }))
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#E2E5E2] text-xs text-[#17201D]"
+                    >
+                      <option value="auto">Auto (Luminance)</option>
+                      <option value="medium">Medium Overlay</option>
+                      <option value="high">High Overlay</option>
+                    </select>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -540,35 +603,46 @@ export default function EventsPageCmsEditor({
                   onChange={(e) =>
                     setEventsData((prev) => ({ ...prev, marqueeImage: e.target.value }))
                   }
-                  placeholder="https://images.unsplash.com/..."
+                  placeholder="https://firebasestorage.googleapis.com/..."
                   className="w-full px-3.5 py-2 rounded-xl bg-white border border-[#E2E5E2] text-xs font-mono text-[#17201D] focus:border-[#087F5B] outline-none"
                 />
-                <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EAF7F2] hover:bg-[#D5EFE6] text-[#087F5B] text-xs font-semibold cursor-pointer transition-colors">
-                  {uploadingKey === 'events-marquee-img' ? (
-                    <>
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                      <span>Uploading ({uploadProgress['events-marquee-img'] || 0}%)</span>
-                    </>
-                  ) : (
-                    <>
-                      <Upload className="w-3.5 h-3.5" />
-                      <span>Upload Festival Poster</span>
-                    </>
-                  )}
-                  <input
-                    type="file"
-                    accept="image/*"
-                    className="hidden"
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (file) {
-                        handleImageFileUpload(file, 'events-marquee-img', (url) =>
-                          setEventsData((prev) => ({ ...prev, marqueeImage: url }))
-                        );
-                      }
-                    }}
-                  />
-                </label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPickerTarget({ kind: 'marqueeImg' })}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-[#087F5B]/30 hover:bg-[#EAF7F2] text-[#087F5B] text-xs font-semibold cursor-pointer transition-colors"
+                  >
+                    <ImageIcon className="w-3.5 h-3.5" />
+                    <span>Choose from Gallery</span>
+                  </button>
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EAF7F2] hover:bg-[#D5EFE6] text-[#087F5B] text-xs font-semibold cursor-pointer transition-colors">
+                    {uploadingKey === 'events-marquee-img' ? (
+                      <>
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        <span>Uploading ({uploadProgress['events-marquee-img'] || 0}%)</span>
+                      </>
+                    ) : (
+                      <>
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>Upload Festival Poster</span>
+                      </>
+                    )}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (file) {
+                          handleImageFileUpload(file, 'events-marquee-img', (url) =>
+                            setEventsData((prev) => ({ ...prev, marqueeImage: url }))
+                          );
+                        }
+                      }}
+                    />
+                  </label>
+                </div>
               </div>
             </div>
           </div>
@@ -967,16 +1041,24 @@ export default function EventsPageCmsEditor({
                           <label className="text-xs font-semibold text-[#17201D]">
                             Event Cover Image URL or Upload
                           </label>
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <input
                               type="text"
                               value={ev.image}
                               onChange={(e) =>
                                 updateEvent(ev.id, (item) => ({ ...item, image: e.target.value }))
                               }
-                              placeholder="https://..."
-                              className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-white border border-[#E2E5E2] text-xs font-mono text-[#17201D] focus:border-[#087F5B] outline-none"
+                              placeholder="https://firebasestorage.googleapis.com/..."
+                              className="flex-1 min-w-[160px] px-3 py-2 rounded-xl bg-white border border-[#E2E5E2] text-xs font-mono text-[#17201D] focus:border-[#087F5B] outline-none"
                             />
+                            <button
+                              type="button"
+                              onClick={() => setPickerTarget({ kind: 'event', id: ev.id })}
+                              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white border border-[#087F5B]/30 hover:bg-[#EAF7F2] text-[#087F5B] text-xs font-semibold cursor-pointer shrink-0"
+                            >
+                              <ImageIcon className="w-3.5 h-3.5" />
+                              <span>Gallery</span>
+                            </button>
                             <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#EAF7F2] hover:bg-[#D5EFE6] text-[#087F5B] text-xs font-semibold cursor-pointer shrink-0">
                               {uploadingKey === `event-img-${ev.id}` ? (
                                 <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -990,6 +1072,7 @@ export default function EventsPageCmsEditor({
                                 className="hidden"
                                 onChange={(e) => {
                                   const file = e.target.files?.[0];
+                                  e.target.value = '';
                                   if (file) {
                                     handleImageFileUpload(file, `event-img-${ev.id}`, (url) =>
                                       updateEvent(ev.id, (item) => ({ ...item, image: url }))
@@ -1289,6 +1372,38 @@ export default function EventsPageCmsEditor({
           </div>
         </div>
       </div>
+
+      <GalleryPickerModal
+        isOpen={Boolean(pickerTarget)}
+        onClose={() => setPickerTarget(null)}
+        galleryItems={galleryItems}
+        orgId={orgId}
+        requireHeroEligible={pickerTarget?.kind === 'heroBg'}
+        selectedUrl={
+          pickerTarget?.kind === 'heroBg'
+            ? eventsData.heroBackgroundImage
+            : pickerTarget?.kind === 'marqueeImg'
+              ? eventsData.marqueeImage
+              : pickerTarget?.kind === 'event'
+                ? events.find((ev) => ev.id === pickerTarget.id)?.image
+                : ''
+        }
+        onSelect={(picked) => {
+          if (!pickerTarget) return;
+          if (pickerTarget.kind === 'heroBg') {
+            setEventsData((prev) => ({
+              ...prev,
+              heroBackgroundImage: picked.imageUrl,
+              heroFocalPoint: prev.heroFocalPoint || picked.focalPoint || 'center center',
+            }));
+          } else if (pickerTarget.kind === 'marqueeImg') {
+            setEventsData((prev) => ({ ...prev, marqueeImage: picked.imageUrl }));
+          } else if (pickerTarget.kind === 'event') {
+            updateEvent(pickerTarget.id, (item) => ({ ...item, image: picked.imageUrl }));
+          }
+          setPickerTarget(null);
+        }}
+      />
     </div>
   );
 }

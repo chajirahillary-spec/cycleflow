@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import Link from 'next/link';
 import {
   Bike,
@@ -27,69 +27,96 @@ import {
 } from '@/components/cms/VisualEditable';
 import { SignatureRouteItem } from '@/lib/cms/types';
 import FeaturedFleetSection from '@/components/public/FeaturedFleetSection';
+import HeroCarousel from '@/components/public/HeroCarousel';
+import { resolveHeroSlides, sanitizeCmsImageUrl } from '@/lib/cms/imagePolicy';
 
 export default function EgertonHomePage() {
   const { content } = useEgertonPageCms('home');
+  const { content: galleryContent } = useEgertonPageCms('gallery');
   const [selectedRoute, setSelectedRoute] = useState<SignatureRouteItem | null>(null);
   const [activePhoto, setActivePhoto] = useState<{ title: string; category: string; image: string } | null>(null);
-  const [currentSlide, setCurrentSlide] = useState(0);
+  const [availableBikeCount, setAvailableBikeCount] = useState<number | null>(null);
 
-  const heroSlides = content.heroSlides && content.heroSlides.length > 0 ? content.heroSlides : [];
+  const heroSlides = useMemo(
+    () =>
+      resolveHeroSlides({
+        explicitSlides: content.heroSlides,
+        placement: 'home_hero',
+        galleryItems: galleryContent.items,
+        defaultTitle: content.heroHeadline || 'Discover Egerton on Two Wheels.',
+        defaultSubtitle: content.heroDescription,
+      }),
+    [content.heroSlides, galleryContent.items, content.heroHeadline, content.heroDescription]
+  );
 
-  // Auto-rotate hero background images every 6 seconds
   useEffect(() => {
-    if (heroSlides.length <= 1) return;
-    const timer = setInterval(() => {
-      setCurrentSlide((prev) => (prev + 1) % heroSlides.length);
-    }, 6000);
-    return () => clearInterval(timer);
-  }, [heroSlides.length]);
+    let active = true;
+    fetch('/api/portal/egerton/bikes?status=AVAILABLE&limit=50')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        if (!active || !json) return;
+        const count = typeof json.totalCount === 'number'
+          ? json.totalCount
+          : Array.isArray(json.bikes)
+          ? json.bikes.length
+          : null;
+        if (typeof count === 'number') setAvailableBikeCount(count);
+      })
+      .catch(() => {
+        // Non-blocking status enhancement; fallback gracefully
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   return (
     <div className="flex flex-col w-full bg-[#FFF8EF]">
       {/* =========================================================================
-          SECTION 1: HERO — Dynamic Slideshow + Visual CMS Editing
+          SECTION 1: HERO — Firebase Gallery Carousel + Visual CMS Editing
           ========================================================================= */}
       <VisualEditableSection
         pageKey="home"
         visiblePath="showHeroSection"
         label="Hero Section"
         isVisible={content.showHeroSection !== false}
-        className="relative w-full min-h-[580px] sm:min-h-[640px] lg:min-h-[720px] flex items-center pt-24 sm:pt-32 lg:pt-36 pb-12 sm:pb-16 lg:pb-20 px-margin-mobile lg:px-margin overflow-hidden bg-[#0F3628]"
+        className="w-full"
       >
-        {/* Dynamic Auto-changing Background Images with Smooth Cross-Fade */}
-        {heroSlides.map((slide, idx) => (
-          <div
-            key={slide.id || idx}
-            className={`absolute inset-0 bg-cover bg-center transition-opacity duration-1000 ease-in-out -z-20 ${
-              currentSlide === idx ? 'opacity-100' : 'opacity-0 pointer-events-none'
-            }`}
-            style={{
-              backgroundImage: `url('${slide.image}')`,
-            }}
-          />
-        ))}
-
-        {/* Cohesive Brand Gradient Scrim: Deep Jungle Green with Vignette for High Contrast */}
-        <div className="absolute inset-0 bg-gradient-to-r from-[#0F3628]/95 via-[#174D3A]/85 to-transparent -z-10" />
-        <div className="absolute inset-0 bg-gradient-to-t from-[#0F3628] via-transparent to-black/35 -z-10" />
-
-        {/* Hero Content Container */}
-        <div className="max-w-[1240px] mx-auto w-full grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-10 items-center z-10">
-          {/* Left: Text & Action Cluster */}
-          <div className="lg:col-span-8 flex flex-col gap-3.5 sm:gap-5 text-white">
-            {/* Eyebrow Pill */}
-            <div className="inline-flex items-center gap-2 bg-[#174D3A]/90 border border-white/20 backdrop-blur-md px-3 sm:px-3.5 py-1 sm:py-1.5 rounded-full w-fit shadow-md">
-              <span className="w-2 h-2 rounded-full bg-[#F47A20] animate-pulse" />
-              <VisualEditableText
-                pageKey="home"
-                path="heroBadge"
-                label="Hero Badge"
-                value={content.heroBadge || 'Egerton Campus Cruisers • Njoro Highlands'}
-                className="text-[10px] sm:text-xs font-semibold uppercase tracking-wider text-[#E2EFE7]"
-                as="span"
-              />
-            </div>
+        <HeroCarousel
+          slides={heroSlides}
+          minHeightClass="min-h-[580px] sm:min-h-[640px] lg:min-h-[720px]"
+        >
+          {(activeSlide) => (
+            <div className="max-w-[1240px] mx-auto w-full grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-10 items-center">
+              {/* Left: Text & Action Cluster */}
+              <div className="lg:col-span-8 flex flex-col gap-3.5 sm:gap-5 text-white">
+                {/* Eyebrow Pills */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-flex items-center gap-2 bg-[#174D3A]/90 border border-white/20 backdrop-blur-md px-3 sm:px-3.5 py-1 sm:py-1.5 rounded-full w-fit shadow-md">
+                    <span className="w-2 h-2 rounded-full bg-[#F47A20] animate-pulse" />
+                    <VisualEditableText
+                      pageKey="home"
+                      path="heroBadge"
+                      label="Hero Badge"
+                      value={content.heroBadge || 'Egerton Campus Cruisers • Njoro Highlands'}
+                      className="text-[10px] sm:text-xs font-semibold uppercase tracking-wider text-[#E2EFE7]"
+                      as="span"
+                    />
+                  </div>
+                  {availableBikeCount !== null && (
+                    <Link
+                      href="/portal/egerton"
+                      className="inline-flex items-center gap-1.5 bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-400/30 backdrop-blur-md px-3 py-1 sm:py-1.5 rounded-full text-[10px] sm:text-xs font-semibold text-emerald-200 transition-colors shadow-md"
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
+                      <span>
+                        {availableBikeCount > 0
+                          ? `${availableBikeCount} Bikes Available Now`
+                          : 'Live Fleet Dispatch'}
+                      </span>
+                    </Link>
+                  )}
+                </div>
 
             {/* Responsive Main Headline */}
             <VisualEditableText
@@ -144,22 +171,13 @@ export default function EgertonHomePage() {
               </VisualEditableButton>
             </div>
 
-            {/* Slide Navigation Dots & Caption */}
-            {heroSlides.length > 0 && (
-              <div className="flex items-center gap-2 pt-2">
-                {heroSlides.map((slide, i) => (
-                  <button
-                    key={slide.id || i}
-                    type="button"
-                    onClick={() => setCurrentSlide(i)}
-                    className={`h-1.5 sm:h-2 rounded-full transition-all duration-300 cursor-pointer ${
-                      currentSlide === i ? 'w-6 sm:w-8 bg-[#F47A20]' : 'w-2 bg-white/40 hover:bg-white/70'
-                    }`}
-                    aria-label={`Switch to hero background slide ${i + 1}`}
-                  />
-                ))}
-                <span className="text-[10px] text-[#A5A89D] ml-2 font-medium hidden sm:inline">
-                  {heroSlides[currentSlide]?.title} &bull; {heroSlides[currentSlide]?.subtitle}
+            {/* Active Slide Photography Label (Carousel controls live in HeroCarousel bar) */}
+            {activeSlide?.title && (
+              <div className="inline-flex items-center gap-2 text-[11px] text-[#E2EFE7]/85 pt-1">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#F47A20]" />
+                <span className="font-medium truncate max-w-md">
+                  {activeSlide.title}
+                  {activeSlide.subtitle ? ` — ${activeSlide.subtitle}` : ''}
                 </span>
               </div>
             )}
@@ -326,6 +344,8 @@ export default function EgertonHomePage() {
             </VisualEditableButton>
           </div>
         </div>
+          )}
+        </HeroCarousel>
       </VisualEditableSection>
 
       {/* =========================================================================
@@ -525,7 +545,9 @@ export default function EgertonHomePage() {
         pageKey="home"
         visiblePath="showGallerySection"
         label="Highland Gallery"
-        isVisible={(content as any).showGallerySection !== false}
+        isVisible={
+          (content as { showGallerySection?: boolean }).showGallerySection !== false
+        }
         className="w-full py-14 sm:py-20 px-margin-mobile lg:px-margin bg-[#0F3628] text-white"
       >
         <div className="max-w-[1240px] mx-auto flex flex-col gap-8">
@@ -563,19 +585,25 @@ export default function EgertonHomePage() {
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {(content.galleryItems || []).map((item, idx) => (
+            {(content.galleryItems || []).map((item, idx) => {
+              const safeGalleryImg = sanitizeCmsImageUrl(item.image);
+              return (
               <div
                 key={item.id || idx}
-                onClick={() => setActivePhoto({ title: item.title, category: item.category, image: item.image })}
-                className={`relative h-64 rounded-2xl overflow-hidden cursor-pointer group shadow-lg ${
-                  item.span || ''
-                }`}
+                onClick={() => {
+                  if (safeGalleryImg) {
+                    setActivePhoto({ title: item.title, category: item.category, image: safeGalleryImg });
+                  }
+                }}
+                className={`relative h-64 rounded-2xl overflow-hidden group shadow-lg ${
+                  safeGalleryImg ? 'cursor-pointer' : ''
+                } ${item.span || ''}`}
               >
                 <VisualEditableImage
                   pageKey="home"
                   path={`galleryItems.${idx}.image`}
                   label={`Gallery Item ${idx + 1}`}
-                  src={item.image}
+                  src={safeGalleryImg}
                   alt={item.title}
                   folder="gallery"
                   className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
@@ -587,7 +615,8 @@ export default function EgertonHomePage() {
                   <span className="text-sm font-bold text-white">{item.title}</span>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       </VisualEditableSection>
@@ -813,11 +842,13 @@ export default function EgertonHomePage() {
             >
               <X className="w-5 h-5" />
             </button>
-            <img
-              src={activePhoto.image}
-              alt={activePhoto.title}
-              className="w-full max-h-[75vh] object-contain mx-auto"
-            />
+            {sanitizeCmsImageUrl(activePhoto.image) ? (
+              <img
+                src={sanitizeCmsImageUrl(activePhoto.image)}
+                alt={activePhoto.title}
+                className="w-full max-h-[75vh] object-contain mx-auto"
+              />
+            ) : null}
             <div className="p-4 bg-[#174D3A] text-white flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
               <div>
                 <h4 className="text-base font-bold text-white">{activePhoto.title}</h4>

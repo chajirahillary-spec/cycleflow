@@ -1,20 +1,26 @@
+import { timingSafeEqual } from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { expireOverdueReservations } from '@/lib/reservationExpiration';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
 
+function constantTimeMatch(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
 function isCronAuthorized(req: NextRequest): boolean {
   const cronSecret = process.env.CRON_SECRET;
+  if (!cronSecret) return false;
+
   const authHeader = req.headers.get('Authorization');
   const customHeader = req.headers.get('x-cron-secret');
+  const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
 
-  if (cronSecret) {
-    if (customHeader === cronSecret) return true;
-    if (authHeader === `Bearer ${cronSecret}`) return true;
-  }
-  if (req.headers.get('x-appengine-cron') === 'true') return true;
-
-  return false;
+  return constantTimeMatch(customHeader, cronSecret) || constantTimeMatch(bearerToken, cronSecret);
 }
 
 async function verifyAccess(req: NextRequest, businessId?: string) {

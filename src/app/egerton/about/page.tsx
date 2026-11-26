@@ -24,36 +24,43 @@ import {
 } from 'lucide-react';
 import { useEgertonPageCms } from '@/context/EgertonCmsContext';
 import { VisualEditableText, VisualEditableImage, VisualEditableButton } from '@/components/cms/VisualEditable';
+import PageHero from '@/components/public/PageHero';
+import { resolveBanner, sanitizeCmsImageUrl } from '@/lib/cms/imagePolicy';
 
 export default function EgertonAboutPage() {
   const { content } = useEgertonPageCms('about');
+  const { content: galleryContent } = useEgertonPageCms('gallery');
 
   const teamMembers = content.teamMembers && content.teamMembers.length > 0 ? content.teamMembers : [];
   const pillars = content.pillars && content.pillars.length > 0 ? content.pillars : [];
+  const resolvedOriginBanner = resolveBanner({
+    directImageUrl: content.originImage,
+    placement: 'about_hero',
+    galleryItems: galleryContent.items,
+    fallbackAlt: 'Student mechanics tuning up bikes',
+  });
 
   return (
     <div className="flex flex-col w-full bg-[#FFF8EF]">
       {/* =========================================================================
-          SECTION 1: HERO (High Contrast Deep Jungle Scrim & Mobile Responsive)
+          SECTION 1: HERO (Firebase Gallery + Adaptive Deep Jungle Scrim)
           ========================================================================= */}
-      <section className="relative w-full min-h-[540px] sm:min-h-[600px] lg:min-h-[660px] flex items-center pt-28 sm:pt-32 lg:pt-36 pb-12 sm:pb-16 lg:pb-20 px-4 sm:px-6 lg:px-8 overflow-hidden bg-[#0F3628]">
-        {/* Background Image Layer */}
-        <div
-          className="absolute inset-0 bg-cover bg-center -z-20 will-change-transform animate-ken-burns"
-          style={{
-            backgroundImage: `url('${
-              content.heroBackgroundImage ||
-              'https://lh3.googleusercontent.com/aida-public/AB6AXuCFzcsOV-u20cMPMuvsWLMQAZ_v0nXVmmga2wVhU-FdyM4SscNb0pBHLpg_iRrk4pW1bCMPPraU7xetRsIgKp8arM3u3AG5kfFN6WYqwZ44c0mZIpPw-o7mGAQ_p-yOWixHPtjswLYIz_wWzeOLinYe10wMb_DSspqK2cS5e_gzX-95X7rYPrDTt0qPz5JP2Da2s5IRHyJ0Swh0yu8EyBsrON1TmyAzabYS0fYyQIzwvBfAIh2HgBM'
-            }')`,
-          }}
-        />
-        {/* Horizontal depth gradient protecting typography on left */}
-        <div className="absolute inset-0 bg-gradient-to-r from-[#0F3628]/98 via-[#0F3628]/90 md:via-[#174D3A]/85 to-[#0F3628]/60 lg:to-transparent -z-10" />
-        {/* Vertical vignette gradient */}
-        <div className="absolute inset-0 bg-gradient-to-t from-[#0F3628] via-[#0F3628]/40 to-black/45 -z-10" />
-
-        {/* Hero Content Spread */}
-        <div className="max-w-[1240px] mx-auto w-full flex flex-col justify-end z-10">
+      <PageHero
+        directImageUrl={content.heroBackgroundImage}
+        explicitSlides={content.heroSlides}
+        placement="about_hero"
+        galleryItems={galleryContent.items}
+        preferredContrastMode={content.heroContrastMode}
+        preferredFocalPoint={content.heroFocalPoint}
+        defaultTitle={content.heroHeadline || 'The people behind the pedals.'}
+        defaultSubtitle={content.heroSubtitle}
+        fallbackAlt="Egerton Campus Cruisers riders and trail leadership"
+        breadcrumbs={[
+          { label: 'Home', href: '/egerton' },
+          { label: 'About Us' },
+        ]}
+      >
+        <div className="flex flex-col justify-end">
           {/* Eyebrows */}
           <div className="flex flex-wrap items-center gap-2 sm:gap-3 mb-4 sm:mb-5">
             <span className="inline-flex items-center gap-2 px-3.5 py-1.5 bg-[#174D3A]/90 border border-white/20 backdrop-blur-md rounded-full shadow-md">
@@ -142,7 +149,7 @@ export default function EgertonAboutPage() {
             </div>
           </div>
         </div>
-      </section>
+      </PageHero>
 
       {/* =========================================================================
           SECTION 2: ORIGIN & OUR PURPOSE
@@ -326,11 +333,8 @@ export default function EgertonAboutPage() {
                 pageKey="about"
                 path="originImage"
                 label="Origin Field Photo"
-                src={
-                  content.originImage ||
-                  'https://lh3.googleusercontent.com/aida-public/AB6AXuDxQajEeXi_2mYQn301FN-hIsmYzxsd11TkloLhvGQNa83H1_o6sAo_2DAyPmr0v4hovvGLn-CtGY1YN6__m0kaeQYKe2C2SsDDpkYwZa0LfPtzJYZ6t53izsvXVY64JfFeDwsHIeKMEWaQU2fyHKGyE1zuLISB_52BkR20SVdD-sihjOT4P2kZQjzNx2EPgyCu4BWEtRNXrvYXn_vP0ClHHgYaZe5IeirSF2lwOL9bFSmoxDAjnFM'
-                }
-                alt="Student mechanics tuning up bikes"
+                src={resolvedOriginBanner?.url || ''}
+                alt={resolvedOriginBanner?.alt || 'Student mechanics tuning up bikes'}
                 folder="about"
                 className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
               />
@@ -396,7 +400,17 @@ export default function EgertonAboutPage() {
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 sm:gap-8">
-            {teamMembers.map((leader, idx) => (
+            {teamMembers.map((leader, idx) => {
+              const safeLeaderImg = sanitizeCmsImageUrl(leader.image);
+              const initials = (leader.name || 'EC')
+                .split(/\s+/)
+                .filter(Boolean)
+                .map((p) => p[0])
+                .join('')
+                .slice(0, 2)
+                .toUpperCase();
+
+              return (
               <div
                 key={leader.id || leader.name || idx}
                 className="group bg-white rounded-2xl overflow-hidden shadow-sm flex flex-col border border-[#E5D6C1] hover:shadow-xl transition-all duration-300 hover:-translate-y-1"
@@ -406,11 +420,22 @@ export default function EgertonAboutPage() {
                     pageKey="about"
                     path={`teamMembers.${idx}.image`}
                     label={`${leader.name} Portrait`}
-                    src={leader.image}
+                    src={safeLeaderImg}
                     alt={leader.name}
                     folder="team"
                     className="w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-105"
-                  />
+                  >
+                    {!safeLeaderImg ? (
+                      <div className="w-full h-full bg-gradient-to-br from-[#0F3628] via-[#174D3A] to-[#236B52] flex flex-col items-center justify-center gap-2 text-white">
+                        <span className="w-16 h-16 rounded-full bg-[#F47A20] text-white font-extrabold text-xl flex items-center justify-center shadow-lg">
+                          {initials}
+                        </span>
+                        <span className="text-xs text-[#E2EFE7]/85 font-medium px-4 text-center line-clamp-1">
+                          {leader.name}
+                        </span>
+                      </div>
+                    ) : undefined}
+                  </VisualEditableImage>
                   <span
                     className={`absolute top-3 left-3 text-white text-[11px] font-bold uppercase px-2.5 py-1 rounded-md shadow-md ${
                       leader.badgeColor || 'bg-[#174D3A]'
@@ -459,7 +484,8 @@ export default function EgertonAboutPage() {
                   </div>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       </section>

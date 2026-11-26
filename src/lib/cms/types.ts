@@ -16,6 +16,18 @@ export interface PublicWebsiteSettings {
 
 // ── COMMON & SHARED CMS TYPES ──────────────────────────────────────────────────
 
+export type GalleryPlacement =
+  | 'home_hero'
+  | 'about_hero'
+  | 'rides_hero'
+  | 'events_hero'
+  | 'gallery_hero'
+  | 'blog_hero'
+  | 'general'
+  | 'gallery_only';
+
+export type HeroContrastMode = 'auto' | 'medium' | 'high';
+
 export type CmsPageKey =
   | 'home'
   | 'about'
@@ -33,6 +45,9 @@ export interface HeroSlideItem {
   alt: string;
   title: string;
   subtitle: string;
+  focalPoint?: string;
+  contrastMode?: HeroContrastMode;
+  luminance?: number;
 }
 
 export interface StatItem {
@@ -215,6 +230,9 @@ export interface EgertonAboutPageContent {
   heroHeadline: string;
   heroSubtitle: string;
   heroBackgroundImage: string;
+  heroSlides?: HeroSlideItem[];
+  heroFocalPoint?: string;
+  heroContrastMode?: HeroContrastMode;
   estBadge?: string;
   heroStats: {
     stat1: string;
@@ -290,6 +308,9 @@ export interface EgertonRidesPageContent {
   heroHeadline: string;
   heroDescription: string;
   heroBackgroundImage: string;
+  heroSlides?: HeroSlideItem[];
+  heroFocalPoint?: string;
+  heroContrastMode?: HeroContrastMode;
 
   statusBadge: string;
   fieldStatusLabel: string;
@@ -346,6 +367,9 @@ export interface EgertonEventsPageContent {
   heroHeadline: string;
   heroDescription: string;
   heroBackgroundImage: string;
+  heroSlides?: HeroSlideItem[];
+  heroFocalPoint?: string;
+  heroContrastMode?: HeroContrastMode;
 
   nextRideStatus: string;
   nextRideDate: string;
@@ -463,6 +487,11 @@ export interface GalleryMediaItem {
   altText?: string;
   photographer?: string;
   location?: string;
+  width?: number;
+  height?: number;
+  luminance?: number;
+  focalPoint?: string;
+  placements?: GalleryPlacement[];
   aspectRatio?: 'landscape' | 'portrait' | 'square' | 'wide';
   featured?: boolean;
   isPublished: boolean;
@@ -477,6 +506,9 @@ export interface EgertonGalleryPageContent {
   heroHeadline: string;
   heroDescription: string;
   heroCoverImage: string;
+  heroSlides?: HeroSlideItem[];
+  heroFocalPoint?: string;
+  heroContrastMode?: HeroContrastMode;
   categories: string[];
   items: GalleryMediaItem[];
   updatedAt?: string;
@@ -538,6 +570,10 @@ export interface EgertonBlogPageContent {
   heroBadge: string;
   heroHeadline: string;
   heroDescription: string;
+  heroBackgroundImage?: string;
+  heroSlides?: HeroSlideItem[];
+  heroFocalPoint?: string;
+  heroContrastMode?: HeroContrastMode;
   categories: string[];
   posts: BlogPostItem[];
   updatedAt?: string;

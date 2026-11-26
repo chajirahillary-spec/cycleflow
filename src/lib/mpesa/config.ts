@@ -14,6 +14,7 @@
  */
 
 import { adminDb } from '@/lib/firebase/admin';
+import { extractCallbackTokenFromUrl, matchCallbackToken } from './callbackToken';
 import {
   DARAJA_BASE_URLS,
   DARAJA_PATHS,
@@ -28,6 +29,8 @@ export {
   DARAJA_PRODUCTION_URLS,
   getDarajaEndpoints,
   type DarajaEndpointSet,
+  extractCallbackTokenFromUrl,
+  matchCallbackToken,
 };
 
 export type MpesaEnvironment = 'sandbox' | 'production';
@@ -93,6 +96,111 @@ export function getCallbackToken(): string | null {
   return token && token.length >= 16 ? token : null;
 }
 
+function collectTokensFromMpesaDoc(m: Record<string, unknown> | null | undefined): string[] {
+  if (!m) return [];
+  const out: string[] = [];
+  if (typeof m.callbackToken === 'string') {
+    const tok = m.callbackToken.trim();
+    if (tok.length >= 16) out.push(tok);
+  }
+  const fromUrl = extractCallbackTokenFromUrl(m.callbackUrl);
+  if (fromUrl) out.push(fromUrl);
+  return out;
+}
+
+const TOKEN_CACHE_TTL_MS = 60_000;
+const gTokenCache = globalThis as unknown as {
+  __mpesaCallbackTokens?: { tokens: string[]; expiresAt: number };
+};
+
+/**
+ * Resolves valid Daraja callback tokens from BOTH `process.env.MPESA_CALLBACK_TOKEN`
+ * and server-only `paymentGatewayConfigs` documents in Firestore. Keeping both sources
+ * synchronized prevents 401 rejections when App Hosting env vars omit the token while
+ * Firestore gateway configs still emit `callbackUrl` to Safaricom.
+ */
+export async function getValidCallbackTokens(options?: {
+  checkoutRequestId?: string;
+  businessId?: string;
+  forceRefresh?: boolean;
+}): Promise<string[]> {
+  const tokenSet = new Set<string>();
+  const envToken = getCallbackToken();
+  if (envToken) tokenSet.add(envToken);
+
+  const now = Date.now();
+  const cached = gTokenCache.__mpesaCallbackTokens;
+  if (adminDb) {
+    if (!options?.forceRefresh && cached && cached.expiresAt > now) {
+      for (const t of cached.tokens) tokenSet.add(t);
+    } else {
+      try {
+        const gwSnap = await adminDb.collection('paymentGatewayConfigs').get();
+        const freshTokens: string[] = [];
+        for (const docSnap of gwSnap.docs) {
+          const m = docSnap.data()?.mpesa as Record<string, unknown> | undefined;
+          for (const t of collectTokensFromMpesaDoc(m)) {
+            freshTokens.push(t);
+            tokenSet.add(t);
+          }
+        }
+        gTokenCache.__mpesaCallbackTokens = {
+          tokens: Array.from(new Set(freshTokens)),
+          expiresAt: now + TOKEN_CACHE_TTL_MS,
+        };
+      } catch {
+        // Non-fatal: still check env/target token
+      }
+    }
+
+    // Targeted lookup for a specific transaction/business if provided
+    let targetBizId = options?.businessId;
+    if (!targetBizId && options?.checkoutRequestId) {
+      try {
+        const txSnap = await adminDb.collection('mpesaTransactions').doc(options.checkoutRequestId).get();
+        if (txSnap.exists) targetBizId = String(txSnap.data()?.businessId || '');
+      } catch {
+        /* ignore */
+      }
+    }
+    if (targetBizId && (!cached || options?.forceRefresh)) {
+      try {
+        const bizGw = await adminDb.collection('paymentGatewayConfigs').doc(targetBizId).get();
+        const m = bizGw.exists ? (bizGw.data()?.mpesa as Record<string, unknown> | undefined) : undefined;
+        for (const t of collectTokensFromMpesaDoc(m)) tokenSet.add(t);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  return Array.from(tokenSet);
+}
+
+/**
+ * Resolves the outbound callback token for building `stk-callback` or `tx-status-callback` URLs,
+ * checking `MPESA_CALLBACK_TOKEN` first and falling back to Firestore `paymentGatewayConfigs`.
+ */
+export async function resolveCallbackToken(businessId?: string): Promise<string | null> {
+  const envTok = getCallbackToken();
+  if (envTok) return envTok;
+  if (!adminDb) return null;
+  const docIds = businessId ? [businessId, 'platform'] : ['platform'];
+  for (const docId of docIds) {
+    try {
+      const snap = await adminDb.collection('paymentGatewayConfigs').doc(docId).get();
+      if (snap.exists) {
+        const tokens = collectTokensFromMpesaDoc(snap.data()?.mpesa as Record<string, unknown> | undefined);
+        if (tokens.length > 0) return tokens[0];
+      }
+    } catch {
+      /* continue */
+    }
+  }
+  const all = await getValidCallbackTokens();
+  return all[0] ?? null;
+}
+
 function buildCallbackUrl(baseOverride?: string, tokenOverride?: string): string | null {
   const base = (
     baseOverride ||
@@ -101,7 +209,7 @@ function buildCallbackUrl(baseOverride?: string, tokenOverride?: string): string
     DEFAULT_MPESA_CONFIG.callbackBaseUrl
   ).trim().replace(/\/+$/, '');
   const token = (tokenOverride || getCallbackToken() || DEFAULT_MPESA_CONFIG.callbackToken).trim();
-  if (!base || !token) return null;
+  if (!base || token.length < 16) return null;
   return `${base}/api/payments/stk-callback/${token}`;
 }
 
@@ -168,7 +276,11 @@ export async function resolveMpesaConfig(
   options?: ResolveMpesaOptions
 ): Promise<MpesaConfig | null> {
   const forReconciliation = Boolean(options?.forReconciliation);
-  const callbackUrl = buildCallbackUrl();
+  let callbackUrl = buildCallbackUrl();
+  if (!callbackUrl) {
+    const resolvedTok = await resolveCallbackToken(businessId);
+    if (resolvedTok) callbackUrl = buildCallbackUrl(undefined, resolvedTok);
+  }
 
   // 0. Check organization status & Super-Admin M-Pesa entitlement on `businesses/{businessId}`
   let bizMpesaEntitled = false;

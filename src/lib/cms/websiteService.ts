@@ -1,6 +1,7 @@
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { db } from '@/lib/firebase/client';
 import { PublicWebsiteSettings } from './types';
+import { resolveEditorBusinessId } from './egertonCmsService';
 
 const SETTINGS_COLLECTION = 'websiteSettings';
 const EGERTON_DOC = 'egertonWebsite';
@@ -66,7 +67,7 @@ export async function setWebsiteActivationState(
 
   if (db) {
     const docRef = doc(db, SETTINGS_COLLECTION, EGERTON_DOC);
-    await setDoc(docRef, updated, { merge: true });
+    await setDoc(docRef, { ...updated, editorBusinessId: resolveEditorBusinessId() }, { merge: true });
   }
 
   return updated;
@@ -88,7 +89,7 @@ export async function updateWebsiteConfiguration(
 
   if (db) {
     const docRef = doc(db, SETTINGS_COLLECTION, EGERTON_DOC);
-    await setDoc(docRef, merged, { merge: true });
+    await setDoc(docRef, { ...merged, editorBusinessId: resolveEditorBusinessId() }, { merge: true });
   }
 
   return merged;

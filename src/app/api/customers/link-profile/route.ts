@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
-import { generatePhoneLookupKeys, normalizeKenyanPhone } from '@/lib/phoneUtils';
+import { generatePhoneLookupKeys, normalizeKenyanPhone, toCanonicalPhone } from '@/lib/phoneUtils';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
 
 export async function POST(req: NextRequest) {
@@ -29,6 +29,7 @@ export async function POST(req: NextRequest) {
 
     const normalized = normalizeKenyanPhone(phone);
     const cleanPhone = normalized.isValid ? normalized.local : phone.trim();
+    const canonicalPhone = toCanonicalPhone(phone);
     const cleanRegNo = (registrationNumber || '').trim();
     const cleanName = (name || '').trim();
     const cleanBusinessId = (businessId || '').trim();
@@ -41,14 +42,14 @@ export async function POST(req: NextRequest) {
       userRef.get(),
       adminDb
         .collection('users')
-        .where('phone', '==', cleanPhone)
-        .limit(2)
+        .where('phone', 'in', searchKeys.length > 0 ? searchKeys : [cleanPhone])
+        .limit(5)
         .get(),
     ]);
     
     if (userDoc.exists) {
       const data = userDoc.data();
-      if (data?.phone && data.phone !== cleanPhone) {
+      if (data?.phone && toCanonicalPhone(data.phone) !== canonicalPhone && data.phone !== cleanPhone) {
         return NextResponse.json({ 
           error: 'Phone number is already set and cannot be changed. Contact support to update your profile.' 
         }, { status: 409 });
@@ -66,6 +67,7 @@ export async function POST(req: NextRequest) {
 
     const updatePayload: Record<string, any> = {
       phone: cleanPhone,
+      canonicalPhone: canonicalPhone || null,
       updatedAt: FieldValue.serverTimestamp(),
     };
 
@@ -108,14 +110,34 @@ export async function POST(req: NextRequest) {
         const updateData: Record<string, any> = {
           userId: uid,
           email: email || null,
+          ...(canonicalPhone ? { canonicalPhone } : {}),
           updatedAt: FieldValue.serverTimestamp(),
         };
         if (cleanName) updateData.name = cleanName;
         if (cleanRegNo) updateData.registrationNumber = cleanRegNo;
         batch.update(d.ref, updateData);
+
+        if (cData.businessId && canonicalPhone) {
+          const idxRef = adminDb
+            .collection('businesses')
+            .doc(cData.businessId)
+            .collection('phoneIndex')
+            .doc(canonicalPhone);
+          batch.set(
+            idxRef,
+            {
+              customerId: d.id,
+              businessId: cData.businessId,
+              canonicalPhone,
+              phone: cData.phone || cleanPhone,
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
       }
     } else if (cleanBusinessId) {
-      // If no customer doc exists yet for this business, create one
+      // If no customer doc exists yet for this business, create one with canonical phoneIndex
       const newCustRef = adminDb.collection('customers').doc();
       linkedCustomerIds.push(newCustRef.id);
       batch.set(newCustRef, {
@@ -124,15 +146,39 @@ export async function POST(req: NextRequest) {
         userId: uid,
         name: cleanName || email?.split('@')[0] || 'Rider',
         phone: cleanPhone,
+        canonicalPhone: canonicalPhone || null,
         email: email || null,
         registrationNumber: cleanRegNo || null,
+        status: 'ACTIVE',
         totalRentals: 0,
         totalSpent: 0,
         loyaltyPoints: 0,
+        lifetimePoints: 0,
+        membershipTier: 'Bronze',
         walletBalance: 0,
         createdAt: FieldValue.serverTimestamp(),
         updatedAt: FieldValue.serverTimestamp(),
       });
+      if (canonicalPhone) {
+        const idxRef = adminDb
+          .collection('businesses')
+          .doc(cleanBusinessId)
+          .collection('phoneIndex')
+          .doc(canonicalPhone);
+        batch.set(
+          idxRef,
+          {
+            customerId: newCustRef.id,
+            businessId: cleanBusinessId,
+            canonicalPhone,
+            phone: cleanPhone,
+            duplicateCustomerIds: [],
+            createdAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
     }
 
     // 3. Link historical bookings (only those without a conflicting userId)

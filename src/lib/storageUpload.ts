@@ -30,29 +30,116 @@ const ALLOWED_MIME_TYPES = [
   'image/vnd.microsoft.icon',
 ];
 
+const EXTENSION_MIME_MAP: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  avif: 'image/avif',
+  svg: 'image/svg+xml',
+  ico: 'image/x-icon',
+};
+
+const MIME_NORMALIZATION_MAP: Record<string, string> = {
+  'image/jpg': 'image/jpeg',
+  'image/pjpeg': 'image/jpeg',
+  'image/x-png': 'image/png',
+  'image/svg': 'image/svg+xml',
+  'image/ico': 'image/x-icon',
+  'application/ico': 'image/x-icon',
+};
+
 /**
- * Validates an image file before upload
+ * Infers a canonical image MIME type from File.type and filename extension.
+ * Windows and macOS browsers often report "" for .svg and .ico files.
  */
-export function validateImageFile(file: File): { valid: boolean; error?: string } {
+export function inferImageMimeType(file: Pick<File, 'type' | 'name'>): string {
+  const rawType = (file.type || '').trim().toLowerCase();
+  if (rawType) {
+    const normalized = MIME_NORMALIZATION_MAP[rawType] || rawType;
+    if (ALLOWED_MIME_TYPES.includes(normalized)) {
+      return normalized;
+    }
+  }
+
+  const ext = (file.name || '').split('.').pop()?.toLowerCase() || '';
+  if (ext && EXTENSION_MIME_MAP[ext]) {
+    return EXTENSION_MIME_MAP[ext];
+  }
+
+  return rawType;
+}
+
+/**
+ * Resolves upload-safe File metadata with a normalized MIME type matching storage.rules.
+ */
+export function resolveStorageUploadFile(file: File): {
+  file: File;
+  contentType: string;
+  extension: string;
+  isVectorOrIcon: boolean;
+} {
+  const contentType = inferImageMimeType(file);
+  const extension = (file.name || '').split('.').pop()?.toLowerCase() || '';
+  const isVectorOrIcon =
+    contentType === 'image/svg+xml' ||
+    contentType === 'image/x-icon' ||
+    contentType === 'image/vnd.microsoft.icon' ||
+    extension === 'svg' ||
+    extension === 'ico';
+
+  return { file, contentType, extension, isVectorOrIcon };
+}
+
+/**
+ * Validates an image file before upload (supports empty OS MIME for .svg/.ico via extension lookup).
+ */
+export function validateImageFile(
+  file: File,
+  maxSizeBytes: number = MAX_IMAGE_SIZE_BYTES
+): { valid: boolean; error?: string; resolvedContentType?: string } {
   if (!file) {
     return { valid: false, error: 'No file selected.' };
   }
 
-  if (!ALLOWED_MIME_TYPES.includes(file.type.toLowerCase())) {
+  const resolvedType = inferImageMimeType(file);
+  if (!resolvedType || !ALLOWED_MIME_TYPES.includes(resolvedType)) {
     return {
       valid: false,
-      error: `Invalid file type "${file.type}". Allowed: JPG, PNG, WEBP, GIF, AVIF.`,
+      error: `Invalid file type "${file.type || file.name}". Allowed: JPG, PNG, WEBP, GIF, AVIF, SVG, ICO.`,
     };
   }
 
-  if (file.size > MAX_IMAGE_SIZE_BYTES) {
+  if (file.size === 0) {
+    return { valid: false, error: 'Selected image file is empty (0 bytes).' };
+  }
+
+  if (file.size >= maxSizeBytes) {
     return {
       valid: false,
-      error: `File size (${(file.size / (1024 * 1024)).toFixed(1)}MB) exceeds maximum limit of 15MB.`,
+      error: `File size (${(file.size / (1024 * 1024)).toFixed(1)}MB) exceeds maximum limit of ${(maxSizeBytes / (1024 * 1024)).toFixed(0)}MB.`,
     };
   }
 
-  return { valid: true };
+  return { valid: true, resolvedContentType: resolvedType };
+}
+
+/**
+ * Validates a file specifically for CMS/Storage uploads and returns normalized metadata.
+ */
+export function validateStorageImageFile(
+  file: File,
+  maxSizeBytes: number = MAX_IMAGE_SIZE_BYTES
+): { valid: boolean; error?: string; contentType: string; isVectorOrIcon: boolean } {
+  const validation = validateImageFile(file, maxSizeBytes);
+  const resolved = resolveStorageUploadFile(file);
+  return {
+    valid: validation.valid,
+    error: validation.error,
+    contentType: validation.resolvedContentType || resolved.contentType,
+    isVectorOrIcon: resolved.isVectorOrIcon,
+  };
 }
 
 /**
@@ -64,7 +151,7 @@ export async function uploadImageWithProgress(
   entityId: string,
   onProgress?: UploadProgressCallback
 ): Promise<UploadResult> {
-  const validation = validateImageFile(file);
+  const validation = validateStorageImageFile(file);
   if (!validation.valid) {
     throw new Error(validation.error);
   }
@@ -80,7 +167,7 @@ export async function uploadImageWithProgress(
   const storageRef = ref(storage, storagePath);
 
   const uploadTask = uploadBytesResumable(storageRef, file, {
-    contentType: file.type,
+    contentType: validation.contentType,
     customMetadata: {
       originalName: file.name,
       uploadedAt: new Date().toISOString(),

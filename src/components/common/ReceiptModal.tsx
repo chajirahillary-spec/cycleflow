@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { format } from 'date-fns';
 import PlatformLogo from '@/components/common/PlatformLogo';
+import { getMpesaReceiptUiState } from '@/lib/mpesa/receipt';
 
 interface ReceiptModalProps {
   isOpen: boolean;
@@ -94,6 +95,12 @@ export default function ReceiptModal({
 
             {/* Booking Details */}
             <div className="space-y-1.5 py-1 text-[11px]">
+              {booking.latestReceiptNumber && (
+                <div className="flex justify-between">
+                  <span className="text-stone-500">Receipt No:</span>
+                  <span className="font-mono font-black text-[#174A3A]">{booking.latestReceiptNumber}</span>
+                </div>
+              )}
               <div className="flex justify-between">
                 <span className="text-stone-500">Booking Ref:</span>
                 <span className="font-bold text-stone-950">{booking.bookingCode}</span>
@@ -190,14 +197,42 @@ export default function ReceiptModal({
                   <span className="uppercase">{booking.paymentMethod}</span>
                 </div>
               )}
-              {(booking.mpesaReceiptNumber || booking.transactionCode || booking.paymentReference) && (
-                <div className="flex justify-between text-[10px] text-stone-800 font-semibold">
-                  <span>{booking.mpesaReceiptNumber ? 'M-Pesa Receipt:' : 'Transaction Ref:'}</span>
-                  <span className="font-mono tracking-wider font-bold">
-                    {booking.mpesaReceiptNumber || booking.transactionCode || booking.paymentReference}
-                  </span>
-                </div>
-              )}
+              {(() => {
+                const state = getMpesaReceiptUiState(booking);
+                if (state.kind === 'genuine') {
+                  return (
+                    <div className="flex justify-between text-[10px] text-stone-800 font-semibold">
+                      <span>M-Pesa Receipt:</span>
+                      <span className="font-mono tracking-wider font-bold">{state.receipt}</span>
+                    </div>
+                  );
+                }
+                if (isPaid && state.kind === 'pending_callback') {
+                  return (
+                    <div className="flex justify-between text-[10px] text-amber-700 font-semibold">
+                      <span>M-Pesa Receipt:</span>
+                      <span className="font-mono italic">Receipt pending</span>
+                    </div>
+                  );
+                }
+                if (isPaid && state.kind === 'missing_historical') {
+                  return (
+                    <div className="flex justify-between text-[10px] text-stone-600 font-semibold">
+                      <span>Settlement:</span>
+                      <span>Paid via M-Pesa</span>
+                    </div>
+                  );
+                }
+                if (state.kind === 'non_mpesa_ref') {
+                  return (
+                    <div className="flex justify-between text-[10px] text-stone-800 font-semibold">
+                      <span>Transaction Ref:</span>
+                      <span className="font-mono tracking-wider font-bold">{state.ref}</span>
+                    </div>
+                  );
+                }
+                return null;
+              })()}
               {Boolean(booking.loyaltyDiscountAmount && booking.loyaltyDiscountAmount > 0) && (
                 <div className="flex justify-between text-[10px] text-amber-800 font-semibold">
                   <span>PedalPoints Discount:</span>

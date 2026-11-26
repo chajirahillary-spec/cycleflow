@@ -14,9 +14,12 @@ import {
 } from 'lucide-react';
 import {
   EgertonAboutPageContent,
+  GalleryMediaItem,
+  HeroContrastMode,
   ValuePillarItem,
   LeadershipTeamMember,
 } from '@/lib/cms/types';
+import GalleryPickerModal from '@/components/cms/gallery/GalleryPickerModal';
 
 interface AboutSupplementaryCmsEditorProps {
   aboutData: EgertonAboutPageContent;
@@ -28,15 +31,26 @@ interface AboutSupplementaryCmsEditorProps {
   ) => Promise<void>;
   uploadingKey: string | null;
   uploadProgress: Record<string, number>;
+  galleryItems?: GalleryMediaItem[];
+  orgId?: string;
 }
+
+type AboutPickerTarget =
+  | { kind: 'heroBg' }
+  | { kind: 'originImg' }
+  | { kind: 'team'; idx: number }
+  | null;
 
 export default function AboutSupplementaryCmsEditor({
   aboutData,
   setAboutData,
   handleImageFileUpload,
   uploadingKey,
+  galleryItems,
+  orgId,
 }: AboutSupplementaryCmsEditorProps) {
   const [newSafetyPoint, setNewSafetyPoint] = useState('');
+  const [pickerTarget, setPickerTarget] = useState<AboutPickerTarget>(null);
 
   const pillars = aboutData.pillars || [];
   const teamMembers = aboutData.teamMembers || [];
@@ -89,8 +103,7 @@ export default function AboutSupplementaryCmsEditor({
       course: 'B.Sc. Egerton University',
       focus: 'Highland Route Logistics',
       desc: 'Short biography highlighting leadership responsibilities and passion for campus cycling.',
-      image:
-        'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=800&q=80',
+      image: '',
     };
     setAboutData((prev) => ({
       ...prev,
@@ -143,6 +156,14 @@ export default function AboutSupplementaryCmsEditor({
                   placeholder="https://..."
                   className="flex-1 min-w-0 px-3 py-1.5 rounded-lg bg-white border border-[#E2E5E2] text-xs font-mono text-[#17201D]"
                 />
+                <button
+                  type="button"
+                  onClick={() => setPickerTarget({ kind: 'heroBg' })}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-[#087F5B]/30 hover:bg-[#EAF7F2] text-[#087F5B] text-xs font-semibold cursor-pointer shrink-0"
+                >
+                  <ImageIcon className="w-3.5 h-3.5" />
+                  <span>Gallery</span>
+                </button>
                 <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#EAF7F2] text-[#087F5B] text-xs font-semibold cursor-pointer shrink-0">
                   {uploadingKey === 'about-hero-bg' ? (
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -156,6 +177,7 @@ export default function AboutSupplementaryCmsEditor({
                     className="hidden"
                     onChange={(e) => {
                       const file = e.target.files?.[0];
+                      e.target.value = '';
                       if (file) {
                         handleImageFileUpload(file, 'about-hero-bg', (url) =>
                           setAboutData((prev) => ({ ...prev, heroBackgroundImage: url }))
@@ -164,6 +186,45 @@ export default function AboutSupplementaryCmsEditor({
                     }}
                   />
                 </label>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <div className="space-y-1">
+                <label className="text-[10px] font-semibold uppercase tracking-wider text-[#68736F]">
+                  Hero Focal Point
+                </label>
+                <select
+                  value={aboutData.heroFocalPoint || 'center center'}
+                  onChange={(e) =>
+                    setAboutData((prev) => ({ ...prev, heroFocalPoint: e.target.value }))
+                  }
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#E2E5E2] text-xs text-[#17201D]"
+                >
+                  <option value="center center">Center</option>
+                  <option value="center top">Top Center</option>
+                  <option value="center bottom">Bottom Center</option>
+                  <option value="left center">Left</option>
+                  <option value="right center">Right</option>
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[10px] font-semibold uppercase tracking-wider text-[#68736F]">
+                  Scrim Contrast
+                </label>
+                <select
+                  value={aboutData.heroContrastMode || 'auto'}
+                  onChange={(e) =>
+                    setAboutData((prev) => ({
+                      ...prev,
+                      heroContrastMode: e.target.value as HeroContrastMode,
+                    }))
+                  }
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#E2E5E2] text-xs text-[#17201D]"
+                >
+                  <option value="auto">Auto (Luminance)</option>
+                  <option value="medium">Medium Overlay</option>
+                  <option value="high">High Overlay</option>
+                </select>
               </div>
             </div>
           </div>
@@ -188,9 +249,17 @@ export default function AboutSupplementaryCmsEditor({
                   onChange={(e) =>
                     setAboutData((prev) => ({ ...prev, originImage: e.target.value }))
                   }
-                  placeholder="https://..."
+                  placeholder="https://firebasestorage.googleapis.com/..."
                   className="flex-1 min-w-0 px-3 py-1.5 rounded-lg bg-white border border-[#E2E5E2] text-xs font-mono text-[#17201D]"
                 />
+                <button
+                  type="button"
+                  onClick={() => setPickerTarget({ kind: 'originImg' })}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-[#087F5B]/30 hover:bg-[#EAF7F2] text-[#087F5B] text-xs font-semibold cursor-pointer shrink-0"
+                >
+                  <ImageIcon className="w-3.5 h-3.5" />
+                  <span>Gallery</span>
+                </button>
                 <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#EAF7F2] text-[#087F5B] text-xs font-semibold cursor-pointer shrink-0">
                   {uploadingKey === 'about-origin-img' ? (
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -204,6 +273,7 @@ export default function AboutSupplementaryCmsEditor({
                     className="hidden"
                     onChange={(e) => {
                       const file = e.target.files?.[0];
+                      e.target.value = '';
                       if (file) {
                         handleImageFileUpload(file, 'about-origin-img', (url) =>
                           setAboutData((prev) => ({ ...prev, originImage: url }))
@@ -500,14 +570,22 @@ export default function AboutSupplementaryCmsEditor({
                 className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#E2E5E2] text-xs text-[#68736F]"
               />
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <input
                   type="text"
                   value={member.image}
                   onChange={(e) => updateMember(idx, (m) => ({ ...m, image: e.target.value }))}
                   placeholder="Portrait URL..."
-                  className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-white border border-[#E2E5E2] text-xs font-mono text-[#17201D]"
+                  className="flex-1 min-w-[160px] px-2.5 py-1.5 rounded-lg bg-white border border-[#E2E5E2] text-xs font-mono text-[#17201D]"
                 />
+                <button
+                  type="button"
+                  onClick={() => setPickerTarget({ kind: 'team', idx })}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-[#087F5B]/30 hover:bg-[#EAF7F2] text-[#087F5B] text-xs font-semibold cursor-pointer shrink-0"
+                >
+                  <ImageIcon className="w-3.5 h-3.5" />
+                  <span>Gallery</span>
+                </button>
                 <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#EAF7F2] text-[#087F5B] text-xs font-semibold cursor-pointer shrink-0">
                   {uploadingKey === `team-img-${idx}` ? (
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -521,6 +599,7 @@ export default function AboutSupplementaryCmsEditor({
                     className="hidden"
                     onChange={(e) => {
                       const file = e.target.files?.[0];
+                      e.target.value = '';
                       if (file) {
                         handleImageFileUpload(file, `team-img-${idx}`, (url) =>
                           updateMember(idx, (m) => ({ ...m, image: url }))
@@ -679,6 +758,38 @@ export default function AboutSupplementaryCmsEditor({
           </div>
         </div>
       </div>
+
+      <GalleryPickerModal
+        isOpen={Boolean(pickerTarget)}
+        onClose={() => setPickerTarget(null)}
+        galleryItems={galleryItems}
+        orgId={orgId}
+        requireHeroEligible={pickerTarget?.kind === 'heroBg'}
+        selectedUrl={
+          pickerTarget?.kind === 'heroBg'
+            ? aboutData.heroBackgroundImage
+            : pickerTarget?.kind === 'originImg'
+              ? aboutData.originImage
+              : pickerTarget?.kind === 'team'
+                ? aboutData.teamMembers?.[pickerTarget.idx]?.image
+                : ''
+        }
+        onSelect={(picked) => {
+          if (!pickerTarget) return;
+          if (pickerTarget.kind === 'heroBg') {
+            setAboutData((prev) => ({
+              ...prev,
+              heroBackgroundImage: picked.imageUrl,
+              heroFocalPoint: prev.heroFocalPoint || picked.focalPoint || 'center center',
+            }));
+          } else if (pickerTarget.kind === 'originImg') {
+            setAboutData((prev) => ({ ...prev, originImage: picked.imageUrl }));
+          } else if (pickerTarget.kind === 'team') {
+            updateMember(pickerTarget.idx, (m) => ({ ...m, image: picked.imageUrl }));
+          }
+          setPickerTarget(null);
+        }}
+      />
     </div>
   );
 }

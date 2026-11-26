@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { RankedBikeItem, FeaturedFleetResult } from '@/lib/cms/featuredFleetService';
 import { FeaturedFleetConfig, BikeSpecField } from '@/lib/cms/types';
+import { sanitizeCmsImageUrl } from '@/lib/cms/imagePolicy';
 import { VisualEditableText } from '@/components/cms/VisualEditable';
 
 interface FeaturedFleetSectionProps {
@@ -195,12 +196,21 @@ export default function FeaturedFleetSection({
                   <div>
                     {/* Image Container with Badges */}
                     <div className="relative h-48 w-full rounded-2xl overflow-hidden mb-4 bg-stone-100 border border-[#E5D6C1]/60">
-                      <img
-                        src={bike.imageUrl}
-                        alt={bike.name}
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                        loading="lazy"
-                      />
+                      {sanitizeCmsImageUrl(bike.imageUrl) ? (
+                        <img
+                          src={sanitizeCmsImageUrl(bike.imageUrl)}
+                          alt={bike.name}
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                          loading="lazy"
+                        />
+                      ) : (
+                        <div className="w-full h-full bg-gradient-to-br from-[#0F3628] via-[#174D3A] to-[#236B52] flex flex-col items-center justify-center gap-2 text-white/85">
+                          <BikeIcon className="w-8 h-8 text-[#F47A20]" />
+                          <span className="text-[11px] font-semibold tracking-wide px-3 text-center line-clamp-1">
+                            {bike.name}
+                          </span>
+                        </div>
+                      )}
 
                       {/* Top Overlay Badges */}
                       <div className="absolute top-3 left-3 right-3 flex items-center justify-between gap-2 pointer-events-none">

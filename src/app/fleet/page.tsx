@@ -412,12 +412,24 @@ export default function FleetPage() {
                     {/* Bike Image Container */}
                     <div className="relative aspect-16/10 bg-[#F8F7F3] overflow-hidden border-b border-[#E2E5E2]">
                       <img
-                        src={bike.imageUrl || '/bike-placeholder.jpg'}
+                        src={
+                          bike.imageUrl ||
+                          'data:image/svg+xml;utf8,' +
+                            encodeURIComponent(
+                              '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 375"><rect width="600" height="375" fill="#F0F5F2"/><circle cx="210" cy="235" r="56" fill="none" stroke="#087F5B" stroke-width="10"/><circle cx="390" cy="235" r="56" fill="none" stroke="#087F5B" stroke-width="10"/><path d="M210 235 L280 155 L350 155 L390 235 M280 155 L300 235 L390 235 M268 140 L294 140 M340 138 L368 138" fill="none" stroke="#17201D" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+                            )
+                        }
                         alt={bike.name}
                         className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                         onError={(e) => {
-                          // Fallback on broken image
-                          (e.target as any).src = 'https://images.unsplash.com/photo-1485965120184-e220f721d03e?w=600';
+                          const img = e.currentTarget;
+                          if (img.dataset.fallbackApplied) return;
+                          img.dataset.fallbackApplied = '1';
+                          img.src =
+                            'data:image/svg+xml;utf8,' +
+                            encodeURIComponent(
+                              '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 375"><rect width="600" height="375" fill="#F0F5F2"/><circle cx="210" cy="235" r="56" fill="none" stroke="#087F5B" stroke-width="10"/><circle cx="390" cy="235" r="56" fill="none" stroke="#087F5B" stroke-width="10"/><path d="M210 235 L280 155 L350 155 L390 235 M280 155 L300 235 L390 235 M268 140 L294 140 M340 138 L368 138" fill="none" stroke="#17201D" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+                            );
                         }}
                       />
                       {/* Selection Checkbox */}

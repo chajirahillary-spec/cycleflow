@@ -19,6 +19,7 @@ import {
   User,
 } from 'lucide-react';
 import { auth } from '@/lib/firebase/client';
+import { sanitizeMpesaReceipt } from '@/lib/mpesa/receipt';
 
 interface AddDrinkToBookingModalProps {
   isOpen: boolean;
@@ -130,36 +131,42 @@ export default function AddDrinkToBookingModal({
       return { ok: false, error: 'Select a booking and at least one refreshment first.' };
     }
     try {
-      const saleCode = `DRK-${Math.floor(1000 + Math.random() * 9000)}`;
-      const docRef = await addDoc(collection(db, 'businesses', businessId, 'pos_sales'), {
-        businessId,
-        saleCode,
-        customerName: activeBooking.customerName || 'Rider',
-        customerPhone: activeBooking.customerPhone || '',
-        saleType: 'drink',
-        isInternal: false,
-        items: selectedDrinks.map((d) => ({
-          itemId: d.itemId || '',
-          name: d.name,
-          category: 'drink',
-          quantity: d.quantity,
-          unitPrice: d.unitPrice,
-          total: d.total,
-        })),
-        subtotal: addedDrinksTotal,
-        discount: 0,
-        totalAmount: addedDrinksTotal,
-        paymentMethod: 'mpesa',
-        paymentStatus: 'PENDING',
-        linkedBookingId: activeBooking.id,
-        notes: `Refreshments for booking ${activeBooking.bookingCode}`,
-        servedBy: auth.currentUser?.displayName || auth.currentUser?.email || 'Staff',
-        dateStr: new Date().toISOString().slice(0, 10),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) throw new Error('Authentication required to initiate M-Pesa checkout.');
+      const res = await fetch('/api/pos/sales', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'x-business-id': businessId || 'swift-pedals',
+        },
+        body: JSON.stringify({
+          customerName: activeBooking.customerName || 'Rider',
+          customerPhone: activeBooking.customerPhone || '',
+          saleType: 'drink',
+          isInternal: false,
+          items: selectedDrinks.map((d) => ({
+            itemId: d.itemId || '',
+            name: d.name,
+            category: 'drink',
+            quantity: d.quantity,
+            unitPrice: d.unitPrice,
+            total: d.total,
+          })),
+          discount: 0,
+          paymentMethod: 'mpesa',
+          paymentStatus: 'PENDING',
+          linkedBookingId: activeBooking.id,
+          notes: `Refreshments for booking ${activeBooking.bookingCode}`,
+          dateStr: new Date().toISOString().slice(0, 10),
+        }),
       });
-      setPendingDrinkSaleId(docRef.id);
-      return { ok: true, posSaleId: docRef.id, saleCode };
+      const data = await res.json();
+      if (!res.ok) {
+        return { ok: false, error: data?.error || 'Failed to prepare drink checkout.' };
+      }
+      setPendingDrinkSaleId(data.id);
+      return { ok: true, posSaleId: data.id, saleCode: data.saleCode };
     } catch (err: any) {
       return { ok: false, error: err?.message || 'Failed to prepare drink checkout.' };
     }
@@ -173,6 +180,17 @@ export default function AddDrinkToBookingModal({
 
     if (selectedDrinks.length === 0) {
       setError('Please select at least one drink or snack to add.');
+      return;
+    }
+
+    // If paid via M-Pesa STK on pendingDrinkSaleId, POST /api/pos/sales + settlement already attached
+    // drinks to the booking, decremented inventory, and recorded the payment/receipt once.
+    if (pendingDrinkSaleId) {
+      setSelectedDrinks([]);
+      setPendingDrinkSaleId(null);
+      if (!booking) setSelectedBooking(null);
+      if (onSuccess) onSuccess();
+      onClose();
       return;
     }
 
@@ -193,7 +211,10 @@ export default function AddDrinkToBookingModal({
           selectedDrinks,
           paid: isPaid,
           paymentMethod: isMpesaOrg ? 'mpesa' : paymentMethod,
-          ...(mpesaReceipt ? { paymentReference: mpesaReceipt } : {}),
+          ...(() => {
+            const cleanRef = sanitizeMpesaReceipt(mpesaReceipt, activeBooking.bookingCode);
+            return cleanRef ? { paymentReference: cleanRef } : {};
+          })(),
         }),
       });
 

@@ -6,10 +6,14 @@ import { resolvePortalBusiness } from '@/lib/mpesa/business';
 import { resolveMpesaConfig } from '@/lib/mpesa/config';
 import { queryStkStatus, classifyFailureCategory } from '@/lib/mpesa/daraja';
 import { reportIssue, wasReported } from '@/lib/diagnostics/server';
+import { verifyApiAuth } from '@/lib/firebase/authServer';
+import { normalizeMpesaReceipt } from '@/lib/mpesa/receipt';
 import {
   applyStkResult,
+  backfillMpesaReceipt,
   computeBookingBalance,
   computePosBalance,
+  isRealMpesaReceipt,
   MPESA_TX_COLLECTION,
 } from '@/lib/mpesa/settlement';
 
@@ -110,12 +114,34 @@ export async function GET(req: NextRequest, ctx: RouteContext) {
     }
   }
 
-  const resolvedRef =
-    tx.mpesaReceiptNumber ||
-    tx.transactionCode ||
-    (tx.status === 'SUCCESS'
-      ? `MP-${checkoutRequestId.replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase()}`
-      : null);
+  // Only ever expose a GENUINE M-Pesa receipt. Legacy placeholders ("MP-XXXXXX") are treated as missing.
+  const genuine = (v: unknown) => (isRealMpesaReceipt(v) ? String(v).trim().toUpperCase() : null);
+  let resolvedRef = genuine(tx.mpesaReceiptNumber) || genuine(tx.transactionCode);
+  if (!resolvedRef && tx.status === 'SUCCESS' && tx.rawCallback) {
+    const rawCb = tx.rawCallback as Record<string, unknown>;
+    const stkCb =
+      (rawCb?.Body as Record<string, unknown> | undefined)?.stkCallback ??
+      (rawCb?.stkCallback as Record<string, unknown> | undefined) ??
+      rawCb;
+    const cbMeta = (stkCb as Record<string, unknown> | undefined)?.CallbackMetadata as
+      | { Item?: Array<{ Name?: string; Value?: unknown }> }
+      | undefined;
+    const items = Array.isArray(cbMeta?.Item) ? cbMeta.Item : [];
+    const metaReceipt = genuine(items.find((i) => i?.Name === 'MpesaReceiptNumber')?.Value);
+    if (metaReceipt) {
+      await applyStkResult({
+        checkoutRequestId,
+        resultCode: 0,
+        resultDesc: typeof tx.resultDesc === 'string' && tx.resultDesc ? tx.resultDesc : 'Confirmed',
+        receiptNumber: metaReceipt,
+        via: 'callback',
+      }).catch(() => null);
+      snap = await txRef.get();
+      tx = snap.data()!;
+      resolvedRef = genuine(tx.mpesaReceiptNumber) || genuine(tx.transactionCode) || metaReceipt;
+    }
+  }
+  const receiptPending = tx.status === 'SUCCESS' && !resolvedRef;
 
   // After a successful contribution, tell the UI whether the whole balance is now covered
   // (a partial payment must NOT be presented as "fully paid").
@@ -156,8 +182,73 @@ export async function GET(req: NextRequest, ctx: RouteContext) {
     receiptNumber: resolvedRef,
     mpesaReceiptNumber: resolvedRef,
     transactionCode: resolvedRef,
+    receiptPending,
     fullyPaid,
     balanceRemaining,
     amountPaidTotal,
+  });
+}
+
+/**
+ * POST /api/portal/[slug]/payments/mpesa/[checkoutRequestId]
+ * Body: { receipt: string }
+ *
+ * Staff-only. Attaches the exact M-Pesa code (from the customer's confirmation SMS or the M-Pesa
+ * statement) to a payment that was confirmed before Safaricom's callback delivered the receipt.
+ */
+export async function POST(req: NextRequest, ctx: RouteContext) {
+  const { slug, checkoutRequestId } = await ctx.params;
+
+  const rl = checkRateLimit(`${getClientIp(req)}:receipt:${checkoutRequestId}`, {
+    limit: 10,
+    windowMs: 60_000,
+    keyPrefix: 'mpesa-receipt-entry',
+  });
+  if (!rl.success) return createRateLimitResponse(rl.reset);
+
+  if (!adminDb) return NextResponse.json({ error: 'Database not initialized' }, { status: 500 });
+
+  const business = await resolvePortalBusiness(slug);
+  if (!business) return NextResponse.json({ error: 'Organization not found' }, { status: 404 });
+
+  const txSnap = await adminDb.collection(MPESA_TX_COLLECTION).doc(checkoutRequestId).get();
+  if (!txSnap.exists || txSnap.data()!.businessId !== business.id) {
+    return NextResponse.json({ error: 'Payment request not found' }, { status: 404 });
+  }
+
+  const { authContext, errorResponse } = await verifyApiAuth(req, {
+    requiredBusinessId: business.id,
+    requiredPermission: txSnap.data()!.posSaleId ? 'MANAGE_POS' : 'RECORD_PAYMENT',
+  });
+  if (errorResponse) return errorResponse;
+
+  let body: { receipt?: unknown; mpesaReceiptNumber?: unknown };
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+  }
+
+  const rawReceipt =
+    typeof body.receipt === 'string'
+      ? body.receipt
+      : typeof body.mpesaReceiptNumber === 'string'
+        ? body.mpesaReceiptNumber
+        : '';
+  const normalizedReceipt = normalizeMpesaReceipt(rawReceipt) || rawReceipt.trim().toUpperCase();
+
+  const result = await backfillMpesaReceipt({
+    checkoutRequestId,
+    businessId: business.id,
+    receipt: normalizedReceipt,
+    by: authContext!.uid,
+    byEmail: authContext!.email,
+  });
+  if (!result.ok) return NextResponse.json({ error: result.error }, { status: result.status });
+  return NextResponse.json({
+    success: true,
+    receipt: normalizedReceipt,
+    receiptNumber: normalizedReceipt,
+    mpesaReceiptNumber: normalizedReceipt,
   });
 }

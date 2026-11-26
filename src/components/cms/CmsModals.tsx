@@ -2,6 +2,9 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { useEgertonCmsGlobal } from '@/context/EgertonCmsContext';
+import GalleryPickerModal from '@/components/cms/gallery/GalleryPickerModal';
+import { isDisallowedImageHost } from '@/lib/cms/imagePolicy';
+import { Image as GalleryPhotoIcon } from 'lucide-react';
 import {
   X,
   Upload,
@@ -130,6 +133,7 @@ export function CmsTextModal() {
 
 export function CmsImageModal() {
   const {
+    organisationId,
     activeModal,
     closeModal,
     saveFieldDirectly,
@@ -142,6 +146,7 @@ export function CmsImageModal() {
   const [uploadPercent, setUploadPercent] = useState<number>(0);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [galleryOpen, setGalleryOpen] = useState(false);
   const [previewSrc, setPreviewSrc] = useState<string>('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -181,6 +186,12 @@ export function CmsImageModal() {
     }
     if (!finalUrl) {
       setUploadError('Please select a file or provide a valid image URL.');
+      return null;
+    }
+    if (isDisallowedImageHost(finalUrl)) {
+      setUploadError(
+        'Stock/AI image URLs (Unsplash, Google AI) are disallowed. Please upload or pick from the Firebase Gallery.'
+      );
       return null;
     }
     return finalUrl;
@@ -302,6 +313,22 @@ export function CmsImageModal() {
             )}
           </div>
 
+          {/* Option 2: Choose from Firebase Gallery */}
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-[#087F5B]/20 bg-[#EAF7F2]/60 px-3 py-2.5">
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-[#17201D]">Firebase Storage Gallery</p>
+              <p className="text-[11px] text-[#68736F]">Pick a verified club photo already uploaded.</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setGalleryOpen(true)}
+              className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#087F5B] hover:bg-[#075E4A] text-white text-xs font-semibold cursor-pointer"
+            >
+              <GalleryPhotoIcon className="w-3.5 h-3.5" />
+              <span>Choose from Gallery</span>
+            </button>
+          </div>
+
           {/* Option 2: Direct URL */}
           <div className="space-y-1.5">
             <label className="text-xs font-semibold text-[#68736F] uppercase tracking-wider flex items-center gap-1.5">
@@ -356,6 +383,19 @@ export function CmsImageModal() {
           </div>
         </form>
       </div>
+
+      <GalleryPickerModal
+        isOpen={galleryOpen}
+        onClose={() => setGalleryOpen(false)}
+        orgId={organisationId}
+        selectedUrl={imageUrl}
+        onSelect={(picked) => {
+          setSelectedFile(null);
+          setImageUrl(picked.imageUrl);
+          setPreviewSrc(picked.imageUrl);
+          setUploadError(null);
+        }}
+      />
     </div>
   );
 }

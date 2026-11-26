@@ -2,6 +2,10 @@ import { getApps, initializeApp, cert, App } from 'firebase-admin/app';
 import { getFirestore, Firestore } from 'firebase-admin/firestore';
 import { getAuth, Auth } from 'firebase-admin/auth';
 import { getStorage, Storage } from 'firebase-admin/storage';
+import {
+  resolveFirebaseProjectId,
+  resolveFirebaseStorageBucket,
+} from './storageConfig';
 
 const getDecodedPrivateKey = () => {
   const privateKey = process.env.FIREBASE_PRIVATE_KEY;
@@ -9,10 +13,10 @@ const getDecodedPrivateKey = () => {
   return privateKey.replace(/^"|"$/g, '').replace(/\\n/g, '\n');
 };
 
-const projectId = process.env.FIREBASE_PROJECT_ID || process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID || 'swift-pedals';
+const projectId = resolveFirebaseProjectId(process.env);
 const clientEmail = process.env.FIREBASE_CLIENT_EMAIL;
 const privateKey = getDecodedPrivateKey();
-const storageBucket = process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET;
+const storageBucket = resolveFirebaseStorageBucket(process.env);
 
 // Clock Skew Compensation:
 // If the host system clock is out of sync with Google's time servers,
@@ -84,4 +88,9 @@ if (adminDb) {
 }
 export const adminAuth: Auth | null = app ? getAuth(app) : null;
 export const adminStorage: Storage | null = app ? getStorage(app) : null;
+export const adminStorageBucketName: string = storageBucket;
+export function getAdminStorageBucket(bucketName?: string) {
+  if (!adminStorage) return null;
+  return adminStorage.bucket(bucketName || adminStorageBucketName);
+}
 export { app as adminApp };

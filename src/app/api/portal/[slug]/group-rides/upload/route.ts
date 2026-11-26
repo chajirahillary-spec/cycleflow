@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { adminDb, adminStorage } from '@/lib/firebase/admin';
+import { adminDb, getAdminStorageBucket } from '@/lib/firebase/admin';
+import { buildFirebaseDownloadUrl } from '@/lib/firebase/storageConfig';
 import { v4 as uuidv4 } from 'uuid';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
 
@@ -45,9 +46,9 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ slug: stri
     const buffer = Buffer.from(arrayBuffer);
 
     // Try uploading to Firebase Admin Storage bucket
-    if (adminStorage) {
+    const bucket = getAdminStorageBucket();
+    if (bucket) {
       try {
-        const bucket = adminStorage.bucket();
         const ext = file.name.split('.').pop()?.toLowerCase() || 'jpg';
         const sanitizedExt = ['jpg', 'jpeg', 'png', 'webp'].includes(ext) ? ext : 'jpg';
         const storagePath = `businesses/${businessId}/group-rides/ride_${Date.now()}_${uuidv4().slice(0, 8)}.${sanitizedExt}`;
@@ -55,6 +56,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ slug: stri
         const downloadToken = uuidv4();
 
         await storageFile.save(buffer, {
+          resumable: false,
           metadata: {
             contentType: file.type || 'image/jpeg',
             metadata: {
@@ -65,10 +67,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ slug: stri
           },
         });
 
-        const bucketName = process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET || bucket.name;
-        const imageUrl = `https://firebasestorage.googleapis.com/v0/b/${bucketName}/o/${encodeURIComponent(
-          storagePath
-        )}?alt=media&token=${downloadToken}`;
+        const imageUrl = buildFirebaseDownloadUrl(bucket.name, storagePath, downloadToken);
 
         return NextResponse.json({ success: true, imageUrl, storagePath });
       } catch (storageError) {

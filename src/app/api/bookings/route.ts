@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
-import { generatePhoneLookupKeys, normalizeKenyanPhone } from '@/lib/phoneUtils';
+import { toCanonicalPhone } from '@/lib/phoneUtils';
+import { prepareCustomerResolutionInTx, commitCustomerResolutionInTx } from '@/lib/customerResolver';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
 
 const businessMetaCache = new Map<
@@ -64,29 +65,24 @@ export async function POST(req: NextRequest) {
     const tenantCounterRef = adminDb.collection('businesses').doc(businessId).collection('settings').doc('counters');
     const bookingsCollection = adminDb.collection('bookings');
     const bikesCollection = adminDb.collection('bikes');
-    const customersCollection = adminDb.collection('customers');
 
     let bookingCode = '';
     let bookingId = '';
+    const canonicalPhone = toCanonicalPhone(customerPhone);
 
     await adminDb.runTransaction(async (transaction) => {
-      // 1. ALL READS IN PARALLEL (single round-trip instead of 4 sequential round-trips)
+      // 1. ALL READS BEFORE WRITES
       const bikeRef = bikesCollection.doc(bikeId);
       const existingBookingsQuery = bookingsCollection
         .where('businessId', '==', businessId)
         .where('bikeId', '==', bikeId)
         .where('bookingStatus', 'in', ['ACTIVE'])
         .limit(1);
-      const phoneKeys = generatePhoneLookupKeys(customerPhone).slice(0, 30);
-      const customerQuery = customersCollection
-        .where('businessId', '==', businessId)
-        .where('phone', 'in', phoneKeys)
-        .limit(10);
 
-      const [bikeSnap, querySnap, customerQuerySnap, counterDoc] = await Promise.all([
+      const [bikeSnap, querySnap, customerCandidate, counterDoc] = await Promise.all([
         transaction.get(bikeRef),
         transaction.get(existingBookingsQuery),
-        transaction.get(customerQuery),
+        prepareCustomerResolutionInTx(transaction, businessId, customerPhone),
         transaction.get(tenantCounterRef),
       ]);
 
@@ -109,46 +105,14 @@ export async function POST(req: NextRequest) {
       }
 
       // 2. ALL WRITES
-      let customerId = '';
-      if (!customerQuerySnap.empty) {
-        const sortedDocs = [...customerQuerySnap.docs].sort((a, b) => {
-          const ptsDiff = (Number(b.data()?.loyaltyPoints) || 0) - (Number(a.data()?.loyaltyPoints) || 0);
-          if (ptsDiff !== 0) return ptsDiff;
-          return (Number(b.data()?.totalRentals) || 0) - (Number(a.data()?.totalRentals) || 0);
-        });
-        const bestDoc = sortedDocs[0];
-        customerId = bestDoc.id;
-        const custData = bestDoc.data();
-        const updatePayload: Record<string, any> = {
-          updatedAt: FieldValue.serverTimestamp(),
-        };
-        if (customerName && !custData.name) updatePayload.name = customerName;
-        if (regNum && (!custData.registrationNumber || custData.registrationNumber !== regNum)) {
-          updatePayload.registrationNumber = regNum;
-        }
-        transaction.update(bestDoc.ref, updatePayload);
-      } else {
-        const newCustomerRef = customersCollection.doc();
-        customerId = newCustomerRef.id;
-        transaction.set(newCustomerRef, {
-          id: customerId,
-          businessId,
-          name: customerName,
-          phone: customerPhone,
-          email: customerEmail || null,
-          registrationNumber: regNum,
-          totalRentals: 0,
-          totalSpent: 0,
-          loyaltyPoints: 0,
-          lifetimePoints: 0,
-          membershipTier: 'Bronze',
-          walletBalance: 0,
-          lastRentalAt: null,
-          notes: '',
-          createdAt: FieldValue.serverTimestamp(),
-          updatedAt: FieldValue.serverTimestamp(),
-        });
-      }
+      const resolvedCustomer = commitCustomerResolutionInTx(transaction, customerCandidate, {
+        businessId,
+        phone: customerPhone,
+        name: customerName,
+        email: customerEmail || null,
+        registrationNumber: regNum,
+      });
+      const customerId = resolvedCustomer.customerId;
 
       let nextBookingCount = 1001;
       if (counterDoc.exists) {
@@ -166,7 +130,8 @@ export async function POST(req: NextRequest) {
         bookingCode,
         customerId,
         customerName,
-        customerPhone,
+        customerPhone: resolvedCustomer.localPhone || customerPhone,
+        canonicalCustomerPhone: canonicalPhone || null,
         customerEmail: customerEmail || null,
         registrationNumber: regNum,
         customerRegNumber: regNum,
@@ -183,6 +148,9 @@ export async function POST(req: NextRequest) {
         rentalType: rentalType === 'daily' ? 'daily' : 'hourly',
         durationMinutes: null,
         totalFare: null,
+        paidCashAmount: 0,
+        loyaltyDiscountAmount: 0,
+        rentalStatsCounted: false,
         notes: notes || '',
         confirmedBy: uid,
         createdAt: FieldValue.serverTimestamp(),

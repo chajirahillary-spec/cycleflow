@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import Link from 'next/link';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import {
   Compass,
   MapPin,
@@ -21,14 +22,45 @@ import {
 import { useEgertonPageCms } from '@/context/EgertonCmsContext';
 import { VisualEditableText, VisualEditableImage } from '@/components/cms/VisualEditable';
 import { RideDossierItem } from '@/lib/cms/types';
+import PageHero from '@/components/public/PageHero';
+import { sanitizeCmsImageUrl } from '@/lib/cms/imagePolicy';
 
 type GradeFilter = 'all' | 'grade-a' | 'grade-b' | 'grade-c';
+const VALID_GRADES = new Set<GradeFilter>(['all', 'grade-a', 'grade-b', 'grade-c']);
 
 export default function RidesAndAdventuresPage() {
   const { content } = useEgertonPageCms('rides');
-  const [filter, setFilter] = useState<GradeFilter>('all');
+  const { content: galleryContent } = useEgertonPageCms('gallery');
+  const searchParams = useSearchParams();
+  const router = useRouter();
+  const pathname = usePathname();
+  const currentQuery = searchParams?.toString() || '';
+  const [optimisticFilter, setOptimisticFilter] = useState<{
+    query: string;
+    grade: GradeFilter;
+  } | null>(null);
   const [activeModalId, setActiveModalId] = useState<string | null>(null);
   const [notificationMsg, setNotificationMsg] = useState<string | null>(null);
+
+  const paramGrade = searchParams?.get('grade')?.toLowerCase() as GradeFilter | undefined;
+  const urlGrade: GradeFilter =
+    paramGrade && VALID_GRADES.has(paramGrade) ? paramGrade : 'all';
+  const filter: GradeFilter =
+    optimisticFilter && optimisticFilter.query === currentQuery
+      ? optimisticFilter.grade
+      : urlGrade;
+
+  const handleGradeChange = (nextGrade: GradeFilter) => {
+    setOptimisticFilter({ query: currentQuery, grade: nextGrade });
+    const params = new URLSearchParams(currentQuery);
+    if (nextGrade === 'all') {
+      params.delete('grade');
+    } else {
+      params.set('grade', nextGrade);
+    }
+    const qs = params.toString();
+    router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
+  };
 
   const rides = content.rides && content.rides.length > 0 ? content.rides : [];
 
@@ -58,26 +90,24 @@ export default function RidesAndAdventuresPage() {
       )}
 
       {/* =========================================================================
-          SECTION 1: HERO OVERLAY (Deep Jungle Scrim & High Contrast Readability)
+          SECTION 1: HERO OVERLAY (Firebase Gallery + Adaptive Deep Jungle Scrim)
           ========================================================================= */}
-      <section className="relative w-full min-h-[540px] sm:min-h-[600px] lg:min-h-[660px] flex items-center pt-28 sm:pt-32 lg:pt-36 pb-12 sm:pb-16 lg:pb-20 px-4 sm:px-6 lg:px-8 overflow-hidden bg-[#0F3628]">
-        {/* Background Image with High-Depth Dual Scrim */}
-        <div
-          className="absolute inset-0 bg-cover bg-center -z-20 will-change-transform"
-          style={{
-            backgroundImage: `url('${
-              content.heroBackgroundImage ||
-              'https://lh3.googleusercontent.com/aida-public/AB6AXuABh1N3yXS3rCQmcTVy0PHeg9PdfDDf05jPfKBck6pzaMpgv-406eA64MaB502b4UBxEG8YXS9yvzxYhOesZdZifxK3_cjMUmBQNnKKiUyHtdtXaMvszSO2zxjK9nqby5nyEYV0C8ZJki9wInLFYSK7lQjPOdg9Ou9LAnjAFvmVYx6eJN1vaG554_6NmDpyIZRwss9mjE0jE2ezFBs9jGujYwZvRYCzrmxVgBSPmXsAnI5fVUzIDms'
-            }')`,
-          }}
-        />
-        {/* Horizontal readability gradient protecting left text column */}
-        <div className="absolute inset-0 bg-gradient-to-r from-[#0F3628]/98 via-[#0F3628]/90 md:via-[#174D3A]/85 to-[#0F3628]/60 lg:to-transparent -z-10" />
-        {/* Vertical vignette gradient protecting top & bottom edges */}
-        <div className="absolute inset-0 bg-gradient-to-t from-[#0F3628] via-[#0F3628]/40 to-black/45 -z-10" />
-
-        {/* Content Container */}
-        <div className="max-w-[1240px] mx-auto w-full grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-center z-10">
+      <PageHero
+        directImageUrl={content.heroBackgroundImage}
+        explicitSlides={content.heroSlides}
+        placement="rides_hero"
+        galleryItems={galleryContent.items}
+        preferredContrastMode={content.heroContrastMode}
+        preferredFocalPoint={content.heroFocalPoint}
+        defaultTitle={content.heroHeadline || 'Trails, Ridges & Horizons.'}
+        defaultSubtitle={content.heroDescription}
+        fallbackAlt="Egerton Campus Cruisers graded trails and highland routes"
+        breadcrumbs={[
+          { label: 'Home', href: '/egerton' },
+          { label: 'Rides & Trails' },
+        ]}
+      >
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-center">
           {/* Left Column: Hero Text */}
           <div className="lg:col-span-8 flex flex-col gap-4 sm:gap-5 text-white">
             {/* Pill Eyebrow Badge */}
@@ -186,7 +216,7 @@ export default function RidesAndAdventuresPage() {
             </div>
           </div>
         </div>
-      </section>
+      </PageHero>
 
       {/* =========================================================================
           SECTION 2: RIDING CULTURE & CLASSIFICATION TRACKS
@@ -228,7 +258,7 @@ export default function RidesAndAdventuresPage() {
               <div className="flex items-center gap-2 bg-white p-1.5 rounded-2xl shadow-sm border border-[#E5D6C1] w-max">
                 <button
                   type="button"
-                  onClick={() => setFilter('all')}
+                  onClick={() => handleGradeChange('all')}
                   className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-bold uppercase tracking-wider transition-all cursor-pointer whitespace-nowrap ${
                     filter === 'all'
                       ? 'bg-[#174D3A] text-white shadow-md'
@@ -239,7 +269,7 @@ export default function RidesAndAdventuresPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setFilter('grade-a')}
+                  onClick={() => handleGradeChange('grade-a')}
                   className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-bold uppercase tracking-wider transition-all cursor-pointer whitespace-nowrap ${
                     filter === 'grade-a'
                       ? 'bg-[#174D3A] text-white shadow-md'
@@ -250,7 +280,7 @@ export default function RidesAndAdventuresPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setFilter('grade-b')}
+                  onClick={() => handleGradeChange('grade-b')}
                   className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-bold uppercase tracking-wider transition-all cursor-pointer whitespace-nowrap ${
                     filter === 'grade-b'
                       ? 'bg-[#174D3A] text-white shadow-md'
@@ -261,7 +291,7 @@ export default function RidesAndAdventuresPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setFilter('grade-c')}
+                  onClick={() => handleGradeChange('grade-c')}
                   className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-bold uppercase tracking-wider transition-all cursor-pointer whitespace-nowrap ${
                     filter === 'grade-c'
                       ? 'bg-[#174D3A] text-white shadow-md'
@@ -294,7 +324,7 @@ export default function RidesAndAdventuresPage() {
                     pageKey="rides"
                     path={`rides.${idx}.image`}
                     label={`${ride.title} Image`}
-                    src={ride.image}
+                    src={sanitizeCmsImageUrl(ride.image)}
                     alt={ride.alt || ride.title}
                     folder="rides"
                     className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"

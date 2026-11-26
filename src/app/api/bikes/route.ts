@@ -1,8 +1,32 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { adminDb, adminStorage } from '@/lib/firebase/admin';
+import { adminDb, getAdminStorageBucket } from '@/lib/firebase/admin';
+import { buildFirebaseDownloadUrl } from '@/lib/firebase/storageConfig';
 import { FieldValue } from 'firebase-admin/firestore';
 import { v4 as uuidv4 } from 'uuid';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
+
+const MAX_BIKE_IMAGE_BYTES = 10 * 1024 * 1024; // 10MB server guard (client compresses to <5MB)
+
+const EXTENSION_MIME_MAP: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  avif: 'image/avif',
+};
+
+function resolveBikeImageContentType(file: File): string | null {
+  const rawType = (file.type || '').trim().toLowerCase();
+  if (rawType.startsWith('image/')) {
+    return rawType === 'image/jpg' ? 'image/jpeg' : rawType;
+  }
+  const ext = (file.name || '').split('.').pop()?.toLowerCase() || '';
+  if (ext && EXTENSION_MIME_MAP[ext]) {
+    return EXTENSION_MIME_MAP[ext];
+  }
+  return null;
+}
 
 export async function POST(req: NextRequest) {
   try {
@@ -12,7 +36,8 @@ export async function POST(req: NextRequest) {
     if (errorResponse) return errorResponse;
 
     const { businessId, uid } = authContext!;
-    if (!adminDb || !adminStorage) {
+    const bucket = getAdminStorageBucket();
+    if (!adminDb || !bucket) {
       return NextResponse.json({ error: 'Internal Server Error: Firebase Admin SDK not configured' }, { status: 500 });
     }
 
@@ -23,6 +48,22 @@ export async function POST(req: NextRequest) {
 
     if (!file || !bikeDataStr) {
       return NextResponse.json({ error: 'Bad Request: Missing image file or bikeData' }, { status: 400 });
+    }
+
+    if (file.size === 0) {
+      return NextResponse.json({ error: 'Bad Request: Image file is empty' }, { status: 400 });
+    }
+
+    if (file.size > MAX_BIKE_IMAGE_BYTES) {
+      return NextResponse.json({ error: 'Bad Request: Image file exceeds 10MB limit' }, { status: 400 });
+    }
+
+    const contentType = resolveBikeImageContentType(file);
+    if (!contentType) {
+      return NextResponse.json(
+        { error: 'Bad Request: Invalid image format. Please upload JPG, PNG, or WEBP.' },
+        { status: 400 }
+      );
     }
 
     let bikeData;
@@ -45,6 +86,10 @@ export async function POST(req: NextRequest) {
     const resolvedCondition = condition || 'Excellent';
     const resolvedLocation = location || 'Main Station';
 
+    // Read image bytes before starting the Firestore transaction so unreadable files never mutate counters
+    const arrayBuffer = await file.arrayBuffer();
+    const buffer = Buffer.from(arrayBuffer);
+
     // Fetch business document to get codePrefix (e.g. 'SP', 'BH') and defaults
     const bizDoc = await adminDb.collection('businesses').doc(businessId).get();
     const bizData = bizDoc.exists ? bizDoc.data() : null;
@@ -60,6 +105,8 @@ export async function POST(req: NextRequest) {
     const defaultLocation = bizData?.settings?.rental?.defaultLocation || resolvedLocation;
 
     const tenantCounterRef = adminDb.collection('businesses').doc(businessId).collection('settings').doc('counters');
+    const downloadToken = uuidv4();
+    let allocatedCount = 0;
     let generatedBikeCode = '';
     let bikeDocId = '';
     let downloadUrl = '';
@@ -70,12 +117,33 @@ export async function POST(req: NextRequest) {
       let nextCount = 1;
       if (counterDoc.exists) {
         const data = counterDoc.data();
-        nextCount = (data?.bikes || 0) + 1;
+        nextCount = (Number(data?.bikes) || 0) + 1;
       }
 
-      const paddedCount = String(nextCount).padStart(3, '0');
-      generatedBikeCode = `${codePrefix}-${paddedCount}`;
-      bikeDocId = generatedBikeCode;
+      // Ensure we never overwrite an existing bike document (e.g. shared prefix across orgs)
+      let candidateCode = '';
+      let candidateDocId = '';
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const paddedCount = String(nextCount).padStart(3, '0');
+        const code = `${codePrefix}-${paddedCount}`;
+        const existingSnap = await transaction.get(adminDb!.collection('bikes').doc(code));
+        if (!existingSnap.exists) {
+          candidateCode = code;
+          candidateDocId = code;
+          break;
+        }
+        nextCount += 1;
+      }
+
+      if (!candidateDocId) {
+        const paddedCount = String(nextCount).padStart(3, '0');
+        candidateCode = `${codePrefix}-${paddedCount}`;
+        candidateDocId = `${businessId}_${candidateCode}_${uuidv4().slice(0, 6)}`;
+      }
+
+      allocatedCount = nextCount;
+      generatedBikeCode = candidateCode;
+      bikeDocId = candidateDocId;
 
       transaction.set(
         tenantCounterRef,
@@ -87,11 +155,7 @@ export async function POST(req: NextRequest) {
       );
 
       permanentStoragePath = `businesses/${businessId}/bikes/${generatedBikeCode}/primary.jpg`;
-      const bucketName = process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET;
-      const downloadToken = uuidv4();
-      downloadUrl = `https://firebasestorage.googleapis.com/v0/b/${bucketName}/o/${encodeURIComponent(
-        permanentStoragePath
-      )}?alt=media&token=${downloadToken}`;
+      downloadUrl = buildFirebaseDownloadUrl(bucket.name, permanentStoragePath, downloadToken);
 
       const bikeDocRef = adminDb!.collection('bikes').doc(bikeDocId);
       transaction.set(bikeDocRef, {
@@ -126,16 +190,11 @@ export async function POST(req: NextRequest) {
 
     // Save image to Storage
     try {
-      const bucket = adminStorage.bucket();
       const permFile = bucket.file(permanentStoragePath);
-      const arrayBuffer = await file.arrayBuffer();
-      const buffer = Buffer.from(arrayBuffer);
-
-      const downloadToken = downloadUrl.split('&token=')[1];
-
       await permFile.save(buffer, {
+        resumable: false,
         metadata: {
-          contentType: file.type || 'image/jpeg',
+          contentType,
           metadata: {
             firebaseStorageDownloadTokens: downloadToken,
             businessId,
@@ -144,8 +203,37 @@ export async function POST(req: NextRequest) {
         },
       });
     } catch (uploadError) {
-      console.error('Failed to upload final image to storage:', uploadError);
-      await adminDb.collection('bikes').doc(bikeDocId).delete();
+      console.error('Failed to upload final image to storage:', {
+        bucket: bucket.name,
+        permanentStoragePath,
+        businessId,
+        bikeDocId,
+        error: uploadError,
+      });
+      await adminDb
+        .collection('bikes')
+        .doc(bikeDocId)
+        .delete()
+        .catch((revertErr) => {
+          console.error('Failed to delete bike doc during upload rollback:', revertErr);
+        });
+      await adminDb
+        .runTransaction(async (tx) => {
+          const currentCounter = await tx.get(tenantCounterRef);
+          if (currentCounter.exists && currentCounter.data()?.bikes === allocatedCount) {
+            tx.set(
+              tenantCounterRef,
+              {
+                bikes: Math.max(0, allocatedCount - 1),
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true }
+            );
+          }
+        })
+        .catch((counterErr) => {
+          console.warn('Failed to roll back bike counter after upload error:', counterErr);
+        });
       return NextResponse.json({ error: 'Image upload failed. Bike registration reverted.' }, { status: 500 });
     }
 
@@ -189,9 +277,9 @@ export async function DELETE(req: NextRequest) {
     }
 
     // Attempt to delete photo from storage if stored in Cloud Storage
-    if (bike.storagePath && adminStorage) {
+    const bucket = getAdminStorageBucket();
+    if (bike.storagePath && bucket) {
       try {
-        const bucket = adminStorage.bucket();
         await bucket.file(bike.storagePath).delete({ ignoreNotFound: true });
       } catch (err) {
         console.warn('Storage cleanup warning on bike deletion:', err);

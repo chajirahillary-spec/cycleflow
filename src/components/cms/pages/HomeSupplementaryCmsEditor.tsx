@@ -16,14 +16,18 @@ import {
   BarChart3,
   ChevronDown,
   ChevronUp,
+  Image as ImageIcon,
 } from 'lucide-react';
 import {
   EgertonHomePageContent,
+  GalleryMediaItem,
+  HeroContrastMode,
   HeroSlideItem,
   SignatureRouteItem,
   EthosPillarItem,
   GalleryItem,
 } from '@/lib/cms/types';
+import GalleryPickerModal from '@/components/cms/gallery/GalleryPickerModal';
 
 interface HomeSupplementaryCmsEditorProps {
   homeData: EgertonHomePageContent;
@@ -35,20 +39,31 @@ interface HomeSupplementaryCmsEditorProps {
   ) => Promise<void>;
   uploadingKey: string | null;
   uploadProgress: Record<string, number>;
+  galleryItems?: GalleryMediaItem[];
+  orgId?: string;
 }
+
+type HomePickerTarget =
+  | { kind: 'slide'; idx: number }
+  | { kind: 'route'; idx: number }
+  | { kind: 'gallery'; idx: number }
+  | null;
 
 export default function HomeSupplementaryCmsEditor({
   homeData,
   setHomeData,
   handleImageFileUpload,
   uploadingKey,
+  galleryItems,
+  orgId,
 }: HomeSupplementaryCmsEditorProps) {
   const [expandedRouteIdx, setExpandedRouteIdx] = useState<number | null>(null);
+  const [pickerTarget, setPickerTarget] = useState<HomePickerTarget>(null);
 
   const heroSlides = homeData.heroSlides || [];
   const routesItems = homeData.routesItems || [];
   const ethosPillars = homeData.ethosPillars || [];
-  const galleryItems = homeData.galleryItems || [];
+  const galleryItemsList = homeData.galleryItems || [];
 
   // Hero Slides Helpers
   const updateSlide = (idx: number, updater: (s: HeroSlideItem) => HeroSlideItem) => {
@@ -63,9 +78,10 @@ export default function HomeSupplementaryCmsEditor({
       id: `slide-${Date.now().toString().slice(-4)}`,
       title: 'New Highland Panorama',
       subtitle: 'Njoro Campus & Escarpment Trails',
-      image:
-        'https://images.unsplash.com/photo-1541625602330-2277a4c46182?auto=format&fit=crop&w=1400&q=85',
+      image: '',
       alt: 'Egerton cycling panorama',
+      focalPoint: 'center center',
+      contrastMode: 'auto',
     };
     setHomeData((prev) => ({
       ...prev,
@@ -109,8 +125,7 @@ export default function HomeSupplementaryCmsEditor({
       elevation: '+220 m',
       surface: '50% Tarmac / 50% Gravel',
       description: 'Describe the terrain, highlights, and ideal rider experience for this route.',
-      image:
-        'https://images.unsplash.com/photo-1517649763962-0c623066013b?auto=format&fit=crop&w=1200&q=85',
+      image: '',
     };
     setHomeData((prev) => ({
       ...prev,
@@ -167,8 +182,7 @@ export default function HomeSupplementaryCmsEditor({
       id: `gal-${Date.now().toString().slice(-4)}`,
       title: 'Highland Peloton Frame',
       category: 'Expeditions',
-      image:
-        'https://images.unsplash.com/photo-1541625602330-2277a4c46182?auto=format&fit=crop&w=1200&q=85',
+      image: '',
       span: 'standard',
     };
     setHomeData((prev) => ({
@@ -306,14 +320,22 @@ export default function HomeSupplementaryCmsEditor({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <input
                   type="text"
                   value={slide.image}
                   onChange={(e) => updateSlide(idx, (s) => ({ ...s, image: e.target.value }))}
-                  placeholder="https://..."
-                  className="flex-1 min-w-0 px-3 py-1.5 rounded-lg bg-white border border-[#E2E5E2] text-xs font-mono text-[#17201D]"
+                  placeholder="https://firebasestorage.googleapis.com/..."
+                  className="flex-1 min-w-[180px] px-3 py-1.5 rounded-lg bg-white border border-[#E2E5E2] text-xs font-mono text-[#17201D]"
                 />
+                <button
+                  type="button"
+                  onClick={() => setPickerTarget({ kind: 'slide', idx })}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-[#087F5B]/30 hover:bg-[#EAF7F2] text-[#087F5B] text-xs font-semibold cursor-pointer shrink-0"
+                >
+                  <ImageIcon className="w-3.5 h-3.5" />
+                  <span>Gallery</span>
+                </button>
                 <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#EAF7F2] hover:bg-[#D5EFE6] text-[#087F5B] text-xs font-semibold cursor-pointer shrink-0">
                   {uploadingKey === `home-slide-${idx}` ? (
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -327,6 +349,7 @@ export default function HomeSupplementaryCmsEditor({
                     className="hidden"
                     onChange={(e) => {
                       const file = e.target.files?.[0];
+                      e.target.value = '';
                       if (file) {
                         handleImageFileUpload(file, `home-slide-${idx}`, (url) =>
                           updateSlide(idx, (s) => ({ ...s, image: url }))
@@ -335,6 +358,46 @@ export default function HomeSupplementaryCmsEditor({
                     }}
                   />
                 </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                <div className="space-y-1">
+                  <label className="text-[10px] font-semibold uppercase tracking-wider text-[#68736F]">
+                    Focal Point
+                  </label>
+                  <select
+                    value={slide.focalPoint || 'center center'}
+                    onChange={(e) =>
+                      updateSlide(idx, (s) => ({ ...s, focalPoint: e.target.value }))
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#E2E5E2] text-xs text-[#17201D]"
+                  >
+                    <option value="center center">Center</option>
+                    <option value="center top">Top Center</option>
+                    <option value="center bottom">Bottom Center</option>
+                    <option value="left center">Left</option>
+                    <option value="right center">Right</option>
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[10px] font-semibold uppercase tracking-wider text-[#68736F]">
+                    Scrim Contrast
+                  </label>
+                  <select
+                    value={slide.contrastMode || 'auto'}
+                    onChange={(e) =>
+                      updateSlide(idx, (s) => ({
+                        ...s,
+                        contrastMode: e.target.value as HeroContrastMode,
+                      }))
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#E2E5E2] text-xs text-[#17201D]"
+                  >
+                    <option value="auto">Auto (Luminance)</option>
+                    <option value="medium">Medium Overlay</option>
+                    <option value="high">High Overlay</option>
+                  </select>
+                </div>
               </div>
             </div>
           ))}
@@ -622,15 +685,24 @@ export default function HomeSupplementaryCmsEditor({
                         <label className="text-[11px] font-semibold text-[#68736F]">
                           Route Image URL or Upload
                         </label>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <input
                             type="text"
                             value={route.image}
                             onChange={(e) =>
                               updateRouteItem(idx, (r) => ({ ...r, image: e.target.value }))
                             }
-                            className="flex-1 min-w-0 px-3 py-1.5 rounded-lg bg-stone-50 border border-[#E2E5E2] text-xs font-mono text-[#17201D]"
+                            placeholder="https://firebasestorage.googleapis.com/..."
+                            className="flex-1 min-w-[140px] px-3 py-1.5 rounded-lg bg-stone-50 border border-[#E2E5E2] text-xs font-mono text-[#17201D]"
                           />
+                          <button
+                            type="button"
+                            onClick={() => setPickerTarget({ kind: 'route', idx })}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-[#087F5B]/30 hover:bg-[#EAF7F2] text-[#087F5B] text-xs font-semibold cursor-pointer shrink-0"
+                          >
+                            <ImageIcon className="w-3.5 h-3.5" />
+                            <span>Gallery</span>
+                          </button>
                           <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#EAF7F2] text-[#087F5B] text-xs font-semibold cursor-pointer shrink-0">
                             <Upload className="w-3.5 h-3.5" />
                             <span>Upload</span>
@@ -640,6 +712,7 @@ export default function HomeSupplementaryCmsEditor({
                               className="hidden"
                               onChange={(e) => {
                                 const file = e.target.files?.[0];
+                                e.target.value = '';
                                 if (file) {
                                   handleImageFileUpload(
                                     file,
@@ -846,7 +919,7 @@ export default function HomeSupplementaryCmsEditor({
 
         {/* Teaser Photos Grid */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-          {galleryItems.map((item, idx) => (
+          {galleryItemsList.map((item, idx) => (
             <div
               key={`home-gal-${idx}`}
               className="border border-[#E2E5E2] rounded-xl p-3.5 bg-stone-50/50 space-y-2.5"
@@ -905,16 +978,24 @@ export default function HomeSupplementaryCmsEditor({
                 </select>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <input
                   type="text"
                   value={item.image}
                   onChange={(e) =>
                     updateGalleryTeaser(idx, (g) => ({ ...g, image: e.target.value }))
                   }
-                  placeholder="https://..."
-                  className="flex-1 min-w-0 px-2.5 py-1 rounded-lg bg-white border border-[#E2E5E2] text-xs font-mono text-[#17201D]"
+                  placeholder="https://firebasestorage.googleapis.com/..."
+                  className="flex-1 min-w-[140px] px-2.5 py-1 rounded-lg bg-white border border-[#E2E5E2] text-xs font-mono text-[#17201D]"
                 />
+                <button
+                  type="button"
+                  onClick={() => setPickerTarget({ kind: 'gallery', idx })}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-[#087F5B]/30 hover:bg-[#EAF7F2] text-[#087F5B] text-xs font-semibold cursor-pointer shrink-0"
+                >
+                  <ImageIcon className="w-3 h-3" />
+                  <span>Gallery</span>
+                </button>
                 <label className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#EAF7F2] text-[#087F5B] text-xs font-semibold cursor-pointer shrink-0">
                   <Upload className="w-3 h-3" />
                   <span>Upload</span>
@@ -993,6 +1074,44 @@ export default function HomeSupplementaryCmsEditor({
           </div>
         </div>
       </div>
+
+      <GalleryPickerModal
+        isOpen={Boolean(pickerTarget)}
+        onClose={() => setPickerTarget(null)}
+        galleryItems={galleryItems}
+        orgId={orgId}
+        requireHeroEligible={pickerTarget?.kind === 'slide'}
+        selectedUrl={
+          pickerTarget?.kind === 'slide'
+            ? heroSlides[pickerTarget.idx]?.image
+            : pickerTarget?.kind === 'route'
+              ? routesItems[pickerTarget.idx]?.image
+              : pickerTarget?.kind === 'gallery'
+                ? galleryItemsList[pickerTarget.idx]?.image
+                : ''
+        }
+        onSelect={(picked) => {
+          if (!pickerTarget) return;
+          if (pickerTarget.kind === 'slide') {
+            updateSlide(pickerTarget.idx, (s) => ({
+              ...s,
+              image: picked.imageUrl,
+              alt: s.alt || picked.altText || picked.title || s.title,
+              focalPoint: s.focalPoint || picked.focalPoint || 'center center',
+              luminance: picked.luminance ?? s.luminance,
+            }));
+          } else if (pickerTarget.kind === 'route') {
+            updateRouteItem(pickerTarget.idx, (r) => ({ ...r, image: picked.imageUrl }));
+          } else if (pickerTarget.kind === 'gallery') {
+            updateGalleryTeaser(pickerTarget.idx, (g) => ({
+              ...g,
+              image: picked.imageUrl,
+              title: g.title || picked.title || 'Highland Peloton Frame',
+            }));
+          }
+          setPickerTarget(null);
+        }}
+      />
     </div>
   );
 }

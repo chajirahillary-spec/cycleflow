@@ -18,6 +18,7 @@ import {
   Sliders,
   Image,
   BookOpen,
+  Edit3,
 } from 'lucide-react';
 import {
   getWebsiteActivationClient,
@@ -154,6 +155,15 @@ export default function AdminWebsiteManagementPage() {
               >
                 <Sliders className="w-4 h-4" />
                 <span>Open CMS Dashboard</span>
+              </Link>
+              <Link
+                href="/egerton?preview=true&visualEdit=true"
+                target="_blank"
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white border border-[#087F5B]/30 hover:bg-[#EAF7F2] text-[#087F5B] text-xs font-semibold uppercase tracking-wider shadow-xs transition-colors"
+              >
+                <Edit3 className="w-4 h-4 text-[#087F5B]" />
+                <span>Visual Edit Website</span>
+                <ExternalLink className="w-3.5 h-3.5 text-[#087F5B]/60" />
               </Link>
               <Link
                 href="/egerton?preview=true"

@@ -27,35 +27,39 @@ export const DEFAULT_HOME_CONTENT: EgertonHomePageContent = {
   heroSlides: [
     {
       id: 'slide-1',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuABh1N3yXS3rCQmcTVy0PHeg9PdfDDf05jPfKBck6pzaMpgv-406eA64MaB502b4UBxEG8YXS9yvzxYhOesZdZifxK3_cjMUmBQNnKKiUyHtdtXaMvszSO2zxjK9nqby5nyEYV0C8ZJki9wInLFYSK7lQjPOdg9Ou9LAnjAFvmVYx6eJN1vaG554_6NmDpyIZRwss9mjE0jE2ezFBs9jGujYwZvRYCzrmxVgBSPmXsAnI5fVUzIDms',
+      image: '',
       alt: 'Kenyan university students cycling together on outdoor gravel trail near Egerton University campus in Njoro',
       title: 'Highland Gravel Trails',
       subtitle: 'Mau Forest Border & Escarpment Explorations',
+      focalPoint: 'center center',
+      contrastMode: 'auto',
     },
     {
       id: 'slide-2',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuCFzcsOV-u20cMPMuvsWLMQAZ_v0nXVmmga2wVhU-FdyM4SscNb0pBHLpg_iRrk4pW1bCMPPraU7xetRsIgKp8arM3u3AG5kfFN6WYqwZ44c0mZIpPw-o7mGAQ_p-yOWixHPtjswLYIz_wWzeOLinYe10wMb_DSspqK2cS5e_gzX-95X7rYPrDTt0qPz5JP2Da2s5IRHyJ0Swh0yu8EyBsrON1TmyAzabYS0fYyQIzwvBfAIh2HgBM',
+      image: '',
       alt: 'Student cyclists pausing under leafy acacia trees beside university agricultural research fields in Nakuru',
       title: 'Green Campus Commuting',
       subtitle: 'Fast, Zero-Emission Mobility Across Faculty Halls',
+      focalPoint: 'center center',
+      contrastMode: 'auto',
     },
     {
       id: 'slide-3',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuDEaaQmvS1pAWj6RDXhJL9C-bJXNtMSUmygAQ2YRZvle1OZ6rFPXIRxxz6VE9cr7JqoOqd3yznnniWmZWo6oK5eUzFjAz_YUl9Mgoiue2-V_ZcslbqY6asUO2wR9G6HTRBs0sD5pCiIppZW8aCPiMCOF5mHh5pzsvNZyUaLnsAahp00JFsKtPDver0wDshhmRZRMD0wlHxyNeBw4d_eNg2toGuK9fBirfmmePj1_4ZiBCkIiF7rK_A',
+      image: '',
       alt: 'Riders rolling down red earth escarpment path overlooking scenic Nakuru valley',
       title: 'Weekend Group Rides',
       subtitle: 'Paced Group Pelotons for Beginners to Endurance Grinders',
+      focalPoint: 'center center',
+      contrastMode: 'auto',
     },
     {
       id: 'slide-4',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuB6Al4949WF2CeCRzo8s0ehVgMXeNVD2qm_A2irhCEfU3Hgsb1uEJqvrORbgkd84LXkgSETsMt3B9-modqcohpUYkjXvy6-oC8RoUTFvwK88P4-TEMwhssyUfejTo9R8Rmhy69qfpAnLLkk-qsbiOj9dNNOEMvBZZyvR3edMgql4vhpVVvSHRtfWLwQkuuNFIfGkIHWmwuIYCG1kfJIrmPi4drFOuDe4FsYViQMcI3OsQPu5v3T6s8',
+      image: '',
       alt: 'Students smiling on bikes lined up outside historical Lord Egerton Castle avenue',
       title: 'Historical Heritage Routes',
       subtitle: 'Saturday Leisure Cruises to Lord Egerton Castle Grounds',
+      focalPoint: 'center center',
+      contrastMode: 'auto',
     },
   ],
   liveStats: {
@@ -77,8 +81,7 @@ export const DEFAULT_HOME_CONTENT: EgertonHomePageContent = {
       type: 'Mountain / Trail',
       hourlyRate: 'KES 60/hr',
       dailyRate: 'KES 300/day',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuDEaaQmvS1pAWj6RDXhJL9C-bJXNtMSUmygAQ2YRZvle1OZ6rFPXIRxxz6VE9cr7JqoOqd3yznnniWmZWo6oK5eUzFjAz_YUl9Mgoiue2-V_ZcslbqY6asUO2wR9G6HTRBs0sD5pCiIppZW8aCPiMCOF5mHh5pzsvNZyUaLnsAahp00JFsKtPDver0wDshhmRZRMD0wlHxyNeBw4d_eNg2toGuK9fBirfmmePj1_4ZiBCkIiF7rK_A',
+      image: '',
       features: ['29" Knobby Trail Tyres', 'Front Hydraulic Shock', '1x10 Shimano Deore Gearing', 'Puncture Sealant Tube'],
       description: 'Built for volcanic dirt tracks, Mau Forest climbs, and rugged trails surrounding Njoro.',
       terrainBadge: 'Gravel & Dirt',
@@ -89,8 +92,7 @@ export const DEFAULT_HOME_CONTENT: EgertonHomePageContent = {
       type: 'City / Commuter',
       hourlyRate: 'KES 40/hr',
       dailyRate: 'KES 200/day',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuCFzcsOV-u20cMPMuvsWLMQAZ_v0nXVmmga2wVhU-FdyM4SscNb0pBHLpg_iRrk4pW1bCMPPraU7xetRsIgKp8arM3u3AG5kfFN6WYqwZ44c0mZIpPw-o7mGAQ_p-yOWixHPtjswLYIz_wWzeOLinYe10wMb_DSspqK2cS5e_gzX-95X7rYPrDTt0qPz5JP2Da2s5IRHyJ0Swh0yu8EyBsrON1TmyAzabYS0fYyQIzwvBfAIh2HgBM',
+      image: '',
       features: ['Upright Comfort Posture', 'Front Cargo Basket', 'Smooth Pavement Slick Tyres', 'Integrated Dynamo Bell'],
       description: 'Effortless commuting between lecture halls, ARC Hotel, science complex, and student hostels.',
       terrainBadge: 'Tarmac & Paved',
@@ -101,8 +103,7 @@ export const DEFAULT_HOME_CONTENT: EgertonHomePageContent = {
       type: 'Gravel / Adventure',
       hourlyRate: 'KES 80/hr',
       dailyRate: 'KES 400/day',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuABh1N3yXS3rCQmcTVy0PHeg9PdfDDf05jPfKBck6pzaMpgv-406eA64MaB502b4UBxEG8YXS9yvzxYhOesZdZifxK3_cjMUmBQNnKKiUyHtdtXaMvszSO2zxjK9nqby5nyEYV0C8ZJki9wInLFYSK7lQjPOdg9Ou9LAnjAFvmVYx6eJN1vaG554_6NmDpyIZRwss9mjE0jE2ezFBs9jGujYwZvRYCzrmxVgBSPmXsAnI5fVUzIDms',
+      image: '',
       features: ['Flared Drop Handlebars', '40mm Tubeless Tyres', 'Dual Disc Brakes', 'Frame Bag Mounts'],
       description: 'High-speed gravel machine engineered for weekend century rides, Lake Nakuru loops, and long distances.',
       terrainBadge: 'Mixed Endurance',
@@ -135,8 +136,7 @@ export const DEFAULT_HOME_CONTENT: EgertonHomePageContent = {
       distance: '18 KM',
       elevation: '+95m Rolling',
       surface: '85% Smooth Tarmac / 15% Lawn Trail',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuB6Al4949WF2CeCRzo8s0ehVgMXeNVD2qm_A2irhCEfU3Hgsb1uEJqvrORbgkd84LXkgSETsMt3B9-modqcohpUYkjXvy6-oC8RoUTFvwK88P4-TEMwhssyUfejTo9R8Rmhy69qfpAnLLkk-qsbiOj9dNNOEMvBZZyvR3edMgql4vhpVVvSHRtfWLwQkuuNFIfGkIHWmwuIYCG1kfJIrmPi4drFOuDe4FsYViQMcI3OsQPu5v3T6s8',
+      image: '',
       description:
         'A relaxed historical ride through agricultural research orchards straight to the famous Lord Egerton Castle grounds.',
     },
@@ -147,8 +147,7 @@ export const DEFAULT_HOME_CONTENT: EgertonHomePageContent = {
       distance: '38 KM',
       elevation: '+480m Climb',
       surface: '65% Gravel / 35% Red Clay',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuDEaaQmvS1pAWj6RDXhJL9C-bJXNtMSUmygAQ2YRZvle1OZ6rFPXIRxxz6VE9cr7JqoOqd3yznnniWmZWo6oK5eUzFjAz_YUl9Mgoiue2-V_ZcslbqY6asUO2wR9G6HTRBs0sD5pCiIppZW8aCPiMCOF5mHh5pzsvNZyUaLnsAahp00JFsKtPDver0wDshhmRZRMD0wlHxyNeBw4d_eNg2toGuK9fBirfmmePj1_4ZiBCkIiF7rK_A',
+      image: '',
       description:
         'Winding montane forest borders offering panoramic views over the Great Rift Valley drop. Fast technical gravel descent.',
     },
@@ -159,8 +158,7 @@ export const DEFAULT_HOME_CONTENT: EgertonHomePageContent = {
       distance: '55 KM',
       elevation: '+890m Extreme',
       surface: '50% Broken Asphalt / 50% Volcanic Rock',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuABh1N3yXS3rCQmcTVy0PHeg9PdfDDf05jPfKBck6pzaMpgv-406eA64MaB502b4UBxEG8YXS9yvzxYhOesZdZifxK3_cjMUmBQNnKKiUyHtdtXaMvszSO2zxjK9nqby5nyEYV0C8ZJki9wInLFYSK7lQjPOdg9Ou9LAnjAFvmVYx6eJN1vaG554_6NmDpyIZRwss9mjE0jE2ezFBs9jGujYwZvRYCzrmxVgBSPmXsAnI5fVUzIDms',
+      image: '',
       description:
         'Full-day challenge tackling switchbacks to the volcanic caldera rim, backed by support sweep vans and certified ride marshals.',
     },
@@ -199,32 +197,28 @@ export const DEFAULT_HOME_CONTENT: EgertonHomePageContent = {
   galleryItems: [
     {
       id: 'gal-1',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuDEaaQmvS1pAWj6RDXhJL9C-bJXNtMSUmygAQ2YRZvle1OZ6rFPXIRxxz6VE9cr7JqoOqd3yznnniWmZWo6oK5eUzFjAz_YUl9Mgoiue2-V_ZcslbqY6asUO2wR9G6HTRBs0sD5pCiIppZW8aCPiMCOF5mHh5pzsvNZyUaLnsAahp00JFsKtPDver0wDshhmRZRMD0wlHxyNeBw4d_eNg2toGuK9fBirfmmePj1_4ZiBCkIiF7rK_A',
+      image: '',
       title: 'Mau Ridge Escarpment Climb',
       category: 'Expedition',
       span: 'md:col-span-2',
     },
     {
       id: 'gal-2',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuB6Al4949WF2CeCRzo8s0ehVgMXeNVD2qm_A2irhCEfU3Hgsb1uEJqvrORbgkd84LXkgSETsMt3B9-modqcohpUYkjXvy6-oC8RoUTFvwK88P4-TEMwhssyUfejTo9R8Rmhy69qfpAnLLkk-qsbiOj9dNNOEMvBZZyvR3edMgql4vhpVVvSHRtfWLwQkuuNFIfGkIHWmwuIYCG1kfJIrmPi4drFOuDe4FsYViQMcI3OsQPu5v3T6s8',
+      image: '',
       title: 'Lord Egerton Castle Avenue',
       category: 'Heritage Cruise',
       span: 'md:col-span-1',
     },
     {
       id: 'gal-3',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuCFzcsOV-u20cMPMuvsWLMQAZ_v0nXVmmga2wVhU-FdyM4SscNb0pBHLpg_iRrk4pW1bCMPPraU7xetRsIgKp8arM3u3AG5kfFN6WYqwZ44c0mZIpPw-o7mGAQ_p-yOWixHPtjswLYIz_wWzeOLinYe10wMb_DSspqK2cS5e_gzX-95X7rYPrDTt0qPz5JP2Da2s5IRHyJ0Swh0yu8EyBsrON1TmyAzabYS0fYyQIzwvBfAIh2HgBM',
+      image: '',
       title: 'Agricultural Fields Pitstop',
       category: 'Campus Commute',
       span: 'md:col-span-1',
     },
     {
       id: 'gal-4',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuABh1N3yXS3rCQmcTVy0PHeg9PdfDDf05jPfKBck6pzaMpgv-406eA64MaB502b4UBxEG8YXS9yvzxYhOesZdZifxK3_cjMUmBQNnKKiUyHtdtXaMvszSO2zxjK9nqby5nyEYV0C8ZJki9wInLFYSK7lQjPOdg9Ou9LAnjAFvmVYx6eJN1vaG554_6NmDpyIZRwss9mjE0jE2ezFBs9jGujYwZvRYCzrmxVgBSPmXsAnI5fVUzIDms',
+      image: '',
       title: 'Dawn Rollout at Student Pavillion',
       category: 'Morning Peloton',
       span: 'md:col-span-2',
@@ -265,8 +259,7 @@ export const DEFAULT_ABOUT_CONTENT: EgertonAboutPageContent = {
   heroHeadline: 'Pedaling Freedom & Community in Njoro.',
   heroSubtitle:
     'Born from dusty agricultural tracks and the fresh highland air of Egerton University, we are on a mission to build a healthier, connected, and environmentally conscious student body.',
-  heroBackgroundImage:
-    'https://lh3.googleusercontent.com/aida-public/AB6AXuCFzcsOV-u20cMPMuvsWLMQAZ_v0nXVmmga2wVhU-FdyM4SscNb0pBHLpg_iRrk4pW1bCMPPraU7xetRsIgKp8arM3u3AG5kfFN6WYqwZ44c0mZIpPw-o7mGAQ_p-yOWixHPtjswLYIz_wWzeOLinYe10wMb_DSspqK2cS5e_gzX-95X7rYPrDTt0qPz5JP2Da2s5IRHyJ0Swh0yu8EyBsrON1TmyAzabYS0fYyQIzwvBfAIh2HgBM',
+  heroBackgroundImage: '',
   heroStats: {
     stat1: 'Njoro • Mau Escarpment • Lake Nakuru',
     stat2: '180+ Active Student Cruisers',
@@ -282,8 +275,7 @@ export const DEFAULT_ABOUT_CONTENT: EgertonAboutPageContent = {
     'Today, Egerton Campus Cruisers is chartered as the university’s vanguard outdoor club. We treat the bicycle not as mere hardware, but as an instrument of egalitarian self-discovery, ecological vigilance, and radical friendship that breaks through faculty silos and semester fatigue.',
   originParagraph3:
     'With university administrative support and our modern digital fleet management powered by Swift Pedals, any registered student can check out an adventure-ready bicycle within seconds using their student ID or phone.',
-  originImage:
-    'https://lh3.googleusercontent.com/aida-public/AB6AXuB6Al4949WF2CeCRzo8s0ehVgMXeNVD2qm_A2irhCEfU3Hgsb1uEJqvrORbgkd84LXkgSETsMt3B9-modqcohpUYkjXvy6-oC8RoUTFvwK88P4-TEMwhssyUfejTo9R8Rmhy69qfpAnLLkk-qsbiOj9dNNOEMvBZZyvR3edMgql4vhpVVvSHRtfWLwQkuuNFIfGkIHWmwuIYCG1kfJIrmPi4drFOuDe4FsYViQMcI3OsQPu5v3T6s8',
+  originImage: '',
   pillarsHeading: 'The Four Club Pillars',
   pillarsDescription: 'The core values that steer every rollout, workshop, and trail expedition.',
   pillars: [
@@ -322,8 +314,7 @@ export const DEFAULT_ABOUT_CONTENT: EgertonAboutPageContent = {
       course: "BSc. Agricultural Engineering ('25)",
       desc: 'Avid long-distance gravel grinder with over 4,500km of Rift Valley trail scouting. Coordinates club logistics and university liaison relations.',
       focus: 'Endurance & Route Telemetry',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuCRoXv7DM2mLtuFG2LuThAcqaMwcI0O2iDID59KsQ9SNOoH9WaeNYPTnl8AvlaTqGa8sxF4sCL0EOEU_CvtfAbPIXyotRKyvfa2uKPEvMn7mfp2s19KiID4rbJGBT9FHBvyQoiPgDtHv1o0BPP1NTgHkSBoH2TmswWMxpsSK47Su9_0Z9xFlj-N-mMj8Jc-gq6Yv4_F_yCKh1ytsMk6huViUYJx_dndD7e_MMZToWsCYSoDJMHFpC0',
+      image: '',
       badgeColor: 'bg-primary',
     },
     {
@@ -333,8 +324,7 @@ export const DEFAULT_ABOUT_CONTENT: EgertonAboutPageContent = {
       course: "BSc. Environmental Science ('26)",
       desc: 'Certified St. John Ambulance first responder. Oversees ride marshals, roadside triage, and leads the ShePace women’s riding clinic series.',
       focus: 'Ride Safety & Inclusivity',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuCbjdrp6Ik8rEG_N9upi-FExG349Ax2P_uqLIcxUbf-RB1R5pCqxFJePRu4Uqu978PQxQOD-bhilbVJXJv97Xn6b5yZq-xNz4OFuVL3JxEE-C-Z1InZMl5zNdNOoRVcH-nGPbcTnOwgKz2YLIJUKG-Why4CD_b5O9nK9-d5RwPBmFiRxeXptLdSSFO1_x9Io6uVIXNu9jU-52mClDxqHmDgo0hSnVmI8cz39o5QT_7F1nfOR4x3Vbs',
+      image: '',
       badgeColor: 'bg-secondary',
     },
     {
@@ -344,8 +334,7 @@ export const DEFAULT_ABOUT_CONTENT: EgertonAboutPageContent = {
       course: "BSc. Mechanical Engineering ('25)",
       desc: 'The resident drivetrain wizard. Runs weekly tune-up clinics at the Student Center and ensures zero cruisers are sidelined by gear or brake failure.',
       focus: 'Mechanical Autonomy',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuCbYLNPcRf-2X4c3PzpY-5lBXs5-6rJIgpMHTLNWl_oqNfTUlDqhgwihysHu5s8wYRpp0cSh5s2OAnzPAfZvQ3Y04fwO69BS3YzwqQavsDRigDCl2WXRqs1RaCBDLLlbuSJzJJ3euegW4govD8YUdTGhlaM6CxDUJZSGXTQvLQ2UnKqGlY0ZtRcKxew0qfUbpvF-PhlYP_RgHk9NljSXTpV4-ROJ5k1PJdWANDfgm4FDWHllKbcZlo',
+      image: '',
       badgeColor: 'bg-tertiary',
     },
     {
@@ -355,8 +344,7 @@ export const DEFAULT_ABOUT_CONTENT: EgertonAboutPageContent = {
       course: "BSc. Geography & GIS ('26)",
       desc: 'Maps and grades all gravel routes using satellite elevation data. Spearheads community goodwill talks with local chiefs and smallholders along routes.',
       focus: 'Cartography & Relations',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuAGTkP0xhGimduWVxTb1GV4rMzRkTPXt-Wh81kfWD-QBx3WUeA9nRpQLFfHzGS0lYqNGjBeUo56UGcGYdQHOXrWiI6tBE4jO6ibHMdJha2AUKaJBGkWc8DMU_5RPQZAmT4IIgcioUPuvbdU_FfJtoyvfacdCLkJIzJ6aCT6b6x0ZJ7C3ewEsAQDvYT7bSgs4S7_4E-vTKBnsibUINEs5jESFf2YSYGLbcnZ2x2P8yqZHEykmdg8OV4',
+      image: '',
       badgeColor: 'bg-[#20231F]',
     },
   ],
@@ -395,8 +383,7 @@ export const DEFAULT_RIDES_CONTENT: EgertonRidesPageContent = {
   heroHeadline: 'Trails, Ridges & Horizons.',
   heroDescription:
     'From gentle tarmac campus loops to thrilling gravel descents in Nakuru County — discover the untamed adventures waiting for your wheels.',
-  heroBackgroundImage:
-    'https://lh3.googleusercontent.com/aida-public/AB6AXuABh1N3yXS3rCQmcTVy0PHeg9PdfDDf05jPfKBck6pzaMpgv-406eA64MaB502b4UBxEG8YXS9yvzxYhOesZdZifxK3_cjMUmBQNnKKiUyHtdtXaMvszSO2zxjK9nqby5nyEYV0C8ZJki9wInLFYSK7lQjPOdg9Ou9LAnjAFvmVYx6eJN1vaG554_6NmDpyIZRwss9mjE0jE2ezFBs9jGujYwZvRYCzrmxVgBSPmXsAnI5fVUzIDms',
+  heroBackgroundImage: '',
   statusBadge: 'Dry Trails • Optimal Pacing',
   fieldStatusLabel: 'Live Field Status',
   weekendRidersCount: '42 Riders Registered',
@@ -424,8 +411,7 @@ export const DEFAULT_RIDES_CONTENT: EgertonRidesPageContent = {
       ],
       kit: ['Mountain Bike', 'Helmet', '2L Hydration', 'Spare Tube'],
       schedule: 'Saturday • 06:30 Rollout',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuDEaaQmvS1pAWj6RDXhJL9C-bJXNtMSUmygAQ2YRZvle1OZ6rFPXIRxxz6VE9cr7JqoOqd3yznnniWmZWo6oK5eUzFjAz_YUl9Mgoiue2-V_ZcslbqY6asUO2wR9G6HTRBs0sD5pCiIppZW8aCPiMCOF5mHh5pzsvNZyUaLnsAahp00JFsKtPDver0wDshhmRZRMD0wlHxyNeBw4d_eNg2toGuK9fBirfmmePj1_4ZiBCkIiF7rK_A',
+      image: '',
       alt: 'Group of student cyclists traversing a lush red-earth dirt ridge road flanked by green indigenous Mau Forest trees in Nakuru.',
       logistics: [
         'Rollout: 06:30 AM from Pavilion Car Park',
@@ -453,8 +439,7 @@ export const DEFAULT_RIDES_CONTENT: EgertonRidesPageContent = {
       ],
       kit: ['Any Bicycle', 'Helmet', 'Student ID', 'Snack Pack'],
       schedule: 'Sunday • 09:00 Rollout',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuB6Al4949WF2CeCRzo8s0ehVgMXeNVD2qm_A2irhCEfU3Hgsb1uEJqvrORbgkd84LXkgSETsMt3B9-modqcohpUYkjXvy6-oC8RoUTFvwK88P4-TEMwhssyUfejTo9R8Rmhy69qfpAnLLkk-qsbiOj9dNNOEMvBZZyvR3edMgql4vhpVVvSHRtfWLwQkuuNFIfGkIHWmwuIYCG1kfJIrmPi4drFOuDe4FsYViQMcI3OsQPu5v3T6s8',
+      image: '',
       alt: 'Young Kenyan university students riding upright commuter and retro bikes along an ancient cypress-lined avenue leading toward Lord Egerton Castle in Njoro.',
       logistics: [
         'Rollout: 09:00 AM from Main Gate Student Arch',
@@ -482,8 +467,7 @@ export const DEFAULT_RIDES_CONTENT: EgertonRidesPageContent = {
       ],
       kit: ['Trail Mountain Bike', 'Full Protective Gear', 'Hydration Pack', 'Tubeless Kit'],
       schedule: '1st Saturday of Month • 05:45 Rollout',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuABh1N3yXS3rCQmcTVy0PHeg9PdfDDf05jPfKBck6pzaMpgv-406eA64MaB502b4UBxEG8YXS9yvzxYhOesZdZifxK3_cjMUmBQNnKKiUyHtdtXaMvszSO2zxjK9nqby5nyEYV0C8ZJki9wInLFYSK7lQjPOdg9Ou9LAnjAFvmVYx6eJN1vaG554_6NmDpyIZRwss9mjE0jE2ezFBs9jGujYwZvRYCzrmxVgBSPmXsAnI5fVUzIDms',
+      image: '',
       alt: 'Rugged highland landscape showing volcanic ridge rocks with student mountain biker cresting a steep trail overlooking the Great Rift Valley.',
       logistics: [
         'Rollout: 05:45 AM from Kilimo Hall',
@@ -507,8 +491,7 @@ export const DEFAULT_EVENTS_CONTENT: EgertonEventsPageContent = {
   heroHeadline: 'Activities, Rides & Gatherings.',
   heroDescription:
     'From weekly social twilight spins across university pastures to full-day escarpment expeditions — explore what is on the club calendar and RSVP your wheels.',
-  heroBackgroundImage:
-    'https://lh3.googleusercontent.com/aida-public/AB6AXuABh1N3yXS3rCQmcTVy0PHeg9PdfDDf05jPfKBck6pzaMpgv-406eA64MaB502b4UBxEG8YXS9yvzxYhOesZdZifxK3_cjMUmBQNnKKiUyHtdtXaMvszSO2zxjK9nqby5nyEYV0C8ZJki9wInLFYSK7lQjPOdg9Ou9LAnjAFvmVYx6eJN1vaG554_6NmDpyIZRwss9mjE0jE2ezFBs9jGujYwZvRYCzrmxVgBSPmXsAnI5fVUzIDms',
+  heroBackgroundImage: '',
   nextRideStatus: 'Next Ride In: 2 Days',
   nextRideDate: 'Saturday • 06:30 AM',
   registeredCount: '34 Cruisers Confirmed',
@@ -520,8 +503,7 @@ export const DEFAULT_EVENTS_CONTENT: EgertonEventsPageContent = {
   marqueeElevation: '+420m Climb',
   marqueeDescription:
     'Our biggest campus cycling celebration of the academic year. Featuring multi-faculty sprint relays, a novice friendly historical castle cruise, slow-bike balancing contests, live DJ sets, outdoor barbecue, and free mechanical tune-ups for all student bikes.',
-  marqueeImage:
-    'https://lh3.googleusercontent.com/aida-public/AB6AXuDEaaQmvS1pAWj6RDXhJL9C-bJXNtMSUmygAQ2YRZvle1OZ6rFPXIRxxz6VE9cr7JqoOqd3yznnniWmZWo6oK5eUzFjAz_YUl9Mgoiue2-V_ZcslbqY6asUO2wR9G6HTRBs0sD5pCiIppZW8aCPiMCOF5mHh5pzsvNZyUaLnsAahp00JFsKtPDver0wDshhmRZRMD0wlHxyNeBw4d_eNg2toGuK9fBirfmmePj1_4ZiBCkIiF7rK_A',
+  marqueeImage: '',
   marqueeActivities: [
     '35 KM Mau Foothills Challenge',
     '15 KM Heritage Leisure Cruise',
@@ -542,8 +524,7 @@ export const DEFAULT_EVENTS_CONTENT: EgertonEventsPageContent = {
       pace: 'Stationary Workshop',
       description:
         'Hands-on practical session led by Lead Mechanic Dennis. Learn tubeless tire plugging, quick-link chain repair, indexing your derailleur, and emergency roadside triage.',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuCbYLNPcRf-2X4c3PzpY-5lBXs5-6rJIgpMHTLNWl_oqNfTUlDqhgwihysHu5s8wYRpp0cSh5s2OAnzPAfZvQ3Y04fwO69BS3YzwqQavsDRigDCl2WXRqs1RaCBDLLlbuSJzJJ3euegW4govD8YUdTGhlaM6CxDUJZSGXTQvLQ2UnKqGlY0ZtRcKxew0qfUbpvF-PhlYP_RgHk9NljSXTpV4-ROJ5k1PJdWANDfgm4FDWHllKbcZlo',
+      image: '',
       logistics: 'Engineering Quad Workshop B • Tools and spare practice tubes provided free',
       spotsLeft: 25,
       badgeBg: 'bg-[#286B4B]/20 border border-[#286B4B]/30',
@@ -561,8 +542,7 @@ export const DEFAULT_EVENTS_CONTENT: EgertonEventsPageContent = {
       pace: '18-22 km/h Moderate',
       description:
         'Rolling climb through indigenous montane forest feeder roads up to the escarpment lookout. Features sweeping valley vistas and an exhilarating gravel descent back to Njoro.',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuABh1N3yXS3rCQmcTVy0PHeg9PdfDDf05jPfKBck6pzaMpgv-406eA64MaB502b4UBxEG8YXS9yvzxYhOesZdZifxK3_cjMUmBQNnKKiUyHtdtXaMvszSO2zxjK9nqby5nyEYV0C8ZJki9wInLFYSK7lQjPOdg9Ou9LAnjAFvmVYx6eJN1vaG554_6NmDpyIZRwss9mjE0jE2ezFBs9jGujYwZvRYCzrmxVgBSPmXsAnI5fVUzIDms',
+      image: '',
       logistics: 'Rollout from Pavilion Car Park • Support van present with electrolyte hydration & spare tubes',
       spotsLeft: 18,
       badgeBg: 'bg-[#F47A20]/20 border border-[#F47A20]/30',
@@ -580,8 +560,7 @@ export const DEFAULT_EVENTS_CONTENT: EgertonEventsPageContent = {
       pace: '14-16 km/h Conversational',
       description:
         'An empowering, welcoming group pedal designed for female cruisers. Led by Safety Captain Wanjiku Mwangi, covering relaxed campus perimeter lanes followed by sunset milk shakes.',
-      image:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuCbjdrp6Ik8rEG_N9upi-FExG349Ax2P_uqLIcxUbf-RB1R5pCqxFJePRu4Uqu978PQxQOD-bhilbVJXJv97Xn6b5yZq-xNz4OFuVL3JxEE-C-Z1InZMl5zNdNOoRVcH-nGPbcTnOwgKz2YLIJUKG-Why4CD_b5O9nK9-d5RwPBmFiRxeXptLdSSFO1_x9Io6uVIXNu9jU-52mClDxqHmDgo0hSnVmI8cz39o5QT_7F1nfOR4x3Vbs',
+      image: '',
       logistics: 'Meet outside Ruwenzori Hall • Club loaner bikes available for novices without wheels',
       spotsLeft: 22,
       badgeBg: 'bg-[#7BAE72]/20 border border-[#7BAE72]/30',
@@ -718,8 +697,7 @@ export const DEFAULT_GALLERY_CONTENT: EgertonGalleryPageContent = {
   heroHeadline: 'Moments Captured Across Rift Valley Trails.',
   heroDescription:
     'A high-definition visual chronicle of student pelotons, escarpment sunrise rides, mechanical masterclasses, and vibrant campus life at Egerton University.',
-  heroCoverImage:
-    'https://lh3.googleusercontent.com/aida-public/AB6AXuABh1N3yXS3rCQmcTVy0PHeg9PdfDDf05jPfKBck6pzaMpgv-406eA64MaB502b4UBxEG8YXS9yvzxYhOesZdZifxK3_cjMUmBQNnKKiUyHtdtXaMvszSO2zxjK9nqby5nyEYV0C8ZJki9wInLFYSK7lQjPOdg9Ou9LAnjAFvmVYx6eJN1vaG554_6NmDpyIZRwss9mjE0jE2ezFBs9jGujYwZvRYCzrmxVgBSPmXsAnI5fVUzIDms',
+  heroCoverImage: '',
   categories: ['All', 'Expeditions', 'Campus Life', 'Heritage', 'Events', 'Workshops', 'Portraits'],
   items: [
     {
@@ -727,8 +705,7 @@ export const DEFAULT_GALLERY_CONTENT: EgertonGalleryPageContent = {
       title: 'Mau Escarpment Rim Run',
       caption: 'A 14-rider peloton ascending the red volcanic trails near the border of the Mau Forest complex at dawn.',
       category: 'Expeditions',
-      imageUrl:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuABh1N3yXS3rCQmcTVy0PHeg9PdfDDf05jPfKBck6pzaMpgv-406eA64MaB502b4UBxEG8YXS9yvzxYhOesZdZifxK3_cjMUmBQNnKKiUyHtdtXaMvszSO2zxjK9nqby5nyEYV0C8ZJki9wInLFYSK7lQjPOdg9Ou9LAnjAFvmVYx6eJN1vaG554_6NmDpyIZRwss9mjE0jE2ezFBs9jGujYwZvRYCzrmxVgBSPmXsAnI5fVUzIDms',
+      imageUrl: '',
       photographer: 'Brian Kipruto',
       location: 'Mau Narok Border Ridge',
       aspectRatio: 'landscape',
@@ -742,8 +719,7 @@ export const DEFAULT_GALLERY_CONTENT: EgertonGalleryPageContent = {
       title: 'Friday Twilight Campus Roll',
       caption: 'Students coasting past the Administration Block under the golden canopy of acacia trees.',
       category: 'Campus Life',
-      imageUrl:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuCFzcsOV-u20cMPMuvsWLMQAZ_v0nXVmmga2wVhU-FdyM4SscNb0pBHLpg_iRrk4pW1bCMPPraU7xetRsIgKp8arM3u3AG5kfFN6WYqwZ44c0mZIpPw-o7mGAQ_p-yOWixHPtjswLYIz_wWzeOLinYe10wMb_DSspqK2cS5e_gzX-95X7rYPrDTt0qPz5JP2Da2s5IRHyJ0Swh0yu8EyBsrON1TmyAzabYS0fYyQIzwvBfAIh2HgBM',
+      imageUrl: '',
       photographer: 'Wanjiku Kamau',
       location: 'Pavilion to Graduation Square',
       aspectRatio: 'square',
@@ -757,8 +733,7 @@ export const DEFAULT_GALLERY_CONTENT: EgertonGalleryPageContent = {
       title: 'Lord Egerton Gate Arrival',
       caption: 'The weekend leisure group stopping at the majestic wrought iron gates of Lord Egerton Castle.',
       category: 'Heritage',
-      imageUrl:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuB6Al4949WF2CeCRzo8s0ehVgMXeNVD2qm_A2irhCEfU3Hgsb1uEJqvrORbgkd84LXkgSETsMt3B9-modqcohpUYkjXvy6-oC8RoUTFvwK88P4-TEMwhssyUfejTo9R8Rmhy69qfpAnLLkk-qsbiOj9dNNOEMvBZZyvR3edMgql4vhpVVvSHRtfWLwQkuuNFIfGkIHWmwuIYCG1kfJIrmPi4drFOuDe4FsYViQMcI3OsQPu5v3T6s8',
+      imageUrl: '',
       photographer: 'Brian Kipruto',
       location: 'Lord Egerton Castle Main Avenue',
       aspectRatio: 'portrait',
@@ -772,8 +747,7 @@ export const DEFAULT_GALLERY_CONTENT: EgertonGalleryPageContent = {
       title: 'Annual Cyclo-Festival Peloton',
       caption: 'Over 60 student and alumni riders streaming down the university entrance boulevard during Cyclo-Fest 2025.',
       category: 'Events',
-      imageUrl:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuDEaaQmvS1pAWj6RDXhJL9C-bJXNtMSUmygAQ2YRZvle1OZ6rFPXIRxxz6VE9cr7JqoOqd3yznnniWmZWo6oK5eUzFjAz_YUl9Mgoiue2-V_ZcslbqY6asUO2wR9G6HTRBs0sD5pCiIppZW8aCPiMCOF5mHh5pzsvNZyUaLnsAahp00JFsKtPDver0wDshhmRZRMD0wlHxyNeBw4d_eNg2toGuK9fBirfmmePj1_4ZiBCkIiF7rK_A',
+      imageUrl: '',
       photographer: 'Kelvin Mwangi',
       location: 'Njoro Gate Loop',
       aspectRatio: 'landscape',
@@ -787,8 +761,7 @@ export const DEFAULT_GALLERY_CONTENT: EgertonGalleryPageContent = {
       title: 'Hydraulic Disc Brake Clinic',
       caption: 'Hands-on mechanical clinic teaching student riders how to bleed Shimano mineral oil brakes safely.',
       category: 'Workshops',
-      imageUrl:
-        'https://images.unsplash.com/photo-1485965120184-e220f721d03e?auto=format&fit=crop&w=1000&q=80',
+      imageUrl: '',
       photographer: 'Mercy Achieng',
       location: 'Cruisers Workshop Hub',
       aspectRatio: 'portrait',
@@ -802,8 +775,7 @@ export const DEFAULT_GALLERY_CONTENT: EgertonGalleryPageContent = {
       title: 'Lead Marshal Ready at Sunrise',
       caption: 'Lead marshal Kevin in high-visibility kit performing tyre pressure checks before the 50km endurance run.',
       category: 'Portraits',
-      imageUrl:
-        'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&w=1000&q=80',
+      imageUrl: '',
       photographer: 'Kelvin Mwangi',
       location: 'Kilimo Hall Forecourt',
       aspectRatio: 'square',
@@ -817,8 +789,7 @@ export const DEFAULT_GALLERY_CONTENT: EgertonGalleryPageContent = {
       title: 'Tatton Farm Agro-Trail Crossing',
       caption: 'Cruising through the rolling maize and dairy fields of Tatton Agricultural Park on gravel hybrids.',
       category: 'Expeditions',
-      imageUrl:
-        'https://images.unsplash.com/photo-1544161515-4ab6ce6db874?auto=format&fit=crop&w=1200&q=80',
+      imageUrl: '',
       photographer: 'Brian Kipruto',
       location: 'Tatton Farm Pastures',
       aspectRatio: 'wide',
@@ -832,8 +803,7 @@ export const DEFAULT_GALLERY_CONTENT: EgertonGalleryPageContent = {
       title: 'Hostel Quad Morning Commute',
       caption: 'Fast, clean, zero-emission student transport from Ruwhi Hall to the Faculty of Science lecture theatres.',
       category: 'Campus Life',
-      imageUrl:
-        'https://images.unsplash.com/photo-1517649763962-0c623266ddc0?auto=format&fit=crop&w=1000&q=80',
+      imageUrl: '',
       photographer: 'Wanjiku Kamau',
       location: 'Ruwhi Hostel Avenue',
       aspectRatio: 'portrait',
@@ -847,8 +817,7 @@ export const DEFAULT_GALLERY_CONTENT: EgertonGalleryPageContent = {
       title: 'Sunset Over Rift Valley Horizon',
       caption: 'Golden hour silhouette of riders catching their breath after the punishing climb up the Njoro viewpoint.',
       category: 'Expeditions',
-      imageUrl:
-        'https://images.unsplash.com/photo-1506744038136-46273834b3fb?auto=format&fit=crop&w=1200&q=80',
+      imageUrl: '',
       photographer: 'Brian Kipruto',
       location: 'Menengai Crest Viewpoint',
       aspectRatio: 'landscape',
@@ -862,8 +831,7 @@ export const DEFAULT_GALLERY_CONTENT: EgertonGalleryPageContent = {
       title: 'Tubeless Tyre Sealing Masterclass',
       caption: 'Demonstrating sealant injection and bead seating techniques for thorn-resistant Rift Valley riding.',
       category: 'Workshops',
-      imageUrl:
-        'https://images.unsplash.com/photo-1511994298241-608e28f14fde?auto=format&fit=crop&w=1000&q=80',
+      imageUrl: '',
       photographer: 'Mercy Achieng',
       location: 'Cruisers Workshop Hub',
       aspectRatio: 'square',
@@ -877,8 +845,7 @@ export const DEFAULT_GALLERY_CONTENT: EgertonGalleryPageContent = {
       title: 'Castle Grounds Leisure Picnic',
       caption: 'Unwinding with fresh passion fruit juice and packed lunches after a brisk 18km spin to the castle.',
       category: 'Heritage',
-      imageUrl:
-        'https://images.unsplash.com/photo-1528605248644-14dd04022da1?auto=format&fit=crop&w=1200&q=80',
+      imageUrl: '',
       photographer: 'Kelvin Mwangi',
       location: 'Lord Egerton Castle Lawns',
       aspectRatio: 'landscape',
@@ -892,8 +859,7 @@ export const DEFAULT_GALLERY_CONTENT: EgertonGalleryPageContent = {
       title: 'Freshers Orientation Ride Kickoff',
       caption: 'Welcoming new first-year students to the club with slow rolls, safety helmets, and mentor pairings.',
       category: 'Events',
-      imageUrl:
-        'https://images.unsplash.com/photo-1471506480208-91b3a4cc78be?auto=format&fit=crop&w=1200&q=80',
+      imageUrl: '',
       photographer: 'Brian Kipruto',
       location: 'Student Union Pavilion',
       aspectRatio: 'landscape',
@@ -921,14 +887,12 @@ export const DEFAULT_BLOG_CONTENT: EgertonBlogPageContent = {
       subtitle: 'A complete 42km reconnaissance guide covering gradient profiles, tyre pressure recommendations, and local refueling stops.',
       excerpt:
         'Perched at 2,200m above sea level, the Njoro-Mau transition offers some of East Africa’s most exhilarating volcanic gravel riding. Here is our field-tested expedition guide.',
-      coverImage:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuABh1N3yXS3rCQmcTVy0PHeg9PdfDDf05jPfKBck6pzaMpgv-406eA64MaB502b4UBxEG8YXS9yvzxYhOesZdZifxK3_cjMUmBQNnKKiUyHtdtXaMvszSO2zxjK9nqby5nyEYV0C8ZJki9wInLFYSK7lQjPOdg9Ou9LAnjAFvmVYx6eJN1vaG554_6NmDpyIZRwss9mjE0jE2ezFBs9jGujYwZvRYCzrmxVgBSPmXsAnI5fVUzIDms',
+      coverImage: '',
       coverImageAlt: 'Kenyan cyclists riding along scenic Mau Forest escarpment trail',
       category: 'Trail Guides',
       authorName: 'Brian Kipruto',
       authorRole: 'Lead Route Scout & Club Secretary',
-      authorAvatar:
-        'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=200&q=80',
+      authorAvatar: '',
       publishDate: 'March 28, 2026',
       readTime: '6 min read',
       isFeatured: true,
@@ -991,14 +955,12 @@ The final 11 kilometers are pure adrenaline. A sweeping, gradual -4% descent wit
       subtitle: 'Everything you need to know about Nakuru County’s premier university cycling festival happening this November.',
       excerpt:
         'From the 60km Rift Valley Enduro to the beginner 15km Campus Joyride, discover the full weekend schedule, timing chips, and hydration logistics.',
-      coverImage:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuDEaaQmvS1pAWj6RDXhJL9C-bJXNtMSUmygAQ2YRZvle1OZ6rFPXIRxxz6VE9cr7JqoOqd3yznnniWmZWo6oK5eUzFjAz_YUl9Mgoiue2-V_ZcslbqY6asUO2wR9G6HTRBs0sD5pCiIppZW8aCPiMCOF5mHh5pzsvNZyUaLnsAahp00JFsKtPDver0wDshhmRZRMD0wlHxyNeBw4d_eNg2toGuK9fBirfmmePj1_4ZiBCkIiF7rK_A',
+      coverImage: '',
       coverImageAlt: 'Large group of cyclists starting race at university gates',
       category: 'Club News',
       authorName: 'Mercy Achieng',
       authorRole: 'Head of Logistics & Equipment',
-      authorAvatar:
-        'https://images.unsplash.com/photo-1573496359142-b8d87734a5a2?auto=format&fit=crop&w=200&q=80',
+      authorAvatar: '',
       publishDate: 'April 2, 2026',
       readTime: '4 min read',
       isFeatured: false,
@@ -1052,14 +1014,12 @@ Student registration is subsidized at **KES 300** and includes an official race 
       subtitle: 'How to prevent red clay build-up, preserve bottom brackets, and ride safely during highland afternoon downpours.',
       excerpt:
         'Njoro’s famous red volcanic soil transforms into peanut butter mud when the highland rains roll in. Here is the mechanic-approved protocol to protect your drivetrain.',
-      coverImage:
-        'https://images.unsplash.com/photo-1485965120184-e220f721d03e?auto=format&fit=crop&w=1200&q=80',
+      coverImage: '',
       coverImageAlt: 'Bike mechanic cleaning and oiling a bicycle chain in workshop',
       category: 'Maintenance',
       authorName: 'Kelvin Mwangi',
       authorRole: 'Chief Mechanic & Fleet Supervisor',
-      authorAvatar:
-        'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&w=200&q=80',
+      authorAvatar: '',
       publishDate: 'March 14, 2026',
       readTime: '5 min read',
       isFeatured: false,
@@ -1107,14 +1067,12 @@ Come by the Cruisers Workshop Hub every Wednesday from 3:00 PM to 6:00 PM if you
       subtitle: 'How Agriculture undergrad Faith Cherono went from wobbling down Library Avenue to pacing our hardest escarpment rides.',
       excerpt:
         '“I thought cycling was only for fitness junkies until I joined a Wednesday Sunset Cruise.” Faith shares her transformative journey in the saddle.',
-      coverImage:
-        'https://lh3.googleusercontent.com/aida-public/AB6AXuB6Al4949WF2CeCRzo8s0ehVgMXeNVD2qm_A2irhCEfU3Hgsb1uEJqvrORbgkd84LXkgSETsMt3B9-modqcohpUYkjXvy6-oC8RoUTFvwK88P4-TEMwhssyUfejTo9R8Rmhy69qfpAnLLkk-qsbiOj9dNNOEMvBZZyvR3edMgql4vhpVVvSHRtfWLwQkuuNFIfGkIHWmwuIYCG1kfJIrmPi4drFOuDe4FsYViQMcI3OsQPu5v3T6s8',
+      coverImage: '',
       coverImageAlt: 'Female student smiling proudly beside her touring bicycle',
       category: 'Rider Stories',
       authorName: 'Faith Cherono',
       authorRole: 'Student Cruiser & 3rd Year B.Sc. Agronomy',
-      authorAvatar:
-        'https://images.unsplash.com/photo-1544005313-94ddf0286df2?auto=format&fit=crop&w=200&q=80',
+      authorAvatar: '',
       publishDate: 'February 20, 2026',
       readTime: '7 min read',
       isFeatured: false,
@@ -1158,15 +1116,11 @@ Crossing the finish line back at Egerton Pavilion with the entire club cheering 
 // ── DEFAULT SETTINGS & SEO CONTENT ───────────────────────────────────────────
 
 export const DEFAULT_SETTINGS_CONTENT: EgertonSettingsContent = {
-  primaryLogoUrl:
-    'https://lh3.googleusercontent.com/aida/AEtjO1WDVwsQ-rlw9VbUQgXEisthrhImm1ebiJD1uuFe0m6d7HREeR7xcI3OG0JBeHLLq7Kw4HU6OLLwwwEt-FmBCT-XAb3gXXPDf_VOYKLLU43B29s7JJIoeCOA4oAjSTVD7W3pnXgnBrcqynjKW3c7-aQR1RuXnMiWQoynOhFLv6kJ_MlTaWY6ZemoMnDVH-vZtSCNUGqjyBqoR3P-EC2JRZYnreuoRx16kaTRKOwTGx0t2yeq4hsj390Z',
-  alternateLogoUrl:
-    'https://lh3.googleusercontent.com/aida/AEtjO1WDVwsQ-rlw9VbUQgXEisthrhImm1ebiJD1uuFe0m6d7HREeR7xcI3OG0JBeHLLq7Kw4HU6OLLwwwEt-FmBCT-XAb3gXXPDf_VOYKLLU43B29s7JJIoeCOA4oAjSTVD7W3pnXgnBrcqynjKW3c7-aQR1RuXnMiWQoynOhFLv6kJ_MlTaWY6ZemoMnDVH-vZtSCNUGqjyBqoR3P-EC2JRZYnreuoRx16kaTRKOwTGx0t2yeq4hsj390Z',
-  mobileLogoUrl:
-    'https://lh3.googleusercontent.com/aida/AEtjO1WDVwsQ-rlw9VbUQgXEisthrhImm1ebiJD1uuFe0m6d7HREeR7xcI3OG0JBeHLLq7Kw4HU6OLLwwwEt-FmBCT-XAb3gXXPDf_VOYKLLU43B29s7JJIoeCOA4oAjSTVD7W3pnXgnBrcqynjKW3c7-aQR1RuXnMiWQoynOhFLv6kJ_MlTaWY6ZemoMnDVH-vZtSCNUGqjyBqoR3P-EC2JRZYnreuoRx16kaTRKOwTGx0t2yeq4hsj390Z',
+  primaryLogoUrl: '',
+  alternateLogoUrl: '',
+  mobileLogoUrl: '',
   faviconUrl: '/favicon.ico',
-  ogImageUrl:
-    'https://lh3.googleusercontent.com/aida-public/AB6AXuABh1N3yXS3rCQmcTVy0PHeg9PdfDDf05jPfKBck6pzaMpgv-406eA64MaB502b4UBxEG8YXS9yvzxYhOesZdZifxK3_cjMUmBQNnKKiUyHtdtXaMvszSO2zxjK9nqby5nyEYV0C8ZJki9wInLFYSK7lQjPOdg9Ou9LAnjAFvmVYx6eJN1vaG554_6NmDpyIZRwss9mjE0jE2ezFBs9jGujYwZvRYCzrmxVgBSPmXsAnI5fVUzIDms',
+  ogImageUrl: '',
   metaTitle: 'Egerton Campus Cruisers | Student Bike Rentals & Trail Expeditions',
   metaDescription:
     'The official student cycling collective at Egerton University Main Campus, Njoro. Student bike rentals, weekend trail rides to Lord Egerton Castle & Tatton Farm, and Rift Valley outdoor culture.',

@@ -20,7 +20,13 @@ import {
   Image as ImageIcon,
   Search,
 } from 'lucide-react';
-import { EgertonRidesPageContent, RideDossierItem } from '@/lib/cms/types';
+import {
+  EgertonRidesPageContent,
+  GalleryMediaItem,
+  HeroContrastMode,
+  RideDossierItem,
+} from '@/lib/cms/types';
+import GalleryPickerModal from '@/components/cms/gallery/GalleryPickerModal';
 
 interface RidesPageCmsEditorProps {
   ridesData: EgertonRidesPageContent;
@@ -32,7 +38,11 @@ interface RidesPageCmsEditorProps {
   ) => Promise<void>;
   uploadingKey: string | null;
   uploadProgress: Record<string, number>;
+  galleryItems?: GalleryMediaItem[];
+  orgId?: string;
 }
+
+type RidesPickerTarget = { kind: 'heroBg' } | { kind: 'ride'; id: string } | null;
 
 export default function RidesPageCmsEditor({
   ridesData,
@@ -40,6 +50,8 @@ export default function RidesPageCmsEditor({
   handleImageFileUpload,
   uploadingKey,
   uploadProgress,
+  galleryItems,
+  orgId,
 }: RidesPageCmsEditorProps) {
   const [expandedRideId, setExpandedRideId] = useState<string | null>(
     ridesData.rides?.[0]?.id || null
@@ -48,6 +60,7 @@ export default function RidesPageCmsEditor({
   const [searchQuery, setSearchQuery] = useState('');
   const [newKitInput, setNewKitInput] = useState<Record<string, string>>({});
   const [newLogisticInput, setNewLogisticInput] = useState<Record<string, string>>({});
+  const [pickerTarget, setPickerTarget] = useState<RidesPickerTarget>(null);
 
   const rides = ridesData.rides || [];
 
@@ -105,8 +118,7 @@ export default function RidesPageCmsEditor({
       ],
       kit: ['24-Speed Trail Cruiser', 'Safety Helmet', 'Hydration Bottle'],
       schedule: 'Saturdays - 07:30 AM from Kilimo Hall',
-      image:
-        'https://images.unsplash.com/photo-1541625602330-2277a4c46182?auto=format&fit=crop&w=1200&q=85',
+      image: '',
       alt: 'Highland cycling route in Njoro',
       logistics: [
         'Assemble at Kilimo Hall Archway 15 minutes before departure.',
@@ -241,10 +253,18 @@ export default function RidesPageCmsEditor({
                   onChange={(e) =>
                     setRidesData((prev) => ({ ...prev, heroBackgroundImage: e.target.value }))
                   }
-                  placeholder="https://images.unsplash.com/..."
+                  placeholder="https://firebasestorage.googleapis.com/..."
                   className="w-full px-3.5 py-2 rounded-xl bg-white border border-[#E2E5E2] text-xs font-mono text-[#17201D] focus:border-[#087F5B] outline-none"
                 />
                 <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPickerTarget({ kind: 'heroBg' })}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-[#087F5B]/30 hover:bg-[#EAF7F2] text-[#087F5B] text-xs font-semibold cursor-pointer transition-colors"
+                  >
+                    <ImageIcon className="w-3.5 h-3.5" />
+                    <span>Choose from Gallery</span>
+                  </button>
                   <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EAF7F2] hover:bg-[#D5EFE6] text-[#087F5B] text-xs font-semibold cursor-pointer transition-colors">
                     {uploadingKey === 'rides-hero-bg' ? (
                       <>
@@ -263,6 +283,7 @@ export default function RidesPageCmsEditor({
                       className="hidden"
                       onChange={(e) => {
                         const file = e.target.files?.[0];
+                        e.target.value = '';
                         if (file) {
                           handleImageFileUpload(file, 'rides-hero-bg', (url) =>
                             setRidesData((prev) => ({ ...prev, heroBackgroundImage: url }))
@@ -271,6 +292,45 @@ export default function RidesPageCmsEditor({
                       }}
                     />
                   </label>
+                </div>
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-semibold uppercase tracking-wider text-[#68736F]">
+                      Hero Focal Point
+                    </label>
+                    <select
+                      value={ridesData.heroFocalPoint || 'center center'}
+                      onChange={(e) =>
+                        setRidesData((prev) => ({ ...prev, heroFocalPoint: e.target.value }))
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#E2E5E2] text-xs text-[#17201D]"
+                    >
+                      <option value="center center">Center</option>
+                      <option value="center top">Top Center</option>
+                      <option value="center bottom">Bottom Center</option>
+                      <option value="left center">Left</option>
+                      <option value="right center">Right</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-semibold uppercase tracking-wider text-[#68736F]">
+                      Scrim Contrast
+                    </label>
+                    <select
+                      value={ridesData.heroContrastMode || 'auto'}
+                      onChange={(e) =>
+                        setRidesData((prev) => ({
+                          ...prev,
+                          heroContrastMode: e.target.value as HeroContrastMode,
+                        }))
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-white border border-[#E2E5E2] text-xs text-[#17201D]"
+                    >
+                      <option value="auto">Auto (Luminance)</option>
+                      <option value="medium">Medium Overlay</option>
+                      <option value="high">High Overlay</option>
+                    </select>
+                  </div>
                 </div>
               </div>
             </div>
@@ -953,16 +1013,24 @@ export default function RidesPageCmsEditor({
                             <label className="text-[11px] font-semibold text-[#68736F]">
                               Image URL or Upload
                             </label>
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
                               <input
                                 type="text"
                                 value={ride.image}
                                 onChange={(e) =>
                                   updateRide(ride.id, (r) => ({ ...r, image: e.target.value }))
                                 }
-                                placeholder="https://..."
-                                className="flex-1 min-w-0 px-3 py-1.5 rounded-lg bg-stone-50 border border-[#E2E5E2] text-xs font-mono text-[#17201D]"
+                                placeholder="https://firebasestorage.googleapis.com/..."
+                                className="flex-1 min-w-[160px] px-3 py-1.5 rounded-lg bg-stone-50 border border-[#E2E5E2] text-xs font-mono text-[#17201D]"
                               />
+                              <button
+                                type="button"
+                                onClick={() => setPickerTarget({ kind: 'ride', id: ride.id })}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-[#087F5B]/30 hover:bg-[#EAF7F2] text-[#087F5B] text-xs font-semibold cursor-pointer shrink-0"
+                              >
+                                <ImageIcon className="w-3.5 h-3.5" />
+                                <span>Gallery</span>
+                              </button>
                               <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EAF7F2] hover:bg-[#D5EFE6] text-[#087F5B] text-xs font-semibold cursor-pointer shrink-0">
                                 {uploadingKey === `ride-img-${ride.id}` ? (
                                   <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -976,6 +1044,7 @@ export default function RidesPageCmsEditor({
                                   className="hidden"
                                   onChange={(e) => {
                                     const file = e.target.files?.[0];
+                                    e.target.value = '';
                                     if (file) {
                                       handleImageFileUpload(file, `ride-img-${ride.id}`, (url) =>
                                         updateRide(ride.id, (r) => ({ ...r, image: url }))
@@ -1078,6 +1147,38 @@ export default function RidesPageCmsEditor({
           </div>
         </div>
       </div>
+
+      <GalleryPickerModal
+        isOpen={Boolean(pickerTarget)}
+        onClose={() => setPickerTarget(null)}
+        galleryItems={galleryItems}
+        orgId={orgId}
+        requireHeroEligible={pickerTarget?.kind === 'heroBg'}
+        selectedUrl={
+          pickerTarget?.kind === 'heroBg'
+            ? ridesData.heroBackgroundImage
+            : pickerTarget?.kind === 'ride'
+              ? rides.find((r) => r.id === pickerTarget.id)?.image
+              : ''
+        }
+        onSelect={(picked) => {
+          if (!pickerTarget) return;
+          if (pickerTarget.kind === 'heroBg') {
+            setRidesData((prev) => ({
+              ...prev,
+              heroBackgroundImage: picked.imageUrl,
+              heroFocalPoint: prev.heroFocalPoint || picked.focalPoint || 'center center',
+            }));
+          } else if (pickerTarget.kind === 'ride') {
+            updateRide(pickerTarget.id, (r) => ({
+              ...r,
+              image: picked.imageUrl,
+              alt: r.alt || picked.altText || picked.title || r.title,
+            }));
+          }
+          setPickerTarget(null);
+        }}
+      />
     </div>
   );
 }

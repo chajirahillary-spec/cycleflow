@@ -12,6 +12,7 @@ export interface AuthenticatedUserContext {
   roles?: BusinessRole[];
   customPermissions?: string[];
   useCustomPermissions?: boolean;
+  orgRoleOverrides?: Partial<Record<string, string[]>>;
   isPlatformAdmin: boolean;
 }
 
@@ -31,9 +32,8 @@ interface CachedMembershipEntry {
   status: string;
 }
 
-// Short-lived in-memory cache for verified auth context (60s TTL)
-// Eliminates 3-4 redundant Firestore reads across 2-3 sequential round-trips on every API call
-const AUTH_CACHE_TTL_MS = 60 * 1000;
+// Short-lived in-memory cache for verified auth context (15s TTL so staff matrix toggles apply quickly)
+const AUTH_CACHE_TTL_MS = 15 * 1000;
 const authContextCache = new Map<
   string,
   {
@@ -44,11 +44,38 @@ const authContextCache = new Map<
   }
 >();
 
+const orgOverridesCache = new Map<
+  string,
+  { rolePermissions?: Partial<Record<string, string[]>>; expiresAt: number }
+>();
+
 export function invalidateAuthCache(uid?: string) {
   if (uid) {
     authContextCache.delete(uid);
   } else {
     authContextCache.clear();
+  }
+  orgOverridesCache.clear();
+}
+
+async function getOrgRoleOverrides(
+  businessId: string
+): Promise<Partial<Record<string, string[]>> | undefined> {
+  if (!adminDb || !businessId) return undefined;
+  const now = Date.now();
+  const cached = orgOverridesCache.get(businessId);
+  if (cached && cached.expiresAt > now) {
+    return cached.rolePermissions;
+  }
+  try {
+    const bizSnap = await adminDb.collection('businesses').doc(businessId).get();
+    const rolePermissions = bizSnap.exists
+      ? (bizSnap.data()?.settings?.rolePermissions as Partial<Record<string, string[]>> | undefined)
+      : undefined;
+    orgOverridesCache.set(businessId, { rolePermissions, expiresAt: now + AUTH_CACHE_TTL_MS });
+    return rolePermissions;
+  } catch {
+    return undefined;
   }
 }
 
@@ -256,6 +283,10 @@ export async function verifyApiAuth(
 
     // 4. Check permissions / role requirements
     const assignedRoles = activeMemEntry?.roles || [userRole];
+    const orgRoleOverrides = !isPlatformAdmin
+      ? await getOrgRoleOverrides(resolvedBusinessId)
+      : undefined;
+
     if (
       options.requiredRole &&
       userRole !== 'owner' &&
@@ -275,7 +306,11 @@ export async function verifyApiAuth(
     if (
       options.requiredPermission &&
       !isPlatformAdmin &&
-      !checkMemberPermission(activeMemEntry || { role: userRole }, options.requiredPermission)
+      !checkMemberPermission(
+        activeMemEntry || { role: userRole, roles: assignedRoles },
+        options.requiredPermission,
+        orgRoleOverrides
+      )
     ) {
       return {
         errorResponse: NextResponse.json(
@@ -291,6 +326,10 @@ export async function verifyApiAuth(
         email,
         businessId: resolvedBusinessId,
         role: userRole,
+        roles: assignedRoles,
+        customPermissions: activeMemEntry?.customPermissions,
+        useCustomPermissions: activeMemEntry?.useCustomPermissions,
+        orgRoleOverrides,
         isPlatformAdmin,
       },
     };

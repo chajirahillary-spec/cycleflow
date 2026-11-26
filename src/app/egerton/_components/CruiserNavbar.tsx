@@ -22,12 +22,16 @@ import {
 } from 'lucide-react';
 import { useEgertonPageCms } from '@/context/EgertonCmsContext';
 import { VisualEditableText, VisualEditableImage, VisualEditableButton } from '@/components/cms/VisualEditable';
+import BrandCrest from './BrandCrest';
 
 export default function CruiserNavbar() {
   const pathname = usePathname();
   const { content } = useEgertonPageCms('navigation');
+  const { content: settingsContent } = useEgertonPageCms('settings');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
+  const [desktopLogoFailed, setDesktopLogoFailed] = useState(false);
+  const [mobileLogoFailed, setMobileLogoFailed] = useState(false);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
 
   // Track window scroll for background opacity adjustment
@@ -87,9 +91,23 @@ export default function CruiserNavbar() {
     return pathname === href || pathname.startsWith(href + '/');
   };
 
-  const logoSrc =
+  const desktopLogoSrc =
+    settingsContent.primaryLogoUrl ||
     content.logoUrl ||
-    'https://lh3.googleusercontent.com/aida/AEtjO1WDVwsQ-rlw9VbUQgXEisthrhImm1ebiJD1uuFe0m6d7HREeR7xcI3OG0JBeHLLq7Kw4HU6OLLwwwEt-FmBCT-XAb3gXXPDf_VOYKLLU43B29s7JJIoeCOA4oAjSTVD7W3pnXgnBrcqynjKW3c7-aQR1RuXnMiWQoynOhFLv6kJ_MlTaWY6ZemoMnDVH-vZtSCNUGqjyBqoR3P-EC2JRZYnreuoRx16kaTRKOwTGx0t2yeq4hsj390Z';
+    '';
+  const mobileLogoSrc =
+    settingsContent.mobileLogoUrl ||
+    settingsContent.primaryLogoUrl ||
+    content.logoUrl ||
+    '';
+
+  useEffect(() => {
+    setDesktopLogoFailed(false);
+  }, [desktopLogoSrc]);
+
+  useEffect(() => {
+    setMobileLogoFailed(false);
+  }, [mobileLogoSrc]);
 
   // Helper to pick iconography for mobile drawer
   const getLinkIcon = (href: string) => {
@@ -126,11 +144,24 @@ export default function CruiserNavbar() {
               pageKey="navigation"
               path="logoUrl"
               label="Navbar Logo Crest"
-              src={logoSrc}
+              src={desktopLogoSrc}
               alt="Egerton Campus Cruisers Crest"
               folder="branding"
               className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/10 border border-white/20 p-1 object-contain transition-transform duration-300 group-hover:scale-105 group-hover:border-[#F47A20]"
-            />
+            >
+              <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/10 border border-white/20 p-1 flex items-center justify-center overflow-hidden transition-transform duration-300 group-hover:scale-105 group-hover:border-[#F47A20]">
+                {desktopLogoSrc && !desktopLogoFailed ? (
+                  <img
+                    src={desktopLogoSrc}
+                    alt="Egerton Campus Cruisers Crest"
+                    className="w-full h-full object-contain"
+                    onError={() => setDesktopLogoFailed(true)}
+                  />
+                ) : (
+                  <BrandCrest variant="light" title="Egerton Campus Cruisers Crest" />
+                )}
+              </div>
+            </VisualEditableImage>
             <div className="flex flex-col">
               <VisualEditableText
                 pageKey="navigation"
@@ -182,10 +213,10 @@ export default function CruiserNavbar() {
             })}
           </nav>
 
-          {/* Right Action: Explore Bikes CTA + Mobile Hamburger */}
+          {/* Right Action: Rent a Bike / Explore Bikes CTA + Mobile Hamburger */}
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
             {content.primaryCtaVisible !== false && (
-              <div className="hidden sm:inline-block">
+              <div className="inline-block">
                 <VisualEditableButton
                   pageKey="navigation"
                   textPath="primaryCtaText"
@@ -193,11 +224,12 @@ export default function CruiserNavbar() {
                   visiblePath="primaryCtaVisible"
                   isVisible={true}
                   label="Navigation CTA Button"
-                  buttonText={content.primaryCtaText || 'Explore Bikes'}
+                  buttonText={content.primaryCtaText || 'Rent a Bike'}
                   buttonUrl={content.primaryCtaLink || '/portal/egerton'}
-                  className="inline-flex items-center gap-2 bg-[#F47A20] hover:bg-[#E06810] text-white text-xs sm:text-sm font-semibold px-4 sm:px-5 py-2 sm:py-2.5 rounded-full shadow-md shadow-[#F47A20]/30 hover:shadow-lg hover:shadow-[#F47A20]/40 transition-all duration-200 uppercase tracking-wide group"
+                  className="inline-flex items-center gap-1.5 sm:gap-2 bg-[#F47A20] hover:bg-[#E06810] text-white text-[11px] sm:text-sm font-semibold px-3 sm:px-5 py-2 sm:py-2.5 rounded-full shadow-md shadow-[#F47A20]/30 hover:shadow-lg hover:shadow-[#F47A20]/40 transition-all duration-200 uppercase tracking-wide group"
                 >
-                  <span>{content.primaryCtaText || 'Explore Bikes'}</span>
+                  <span className="sm:hidden">Rent</span>
+                  <span className="hidden sm:inline">{content.primaryCtaText || 'Explore Bikes'}</span>
                   <ArrowRight className="w-3.5 h-3.5 sm:w-4 sm:h-4 group-hover:translate-x-0.5 transition-transform" />
                 </VisualEditableButton>
               </div>
@@ -245,12 +277,17 @@ export default function CruiserNavbar() {
               onClick={() => setMobileMenuOpen(false)}
               className="flex items-center gap-3 group"
             >
-              <div className="w-10 h-10 rounded-full bg-white/10 border border-white/20 p-1 flex items-center justify-center shrink-0">
-                <img
-                  src={logoSrc}
-                  alt="Egerton Campus Cruisers"
-                  className="w-full h-full object-contain"
-                />
+              <div className="w-10 h-10 rounded-full bg-white/10 border border-white/20 p-1 flex items-center justify-center shrink-0 overflow-hidden">
+                {mobileLogoSrc && !mobileLogoFailed ? (
+                  <img
+                    src={mobileLogoSrc}
+                    alt="Egerton Campus Cruisers"
+                    className="w-full h-full object-contain"
+                    onError={() => setMobileLogoFailed(true)}
+                  />
+                ) : (
+                  <BrandCrest variant="light" title="Egerton Campus Cruisers Crest" />
+                )}
               </div>
               <div className="flex flex-col">
                 <span className="text-base font-bold text-white leading-tight tracking-tight">

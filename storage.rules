@@ -33,10 +33,10 @@ service firebase.storage {
         allow write: if isAuthenticated() && isSafeRasterImage(5 * 1024 * 1024);
       }
 
-      // Branding logos and banners (up to 2MB)
+      // Branding logos and banners (up to 5MB)
       match /branding/{allPaths=**} {
         allow read: if true;
-        allow write: if isAuthenticated() && isSafeRasterImage(2 * 1024 * 1024);
+        allow write: if isAuthenticated() && isSafeRasterImage(5 * 1024 * 1024);
       }
 
       // Any other tenant assets

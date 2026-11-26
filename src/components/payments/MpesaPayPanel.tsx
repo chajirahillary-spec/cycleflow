@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Loader2, Smartphone, WifiOff, XCircle, RefreshCw } from 'lucide-react';
+import { sanitizeMpesaReceipt } from '@/lib/mpesa/receipt';
 
 type PanelState = 'checking' | 'disabled' | 'idle' | 'sending' | 'waiting' | 'success' | 'failed';
 
@@ -64,10 +65,11 @@ export default function MpesaPayPanel({ slug, bookingId, amount, defaultPhone, o
       if (res.ok && data.status === 'SUCCESS') {
         stopPolling();
         try { localStorage.removeItem(storageKey); } catch { /* ignore */ }
-        setReceipt(data.receiptNumber || null);
+        const cleanReceipt = sanitizeMpesaReceipt(data.receiptNumber);
+        setReceipt(cleanReceipt);
         setMessage(data.message || 'Payment received.');
         setState('success');
-        onPaidRef.current?.({ receiptNumber: data.receiptNumber || null, amount: data.amount ?? amount });
+        onPaidRef.current?.({ receiptNumber: cleanReceipt, amount: data.amount ?? amount });
         return;
       }
       if (res.ok && data.status && data.status !== 'PENDING') {
@@ -111,10 +113,11 @@ export default function MpesaPayPanel({ slug, bookingId, amount, defaultPhone, o
         if (cancelled) return;
         if (d?.bookingPaymentStatus === 'PAID') {
           try { localStorage.removeItem(storageKey); } catch { /* ignore */ }
-          setReceipt(d.mpesaReceiptNumber || null);
+          const cleanReceipt = sanitizeMpesaReceipt(d.mpesaReceiptNumber);
+          setReceipt(cleanReceipt);
           setMessage('Payment received.');
           setState('success');
-          onPaidRef.current?.({ receiptNumber: d.mpesaReceiptNumber || null, amount });
+          onPaidRef.current?.({ receiptNumber: cleanReceipt, amount });
           return;
         }
         if (!d?.enabled) {
@@ -223,6 +226,7 @@ export default function MpesaPayPanel({ slug, bookingId, amount, defaultPhone, o
   if (state === 'disabled') return <>{fallback}</>;
 
   if (state === 'success') {
+    const validReceipt = sanitizeMpesaReceipt(receipt);
     return (
       <div className="p-4 rounded-2xl border border-emerald-200 bg-emerald-50 text-left space-y-1.5 text-xs">
         <div className="flex items-center gap-2 font-bold text-emerald-900">
@@ -230,9 +234,13 @@ export default function MpesaPayPanel({ slug, bookingId, amount, defaultPhone, o
           <span>Paid via M-Pesa</span>
         </div>
         <p className="text-[11px] text-emerald-800">{message}</p>
-        {receipt && (
+        {validReceipt ? (
           <p className="text-[11px] text-emerald-900 font-mono">
-            Receipt: <strong>{receipt}</strong>
+            M-Pesa Receipt: <strong>{validReceipt}</strong>
+          </p>
+        ) : (
+          <p className="text-[11px] text-amber-800 font-medium">
+            M-Pesa receipt code: <span className="italic">Receipt pending (will sync shortly)</span>
           </p>
         )}
       </div>

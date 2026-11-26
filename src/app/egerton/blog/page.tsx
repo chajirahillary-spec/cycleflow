@@ -19,9 +19,12 @@ import { useEgertonPageCms } from '@/context/EgertonCmsContext';
 import { VisualEditableText } from '@/components/cms/VisualEditable';
 import ScrollReveal from '@/components/common/ScrollReveal';
 import { BlogPostItem } from '@/lib/cms/types';
+import PageHero from '@/components/public/PageHero';
+import { sanitizeCmsImageUrl } from '@/lib/cms/imagePolicy';
 
 export default function EgertonBlogPage() {
   const { content } = useEgertonPageCms('blog');
+  const { content: galleryContent } = useEgertonPageCms('gallery');
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
   const [searchQuery, setSearchQuery] = useState<string>('');
 
@@ -74,11 +77,25 @@ export default function EgertonBlogPage() {
   }, [filteredPosts, selectedCategory, searchQuery, featuredPost]);
 
   return (
-    <div className="w-full min-h-screen bg-[#FFF8EF] pt-24 sm:pt-28 pb-20">
-      {/* ── 1. HERO SECTION ── */}
-      <section className="relative w-full px-4 sm:px-6 lg:px-12 py-10 lg:py-16 max-w-[1280px] mx-auto text-center">
-        <ScrollReveal variant="up">
-          <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-[#174D3A]/10 border border-[#174D3A]/20 text-[#174D3A] text-xs font-semibold uppercase tracking-widest mb-6">
+    <div className="w-full min-h-screen bg-[#FFF8EF] pb-20">
+      {/* ── 1. HERO SECTION (Firebase Gallery + Adaptive Deep Jungle Scrim) ── */}
+      <PageHero
+        variant="compact"
+        directImageUrl={content.heroBackgroundImage}
+        placement="blog_hero"
+        galleryItems={galleryContent.items}
+        preferredContrastMode={content.heroContrastMode}
+        preferredFocalPoint={content.heroFocalPoint}
+        defaultTitle={content.heroHeadline || 'Highland Chronicles, Trail Wisdom & Club Dispatches.'}
+        defaultSubtitle={content.heroDescription}
+        fallbackAlt="Egerton Campus Cruisers editorial stories and guides"
+        breadcrumbs={[
+          { label: 'Home', href: '/egerton' },
+          { label: 'Stories & Blog' },
+        ]}
+      >
+        <div className="text-center flex flex-col items-center">
+          <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-[#174D3A]/90 border border-white/20 backdrop-blur-md text-[#E2EFE7] text-xs font-semibold uppercase tracking-widest mb-5 shadow-md">
             <BookOpen className="w-3.5 h-3.5 text-[#F47A20]" />
             <VisualEditableText
               pageKey="blog"
@@ -88,20 +105,16 @@ export default function EgertonBlogPage() {
               as="span"
             />
           </div>
-        </ScrollReveal>
 
-        <ScrollReveal variant="up" delay={150}>
           <VisualEditableText
             pageKey="blog"
             path="heroHeadline"
             label="Blog Hero Headline"
             value={content.heroHeadline || 'Highland Chronicles, Trail Wisdom & Club Dispatches.'}
-            className="text-3xl sm:text-4xl md:text-5xl lg:text-6xl font-extrabold text-[#0F3628] tracking-tight leading-[1.15] max-w-4xl mx-auto mb-6"
+            className="text-3xl sm:text-4xl md:text-5xl lg:text-6xl font-extrabold text-white tracking-tight leading-[1.15] max-w-4xl mx-auto mb-5"
             as="h1"
           />
-        </ScrollReveal>
 
-        <ScrollReveal variant="up" delay={225}>
           <VisualEditableText
             pageKey="blog"
             path="heroDescription"
@@ -110,15 +123,13 @@ export default function EgertonBlogPage() {
               content.heroDescription ||
               'In-depth route guides, mechanical maintenance tutorials, athlete profiles, and the latest news from the Egerton cycling community in Nakuru County.'
             }
-            className="text-base sm:text-lg text-[#555A50] max-w-2xl mx-auto leading-relaxed mb-8"
+            className="text-sm sm:text-base md:text-lg text-[#E2EFE7] max-w-2xl mx-auto leading-relaxed mb-7"
             isMultiline
             as="p"
           />
-        </ScrollReveal>
 
-        {/* Search Bar */}
-        <ScrollReveal variant="scale" delay={300}>
-          <div className="relative max-w-xl mx-auto mb-6">
+          {/* Search Bar */}
+          <div className="relative w-full max-w-xl mx-auto">
             <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none text-[#77796F]">
               <Search className="w-4 h-4 text-[#174D3A]" />
             </div>
@@ -127,7 +138,7 @@ export default function EgertonBlogPage() {
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search trails, maintenance tips, stories or riders..."
-              className="w-full pl-11 pr-4 py-3 sm:py-3.5 bg-white border border-[#E5D6C1] rounded-full text-sm text-[#242821] placeholder-[#77796F] focus:outline-none focus:border-[#F47A20] focus:ring-2 focus:ring-[#F47A20]/20 shadow-sm transition-all"
+              className="w-full pl-11 pr-14 py-3 sm:py-3.5 bg-white/95 border border-white/20 rounded-full text-sm text-[#242821] placeholder-[#77796F] focus:outline-none focus:border-[#F47A20] focus:ring-2 focus:ring-[#F47A20]/30 shadow-xl transition-all"
             />
             {searchQuery && (
               <button
@@ -139,8 +150,8 @@ export default function EgertonBlogPage() {
               </button>
             )}
           </div>
-        </ScrollReveal>
-      </section>
+        </div>
+      </PageHero>
 
       {/* ── 2. CATEGORY PILL FILTER ── */}
       <section className="sticky top-20 sm:top-24 z-30 px-4 sm:px-6 lg:px-12 py-2.5 sm:py-3 bg-[#FFF8EF]/95 backdrop-blur-md border-y border-[#E5D6C1]/70">
@@ -187,11 +198,20 @@ export default function EgertonBlogPage() {
               <div className="grid grid-cols-1 lg:grid-cols-12 items-stretch">
                 {/* Featured Cover Image */}
                 <div className="lg:col-span-7 relative min-h-[220px] xs:min-h-[260px] sm:min-h-[340px] lg:min-h-full overflow-hidden bg-[#0F3628]">
-                  <img
-                    src={featuredPost.coverImage}
-                    alt={featuredPost.title}
-                    className="w-full h-full object-cover img-zoom-hover"
-                  />
+                  {sanitizeCmsImageUrl(featuredPost.coverImage) ? (
+                    <img
+                      src={sanitizeCmsImageUrl(featuredPost.coverImage)}
+                      alt={featuredPost.coverImageAlt || featuredPost.title}
+                      className="w-full h-full object-cover img-zoom-hover"
+                    />
+                  ) : (
+                    <div className="w-full h-full min-h-[240px] bg-gradient-to-br from-[#0F3628] via-[#174D3A] to-[#236B52] flex flex-col items-center justify-center p-8 text-center">
+                      <BookOpen className="w-10 h-10 text-[#F47A20] mb-3" />
+                      <span className="text-xs font-bold uppercase tracking-widest text-[#E2EFE7]/80">
+                        {featuredPost.category}
+                      </span>
+                    </div>
+                  )}
                   <div className="absolute top-3 sm:top-4 left-3 sm:left-4 z-10 flex flex-wrap items-center gap-2">
                     <span className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#F47A20] text-white text-[11px] sm:text-xs font-bold uppercase tracking-wider shadow-md">
                       <Sparkles className="w-3.5 h-3.5" />
@@ -237,9 +257,9 @@ export default function EgertonBlogPage() {
 
                   <div className="flex flex-wrap items-center justify-between gap-4 pt-4 sm:pt-6 border-t border-[#E5D6C1]/70">
                     <div className="flex items-center gap-2.5 sm:gap-3">
-                      {featuredPost.authorAvatar ? (
+                      {sanitizeCmsImageUrl(featuredPost.authorAvatar) ? (
                         <img
-                          src={featuredPost.authorAvatar}
+                          src={sanitizeCmsImageUrl(featuredPost.authorAvatar)}
                           alt={featuredPost.authorName}
                           className="w-9 h-9 sm:w-10 sm:h-10 rounded-full object-cover border border-[#E5D6C1]"
                         />
@@ -318,12 +338,21 @@ export default function EgertonBlogPage() {
                   href={`/egerton/blog/${post.slug}`}
                   className="relative aspect-[16/10] overflow-hidden bg-[#0F3628] block"
                 >
-                  <img
-                    src={post.coverImage}
-                    alt={post.title}
-                    loading="lazy"
-                    className="w-full h-full object-cover img-zoom-hover"
-                  />
+                  {sanitizeCmsImageUrl(post.coverImage) ? (
+                    <img
+                      src={sanitizeCmsImageUrl(post.coverImage)}
+                      alt={post.coverImageAlt || post.title}
+                      loading="lazy"
+                      className="w-full h-full object-cover img-zoom-hover"
+                    />
+                  ) : (
+                    <div className="w-full h-full bg-gradient-to-br from-[#0F3628] via-[#174D3A] to-[#236B52] flex flex-col items-center justify-center p-6 text-center">
+                      <BookOpen className="w-8 h-8 text-[#F47A20] mb-2" />
+                      <span className="text-[11px] font-bold uppercase tracking-widest text-[#E2EFE7]/80">
+                        {post.category}
+                      </span>
+                    </div>
+                  )}
                   <div className="absolute top-3 left-3 z-10">
                     <span className="px-2.5 py-1 rounded-full bg-[#174D3A]/90 backdrop-blur-md text-white text-[11px] font-semibold uppercase tracking-wider">
                       {post.category}
@@ -360,9 +389,9 @@ export default function EgertonBlogPage() {
                   {/* Author Footer */}
                   <div className="pt-4 border-t border-[#E5D6C1]/70 flex items-center justify-between">
                     <div className="flex items-center gap-2.5">
-                      {post.authorAvatar ? (
+                      {sanitizeCmsImageUrl(post.authorAvatar) ? (
                         <img
-                          src={post.authorAvatar}
+                          src={sanitizeCmsImageUrl(post.authorAvatar)}
                           alt={post.authorName}
                           className="w-8 h-8 rounded-full object-cover border border-[#E5D6C1]"
                         />

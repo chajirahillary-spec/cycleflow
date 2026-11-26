@@ -1,8 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
-import { FieldValue } from 'firebase-admin/firestore';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
+import { getLoyaltyConfig } from '@/lib/loyaltyEngine';
+import {
+  ConflictSettlementError,
+  commitBookingSettlementInTx,
+  prepareBookingSettlementInTx,
+} from '@/lib/payments/settleBooking';
 
 type RouteContext = { params: Promise<{ slug: string }> };
 
@@ -32,8 +37,9 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
     }
 
     const businessId = bizDoc.id;
+    const codePrefix = bizDoc.data()?.codePrefix || (businessId === 'swift-pedals' ? 'SP' : 'CF');
 
-    // Security Gate: Confirmation of cash payment at station desk requires authenticated staff
+    // Security Gate: Confirmation of payment at station desk requires authenticated staff
     const { authContext, errorResponse } = await verifyApiAuth(req, {
       requiredBusinessId: businessId,
       requiredPermission: 'RECORD_PAYMENT',
@@ -42,59 +48,81 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
 
     const { uid: callerUid, email: callerEmail } = authContext!;
     const body = await req.json();
-    const { bookingId, paymentMethod = 'cash' } = body;
+    const {
+      bookingId,
+      paymentMethod = 'cash',
+      paymentReference,
+      amountReceived,
+      idempotencyKey,
+      notes,
+    } = body;
 
     if (!bookingId) {
       return NextResponse.json({ error: 'Missing bookingId' }, { status: 400 });
     }
 
     const bookingRef = adminDb.collection('bookings').doc(bookingId);
+    const preSnap = await bookingRef.get();
+    if (!preSnap.exists) {
+      return NextResponse.json({ error: 'Booking not found' }, { status: 404 });
+    }
+    const preBooking = preSnap.data()!;
+    if (preBooking.businessId !== businessId) {
+      return NextResponse.json({ error: 'Unauthorized booking access' }, { status: 403 });
+    }
 
-    await adminDb.runTransaction(async (transaction) => {
-      const bSnap = await transaction.get(bookingRef);
+    const loyaltyCfg = await getLoyaltyConfig(businessId).catch(() => ({ rules: [], rewards: [] }));
+
+    const settlementResult = await adminDb.runTransaction(async (transaction) => {
+      const [bSnap, customerState] = await Promise.all([
+        transaction.get(bookingRef),
+        prepareBookingSettlementInTx(
+          transaction,
+          businessId,
+          bookingId,
+          preBooking.customerId,
+          preBooking.customerPhone,
+          codePrefix
+        ),
+      ]);
+
       if (!bSnap.exists) {
         throw new Error('Booking not found');
       }
-
       const booking = bSnap.data()!;
       if (booking.businessId !== businessId) {
         throw new Error('Unauthorized booking access');
       }
 
-      const amount = booking.totalFare ?? booking.amountExpected ?? 0;
-
-      transaction.update(bookingRef, {
-        paymentStatus: 'PAID',
-        paymentMethod,
-        amountPaid: amount,
-        paymentConfirmedAt: FieldValue.serverTimestamp(),
-        paymentConfirmedBy: callerEmail || callerUid,
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-
-      // Record in payments collection
-      const paymentRef = adminDb!.collection('payments').doc();
-      transaction.set(paymentRef, {
-        id: paymentRef.id,
+      return commitBookingSettlementInTx(transaction, {
         businessId,
         bookingId,
-        bookingCode: booking.bookingCode,
-        customerId: booking.customerId,
-        customerName: booking.customerName,
-        amount,
-        currency: 'KES',
-        method: paymentMethod,
-        status: 'paid',
+        bookingRef,
+        booking,
+        customerState,
+        amountReceived,
+        paymentMethod,
+        mpesaReceiptNumber: paymentMethod === 'mpesa' ? paymentReference || null : null,
+        loyaltyRules: loyaltyCfg.rules || [],
+        loyaltyRewards: loyaltyCfg.rewards || [],
         recordedBy: callerEmail || callerUid,
-        createdAt: FieldValue.serverTimestamp(),
+        notes: notes || 'Desk portal payment confirmed',
+        idempotencyKey: idempotencyKey || undefined,
       });
     });
 
     return NextResponse.json({
       success: true,
-      message: 'Payment confirmed! Receipt is marked as settled.',
+      message: 'Payment confirmed! Official receipt generated.',
+      receiptNumber: settlementResult.receiptNumber,
+      receiptId: settlementResult.receiptId,
+      paymentId: settlementResult.paymentId,
+      pointsEarned: settlementResult.pointsEarned,
     });
   } catch (error: any) {
+    if (error instanceof ConflictSettlementError) {
+      return NextResponse.json({ error: error.message }, { status: 409 });
+    }
     console.error('Payment confirmation error:', error);
     return NextResponse.json({ error: error.message || 'Failed to confirm payment' }, { status: 400 });
   }

@@ -19,6 +19,7 @@ import {
   PAYABLE_BOOKING_STATUSES,
   computeBookingBalance,
   computePosBalance,
+  isRealMpesaReceipt,
   isSamePhone,
   validateContributionAmount,
 } from '@/lib/mpesa/settlement';
@@ -58,6 +59,7 @@ export async function GET(req: NextRequest, ctx: RouteContext) {
     let pendingPhone: string | null = null;
     let bookingPaymentStatus: string | null = null;
     let mpesaReceiptNumber: string | null = null;
+    let receiptPending = false;
     let amountPaid = 0;
     let balanceRemaining: number | null = null;
     let contributions: unknown[] = [];
@@ -67,7 +69,10 @@ export async function GET(req: NextRequest, ctx: RouteContext) {
       if (bSnap.exists && bSnap.data()?.businessId === business.id) {
         const b = bSnap.data()!;
         bookingPaymentStatus = b.paymentStatus || 'PENDING';
-        mpesaReceiptNumber = b.mpesaReceiptNumber || null;
+        mpesaReceiptNumber = isRealMpesaReceipt(b.mpesaReceiptNumber)
+          ? String(b.mpesaReceiptNumber).trim().toUpperCase()
+          : null;
+        receiptPending = b.paymentStatus === 'PAID' && b.paymentMethod !== 'cash' && !mpesaReceiptNumber && Boolean(b.mpesaCheckoutRequestId);
         const bal = computeBookingBalance(b);
         amountPaid = bal.cashPaid;
         balanceRemaining = Math.ceil(bal.due);
@@ -79,7 +84,7 @@ export async function GET(req: NextRequest, ctx: RouteContext) {
               payerName: c.payerName,
               payerPhoneMasked: c.payerPhoneMasked,
               isThirdParty: c.isThirdParty,
-              reference: c.reference,
+              reference: isRealMpesaReceipt(c.reference) ? c.reference : '',
             }))
           : [];
         if (b.paymentStatus !== 'PAID' && b.mpesaPendingCheckoutId) {
@@ -99,6 +104,7 @@ export async function GET(req: NextRequest, ctx: RouteContext) {
       pendingPhone,
       bookingPaymentStatus,
       mpesaReceiptNumber,
+      receiptPending,
       amountPaid,
       balanceRemaining,
       contributions,

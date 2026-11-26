@@ -51,6 +51,9 @@ import RidesPageCmsEditor from '@/components/cms/pages/RidesPageCmsEditor';
 import EventsPageCmsEditor from '@/components/cms/pages/EventsPageCmsEditor';
 import HomeSupplementaryCmsEditor from '@/components/cms/pages/HomeSupplementaryCmsEditor';
 import AboutSupplementaryCmsEditor from '@/components/cms/pages/AboutSupplementaryCmsEditor';
+import GalleryPickerModal, { GALLERY_PLACEMENT_LABELS } from '@/components/cms/gallery/GalleryPickerModal';
+import { isDisallowedImageHost, isHeroEligibleMedia } from '@/lib/cms/imagePolicy';
+import { GalleryPlacement, HeroContrastMode } from '@/lib/cms/types';
 import {
   NavigationLinksCmsSection,
   FooterColumnsCmsSection,
@@ -107,7 +110,8 @@ export type PagesSubTab = 'home' | 'about' | 'rides' | 'events';
 function EgertonCmsAdminDashboardContent() {
   const { user } = useAuth();
   const { currentBusiness, currentRole } = useTenant();
-  const activeOrgId = currentBusiness?.slug || currentBusiness?.id || 'egerton';
+  const rawOrgId = currentBusiness?.slug || currentBusiness?.id || 'egerton';
+  const activeOrgId = rawOrgId === 'campus-cruisers' ? 'egerton' : rawOrgId;
   const searchParams = useSearchParams();
   const router = useRouter();
   const pathname = usePathname();
@@ -150,6 +154,7 @@ function EgertonCmsAdminDashboardContent() {
   // Standalone file upload states
   const [uploadProgress, setUploadProgress] = useState<{ [key: string]: number }>({});
   const [uploadingKey, setUploadingKey] = useState<string | null>(null);
+  const [uploadErrors, setUploadErrors] = useState<Record<string, string>>({});
 
   // Quick Search & Jump state
   const [cmsQuickSearch, setCmsQuickSearch] = useState('');
@@ -514,35 +519,85 @@ function EgertonCmsAdminDashboardContent() {
     }
   };
 
+  const [cmsGalleryPickerTarget, setCmsGalleryPickerTarget] = useState<'galleryHero' | 'blogHero' | 'seoOg' | null>(null);
+
   const handleImageFileUpload = async (
     file: File,
     targetKey: string,
-    onSuccess: (url: string) => void
+    onSuccess: (url: string) => void,
+    onMeta?: (meta: { width: number; height: number; luminance?: number }) => void
   ) => {
     try {
       setUploadingKey(targetKey);
       setErrorMessage(null);
-
-      // Pre-optimize image
-      const optimized = await optimizeImageForWeb(file, {
-        maxWidth: 2560,
-        maxHeight: 2560,
-        quality: 0.85,
-        convertToWebP: true,
+      setUploadErrors((prev) => {
+        if (!prev[targetKey]) return prev;
+        const next = { ...prev };
+        delete next[targetKey];
+        return next;
       });
+      setUploadProgress((prev) => ({ ...prev, [targetKey]: 0 }));
 
+      const ext = (file.name || '').split('.').pop()?.toLowerCase() || '';
+      const rawType = (file.type || '').toLowerCase();
+      const isVectorOrIcon =
+        rawType === 'image/svg+xml' ||
+        rawType === 'image/x-icon' ||
+        rawType === 'image/vnd.microsoft.icon' ||
+        ext === 'svg' ||
+        ext === 'ico';
+      const isBrandAsset =
+        targetKey.startsWith('logo-') ||
+        targetKey === 'favicon' ||
+        targetKey.startsWith('nav-logo');
+
+      // Preserve vector SVGs, ICO favicons, and transparent brand crests untouched; optimize heavy raster photos
+      let uploadCandidate: File = file;
+      let capturedMeta: { width: number; height: number; luminance?: number } | null = null;
+      if (!isVectorOrIcon && !isBrandAsset) {
+        try {
+          const optimized = await optimizeImageForWeb(file, {
+            maxWidth: 2560,
+            maxHeight: 2560,
+            quality: 0.85,
+            convertToWebP: true,
+          });
+          uploadCandidate = optimized.file;
+          if (optimized.width > 0 && optimized.height > 0) {
+            capturedMeta = {
+              width: optimized.width,
+              height: optimized.height,
+              luminance: optimized.luminance,
+            };
+          }
+        } catch (optErr) {
+          console.warn('[CMS Upload] Canvas optimization skipped, uploading original file:', optErr);
+          uploadCandidate = file;
+        }
+      }
+
+      const folder = isBrandAsset ? 'branding' : activeTab;
       const res = await uploadCmsImage(
-        optimized.file,
-        activeTab,
+        uploadCandidate,
+        folder,
         (pct) => {
           setUploadProgress((prev) => ({ ...prev, [targetKey]: pct }));
         },
         activeOrgId
       );
+      if (capturedMeta && onMeta) {
+        onMeta(capturedMeta);
+      }
       onSuccess(res.downloadUrl);
-      showToast('Image optimized and uploaded to Firebase Storage.');
+      showToast(
+        isBrandAsset
+          ? 'Brand asset uploaded to Firebase Storage. Click Save Changes to publish.'
+          : 'Image uploaded to Firebase Storage.'
+      );
     } catch (err: any) {
-      setErrorMessage(formatCmsError(err));
+      const formatted = formatCmsError(err);
+      setErrorMessage(formatted);
+      setUploadErrors((prev) => ({ ...prev, [targetKey]: formatted }));
     } finally {
       setUploadingKey(null);
     }
@@ -726,6 +781,16 @@ function EgertonCmsAdminDashboardContent() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <Link
+                href={`${getPreviewHref()}&visualEdit=true`}
+                target="_blank"
+                className="inline-flex items-center justify-center px-3.5 py-2 rounded-xl text-sm font-semibold text-[#087F5B] bg-white border border-[#087F5B]/30 hover:bg-[#EAF7F2] transition-all shadow-xs gap-2"
+              >
+                <Edit3 className="w-4 h-4 text-[#087F5B]" />
+                <span>Visual Edit</span>
+                <ExternalLink className="w-3.5 h-3.5 text-[#087F5B]/60" />
+              </Link>
+
               <Link
                 href={getPreviewHref()}
                 target="_blank"
@@ -1482,6 +1547,8 @@ function EgertonCmsAdminDashboardContent() {
                     handleImageFileUpload={handleImageFileUpload}
                     uploadingKey={uploadingKey}
                     uploadProgress={uploadProgress}
+                    galleryItems={galleryData.items || []}
+                    orgId={activeOrgId}
                   />
                 </div>
               )}
@@ -1754,6 +1821,8 @@ function EgertonCmsAdminDashboardContent() {
                       handleImageFileUpload={handleImageFileUpload}
                       uploadingKey={uploadingKey}
                       uploadProgress={uploadProgress}
+                      galleryItems={galleryData.items || []}
+                      orgId={activeOrgId}
                     />
                   </div>
                 </div>
@@ -1767,6 +1836,8 @@ function EgertonCmsAdminDashboardContent() {
                   handleImageFileUpload={handleImageFileUpload}
                   uploadingKey={uploadingKey}
                   uploadProgress={uploadProgress}
+                  galleryItems={galleryData.items || []}
+                  orgId={activeOrgId}
                 />
               )}
 
@@ -1778,6 +1849,8 @@ function EgertonCmsAdminDashboardContent() {
                   handleImageFileUpload={handleImageFileUpload}
                   uploadingKey={uploadingKey}
                   uploadProgress={uploadProgress}
+                  galleryItems={galleryData.items || []}
+                  orgId={activeOrgId}
                 />
               )}
             </div>
@@ -1800,134 +1873,145 @@ function EgertonCmsAdminDashboardContent() {
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-                  {/* Primary Logo */}
-                  <div className="space-y-2 bg-stone-50/70 p-4 rounded-xl border border-[#E2E5E2]">
-                    <label className="text-xs font-semibold text-[#17201D]">Primary Brand Logo</label>
-                    <div className="h-28 rounded-lg bg-white border border-[#E2E5E2] flex items-center justify-center p-3 overflow-hidden">
-                      {settingsData.primaryLogoUrl ? (
-                        <img src={settingsData.primaryLogoUrl} alt="Primary Logo" className="max-h-full max-w-full object-contain" />
-                      ) : (
-                        <span className="text-xs text-stone-400">No Logo</span>
-                      )}
-                    </div>
-                    <input
-                      type="url"
-                      value={settingsData.primaryLogoUrl || ''}
-                      onChange={(e) => setSettingsData({ ...settingsData, primaryLogoUrl: e.target.value })}
-                      placeholder="https://... logo URL"
-                      className="w-full bg-white border border-[#E2E5E2] rounded-lg px-2.5 py-1.5 text-xs text-[#17201D] outline-none"
-                    />
-                    <label className="w-full py-2 px-3 bg-white hover:bg-stone-50 text-stone-700 text-xs font-semibold rounded-lg cursor-pointer border border-stone-200 shadow-xs transition-colors flex items-center justify-center gap-2">
-                      <Upload className="w-3.5 h-3.5 text-[#087F5B]" />
-                      <span>{uploadingKey === 'logo-primary' ? 'Uploading...' : 'Upload Primary Logo'}</span>
-                      <input
-                        type="file"
-                        accept="image/*,.svg"
-                        className="hidden"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          if (f) handleImageFileUpload(f, 'logo-primary', (url) => setSettingsData({ ...settingsData, primaryLogoUrl: url }));
-                        }}
-                      />
-                    </label>
-                  </div>
+                  {(
+                    [
+                      {
+                        key: 'logo-primary',
+                        field: 'primaryLogoUrl',
+                        label: 'Primary Brand Logo',
+                        buttonText: 'Upload Primary Logo',
+                        placeholder: 'https://... primary logo URL',
+                        emptyLabel: 'Default Vector Crest',
+                        accept: 'image/png,image/jpeg,image/webp,image/svg+xml,image/gif,.svg,.png,.jpg,.jpeg,.webp',
+                        darkPreview: false,
+                        isFavicon: false,
+                      },
+                      {
+                        key: 'logo-alt',
+                        field: 'alternateLogoUrl',
+                        label: 'Alternate Logo (Dark Bg)',
+                        buttonText: 'Upload Alt Logo',
+                        placeholder: 'https://... alternate logo URL',
+                        emptyLabel: 'Uses Primary or Crest',
+                        accept: 'image/png,image/jpeg,image/webp,image/svg+xml,image/gif,.svg,.png,.jpg,.jpeg,.webp',
+                        darkPreview: true,
+                        isFavicon: false,
+                      },
+                      {
+                        key: 'logo-mob',
+                        field: 'mobileLogoUrl',
+                        label: 'Mobile Drawer Crest',
+                        buttonText: 'Upload Drawer Crest',
+                        placeholder: 'https://... mobile crest URL',
+                        emptyLabel: 'Uses Primary Logo',
+                        accept: 'image/png,image/jpeg,image/webp,image/svg+xml,image/gif,.svg,.png,.jpg,.jpeg,.webp',
+                        darkPreview: true,
+                        isFavicon: false,
+                      },
+                      {
+                        key: 'favicon',
+                        field: 'faviconUrl',
+                        label: 'Browser Favicon',
+                        buttonText: 'Upload Favicon',
+                        placeholder: '/favicon.ico or https://...',
+                        emptyLabel: 'Default Tab Crest',
+                        accept: '.ico,.svg,.png,.webp,image/x-icon,image/vnd.microsoft.icon,image/svg+xml,image/png',
+                        darkPreview: false,
+                        isFavicon: true,
+                      },
+                    ] as const
+                  ).map((card) => {
+                    const currentVal = settingsData[card.field] || '';
+                    const isUploading = uploadingKey === card.key;
+                    const pct = uploadProgress[card.key] || 0;
+                    const cardError = uploadErrors[card.key];
+                    return (
+                      <div key={card.key} className="space-y-2.5 bg-stone-50/70 p-4 rounded-xl border border-[#E2E5E2] flex flex-col justify-between">
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="text-xs font-semibold text-[#17201D]">{card.label}</label>
+                            {currentVal && (
+                              <button
+                                type="button"
+                                onClick={() => setSettingsData((prev) => ({ ...prev, [card.field]: '' }))}
+                                className="text-[11px] font-medium text-stone-500 hover:text-red-600 transition-colors"
+                              >
+                                Clear
+                              </button>
+                            )}
+                          </div>
+                          <div
+                            className={`h-28 rounded-lg border flex flex-col items-center justify-center p-3 overflow-hidden relative ${
+                              card.darkPreview
+                                ? 'bg-[#0F3628] border-[#174D3A]'
+                                : 'bg-[radial-gradient(#e5e7eb_1px,transparent_1px)] [background-size:10px_10px] bg-white border-[#E2E5E2]'
+                            }`}
+                          >
+                            {currentVal ? (
+                              <img
+                                src={currentVal}
+                                alt={card.label}
+                                className={card.isFavicon ? 'w-8 h-8 object-contain' : 'max-h-full max-w-full object-contain'}
+                              />
+                            ) : (
+                              <div className="flex flex-col items-center gap-1.5 text-center">
+                                <span className={`font-semibold text-[11px] ${card.darkPreview ? 'text-[#E2EFE7]' : 'text-[#0F3628]'}`}>
+                                  {card.emptyLabel}
+                                </span>
+                                <span className={`text-[10px] ${card.darkPreview ? 'text-white/50' : 'text-stone-400'}`}>
+                                  Brand SVG fallback active
+                                </span>
+                              </div>
+                            )}
+                            {isUploading && (
+                              <div className="absolute inset-0 bg-black/55 flex flex-col items-center justify-center text-white text-xs font-semibold">
+                                <span>Uploading {pct}%</span>
+                              </div>
+                            )}
+                          </div>
+                          <input
+                            type={card.isFavicon ? 'text' : 'url'}
+                            value={currentVal}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              setSettingsData((prev) => ({ ...prev, [card.field]: nextVal }));
+                            }}
+                            placeholder={card.placeholder}
+                            className="w-full bg-white border border-[#E2E5E2] rounded-lg px-2.5 py-1.5 text-xs text-[#17201D] outline-none focus:border-[#087F5B]"
+                          />
+                        </div>
 
-                  {/* Alternate Logo */}
-                  <div className="space-y-2 bg-stone-50/70 p-4 rounded-xl border border-[#E2E5E2]">
-                    <label className="text-xs font-semibold text-[#17201D]">Alternate Brand Logo</label>
-                    <div className="h-28 rounded-lg bg-white border border-[#E2E5E2] flex items-center justify-center p-3 overflow-hidden">
-                      {settingsData.alternateLogoUrl ? (
-                        <img src={settingsData.alternateLogoUrl} alt="Alternate Logo" className="max-h-full max-w-full object-contain" />
-                      ) : (
-                        <span className="text-xs text-stone-400">No Alternate</span>
-                      )}
-                    </div>
-                    <input
-                      type="url"
-                      value={settingsData.alternateLogoUrl || ''}
-                      onChange={(e) => setSettingsData({ ...settingsData, alternateLogoUrl: e.target.value })}
-                      placeholder="https://... alternate URL"
-                      className="w-full bg-white border border-[#E2E5E2] rounded-lg px-2.5 py-1.5 text-xs text-[#17201D] outline-none"
-                    />
-                    <label className="w-full py-2 px-3 bg-white hover:bg-stone-50 text-stone-700 text-xs font-semibold rounded-lg cursor-pointer border border-stone-200 shadow-xs transition-colors flex items-center justify-center gap-2">
-                      <Upload className="w-3.5 h-3.5 text-[#087F5B]" />
-                      <span>{uploadingKey === 'logo-alt' ? 'Uploading...' : 'Upload Alt Logo'}</span>
-                      <input
-                        type="file"
-                        accept="image/*,.svg"
-                        className="hidden"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          if (f) handleImageFileUpload(f, 'logo-alt', (url) => setSettingsData({ ...settingsData, alternateLogoUrl: url }));
-                        }}
-                      />
-                    </label>
-                  </div>
-
-                  {/* Mobile Logo */}
-                  <div className="space-y-2 bg-stone-50/70 p-4 rounded-xl border border-[#E2E5E2]">
-                    <label className="text-xs font-semibold text-[#17201D]">Mobile Drawer Crest</label>
-                    <div className="h-28 rounded-lg bg-white border border-[#E2E5E2] flex items-center justify-center p-3 overflow-hidden">
-                      {settingsData.mobileLogoUrl ? (
-                        <img src={settingsData.mobileLogoUrl} alt="Mobile Logo" className="max-h-full max-w-full object-contain" />
-                      ) : (
-                        <span className="text-xs text-stone-400">Default Primary</span>
-                      )}
-                    </div>
-                    <input
-                      type="url"
-                      value={settingsData.mobileLogoUrl || ''}
-                      onChange={(e) => setSettingsData({ ...settingsData, mobileLogoUrl: e.target.value })}
-                      placeholder="https://... mobile URL"
-                      className="w-full bg-white border border-[#E2E5E2] rounded-lg px-2.5 py-1.5 text-xs text-[#17201D] outline-none"
-                    />
-                    <label className="w-full py-2 px-3 bg-white hover:bg-stone-50 text-stone-700 text-xs font-semibold rounded-lg cursor-pointer border border-stone-200 shadow-xs transition-colors flex items-center justify-center gap-2">
-                      <Upload className="w-3.5 h-3.5 text-[#087F5B]" />
-                      <span>{uploadingKey === 'logo-mob' ? 'Uploading...' : 'Upload Drawer Crest'}</span>
-                      <input
-                        type="file"
-                        accept="image/*,.svg"
-                        className="hidden"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          if (f) handleImageFileUpload(f, 'logo-mob', (url) => setSettingsData({ ...settingsData, mobileLogoUrl: url }));
-                        }}
-                      />
-                    </label>
-                  </div>
-
-                  {/* Browser Favicon */}
-                  <div className="space-y-2 bg-stone-50/70 p-4 rounded-xl border border-[#E2E5E2]">
-                    <label className="text-xs font-semibold text-[#17201D]">Browser Favicon</label>
-                    <div className="h-28 rounded-lg bg-white border border-[#E2E5E2] flex flex-col items-center justify-center gap-2 p-3">
-                      {settingsData.faviconUrl ? (
-                        <img src={settingsData.faviconUrl} alt="Favicon" className="w-6 h-6 object-contain" />
-                      ) : (
-                        <span className="w-4 h-4 rounded-full bg-[#087F5B]" />
-                      )}
-                      <span className="text-[10px] text-[#68736F] font-mono">Tab Icon</span>
-                    </div>
-                    <input
-                      type="text"
-                      value={settingsData.faviconUrl || ''}
-                      onChange={(e) => setSettingsData({ ...settingsData, faviconUrl: e.target.value })}
-                      placeholder="/favicon.ico or https://..."
-                      className="w-full bg-white border border-[#E2E5E2] rounded-lg px-2.5 py-1.5 text-xs text-[#17201D] outline-none"
-                    />
-                    <label className="w-full py-2 px-3 bg-white hover:bg-stone-50 text-stone-700 text-xs font-semibold rounded-lg cursor-pointer border border-stone-200 shadow-xs transition-colors flex items-center justify-center gap-2">
-                      <Upload className="w-3.5 h-3.5 text-[#087F5B]" />
-                      <span>{uploadingKey === 'favicon' ? 'Uploading...' : 'Upload Favicon'}</span>
-                      <input
-                        type="file"
-                        accept=".ico,.svg,.png,image/x-icon"
-                        className="hidden"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          if (f) handleImageFileUpload(f, 'favicon', (url) => setSettingsData({ ...settingsData, faviconUrl: url }));
-                        }}
-                      />
-                    </label>
-                  </div>
+                        <div className="space-y-1.5">
+                          <label className="w-full py-2 px-3 bg-white hover:bg-stone-50 text-stone-700 text-xs font-semibold rounded-lg cursor-pointer border border-stone-200 shadow-xs transition-colors flex items-center justify-center gap-2">
+                            <Upload className="w-3.5 h-3.5 text-[#087F5B]" />
+                            <span>{isUploading ? `Uploading ${pct}%...` : card.buttonText}</span>
+                            <input
+                              type="file"
+                              accept={card.accept}
+                              className="hidden"
+                              disabled={isUploading}
+                              onChange={(e) => {
+                                const f = e.target.files?.[0];
+                                e.currentTarget.value = '';
+                                if (f) {
+                                  handleImageFileUpload(f, card.key, (url) =>
+                                    setSettingsData((prev) => ({ ...prev, [card.field]: url }))
+                                  );
+                                }
+                              }}
+                            />
+                          </label>
+                          {cardError ? (
+                            <p className="text-[11px] text-red-600 leading-snug">{cardError}</p>
+                          ) : (
+                            <p className="text-[10px] text-[#68736F] text-center">
+                              {card.isFavicon ? 'ICO, SVG, or PNG (up to 15MB)' : 'SVG, PNG, WEBP, or JPG (up to 15MB)'}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             </div>
@@ -2062,6 +2146,129 @@ function EgertonCmsAdminDashboardContent() {
                     />
                   </div>
 
+                  {/* Gallery Hero Background Image + Scrim Controls */}
+                  <div className="md:col-span-2 pt-3 border-t border-[#E2E5E2] space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <label className="text-xs font-bold uppercase tracking-wider text-[#17201D] block">
+                          Gallery Page Hero Cover Photo
+                        </label>
+                        <p className="text-[11px] text-[#68736F]">
+                          Displayed behind the Gallery hero headline. Leave blank to auto-select a Gallery Hero frame.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-stone-100 hover:bg-stone-200 text-[#17201D] text-xs font-semibold rounded-lg border border-stone-200 cursor-pointer">
+                          <Upload className="w-3.5 h-3.5 text-[#087F5B]" />
+                          <span>
+                            {uploadingKey === 'gallery-hero-bg'
+                              ? `${uploadProgress['gallery-hero-bg'] || 0}%`
+                              : 'Upload Cover'}
+                          </span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              e.currentTarget.value = '';
+                              if (f) {
+                                handleImageFileUpload(f, 'gallery-hero-bg', (url) =>
+                                  setGalleryData((prev) => ({ ...prev, heroCoverImage: url }))
+                                );
+                              }
+                            }}
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setCmsGalleryPickerTarget('galleryHero')}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#EAF7F2] hover:bg-[#D5EFE5] text-[#087F5B] text-xs font-semibold rounded-lg border border-[#BFE6D7] cursor-pointer"
+                        >
+                          <ImageIcon className="w-3.5 h-3.5" />
+                          <span>Choose from Gallery</span>
+                        </button>
+                        {galleryData.heroCoverImage && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setGalleryData((prev) => ({ ...prev, heroCoverImage: '' }))
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white hover:bg-rose-50 text-rose-600 text-xs font-semibold rounded-lg border border-stone-200 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                            <span>Clear</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-4 gap-3 items-center">
+                      <div className="h-24 rounded-lg overflow-hidden bg-stone-200 border border-[#E2E5E2] flex items-center justify-center">
+                        {galleryData.heroCoverImage &&
+                        !isDisallowedImageHost(galleryData.heroCoverImage) ? (
+                          <img
+                            src={galleryData.heroCoverImage}
+                            alt="Gallery hero preview"
+                            className="w-full h-full object-cover"
+                            style={{ objectPosition: galleryData.heroFocalPoint || 'center center' }}
+                          />
+                        ) : (
+                          <span className="text-[11px] font-medium text-stone-500 px-2 text-center">
+                            No Cover Set (Auto Gallery/Gradient)
+                          </span>
+                        )}
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-semibold text-[#68736F]">
+                          Image URL (Firebase Storage)
+                        </label>
+                        <input
+                          type="url"
+                          value={galleryData.heroCoverImage || ''}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setGalleryData((prev) => ({ ...prev, heroCoverImage: val }));
+                          }}
+                          placeholder="https://firebasestorage.googleapis.com/..."
+                          className="w-full bg-white border border-[#E2E5E2] rounded-lg px-3 py-1.5 text-xs text-[#17201D]"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-semibold text-[#68736F]">Focal Point</label>
+                        <select
+                          value={galleryData.heroFocalPoint || 'center center'}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setGalleryData((prev) => ({ ...prev, heroFocalPoint: val }));
+                          }}
+                          className="w-full bg-white border border-[#E2E5E2] rounded-lg px-3 py-1.5 text-xs text-[#17201D]"
+                        >
+                          <option value="center center">Center</option>
+                          <option value="center top">Top Center</option>
+                          <option value="center bottom">Bottom Center</option>
+                          <option value="left center">Left Focus</option>
+                          <option value="right center">Right Focus</option>
+                        </select>
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-semibold text-[#68736F]">Scrim Contrast</label>
+                        <select
+                          value={galleryData.heroContrastMode || 'auto'}
+                          onChange={(e) => {
+                            const val = e.target.value as HeroContrastMode;
+                            setGalleryData((prev) => ({ ...prev, heroContrastMode: val }));
+                          }}
+                          className="w-full bg-white border border-[#E2E5E2] rounded-lg px-3 py-1.5 text-xs text-[#17201D]"
+                        >
+                          <option value="auto">Auto (Luminance)</option>
+                          <option value="medium">Medium Scrim</option>
+                          <option value="high">High Contrast Scrim</option>
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+
                   {/* Category Taxonomy Manager */}
                   <div className="md:col-span-2 pt-2 border-t border-[#E2E5E2] space-y-2.5">
                     <label className="text-xs font-semibold text-[#17201D] block">
@@ -2170,17 +2377,20 @@ function EgertonCmsAdminDashboardContent() {
                           id: `photo-${Date.now()}`,
                           title: 'New Trail Expedition Frame',
                           caption: 'Documenting riders on campus singletrack...',
+                          altText: 'Egerton Campus Cruisers cyclists on campus singletrack trail',
                           category: normalizedGalleryCategories[0] || 'Expeditions',
-                          imageUrl: 'https://images.unsplash.com/photo-1544161515-4ab6ce6db874?auto=format&fit=crop&w=1200&q=80',
+                          imageUrl: '',
                           photographer: 'Student Media Marshal',
                           location: 'Egerton University Main Campus',
                           aspectRatio: 'landscape',
+                          focalPoint: 'center center',
+                          placements: ['gallery_only'],
                           featured: false,
                           isPublished: true,
                           order: (galleryData.items?.length || 0) + 1,
                           createdAt: new Date().toISOString(),
                         };
-                        setGalleryData({ ...galleryData, items: [newItem, ...(galleryData.items || [])] });
+                        setGalleryData((prev) => ({ ...prev, items: [newItem, ...(prev.items || [])] }));
                         showToast('Added photo slot to top of gallery.');
                       }}
                       className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-stone-50 text-stone-700 text-xs font-semibold uppercase tracking-wider border border-stone-200 shadow-xs cursor-pointer"
@@ -2259,15 +2469,57 @@ function EgertonCmsAdminDashboardContent() {
                 ) : (
                   filteredGalleryItems.map((item) => {
                     const uploadKey = `gallery_photo_${item.id}`;
+                    const heroReady = isHeroEligibleMedia(item);
+                    const hasValidUrl = Boolean(item.imageUrl && !isDisallowedImageHost(item.imageUrl));
+                    const currentPlacements = Array.isArray(item.placements) ? item.placements : [];
+                    const updateItem = (patch: Partial<GalleryMediaItem>) => {
+                      setGalleryData((prev) => ({
+                        ...prev,
+                        items: (prev.items || []).map((entry) =>
+                          entry.id === item.id ? { ...entry, ...patch } : entry
+                        ),
+                      }));
+                    };
                     return (
                       <div
                         key={item.id}
                         className="bg-white border border-[#E2E5E2] rounded-xl p-4 flex flex-col md:flex-row gap-4 items-start shadow-[0_1px_2px_rgba(0,0,0,0.02)] min-w-0"
                       >
-                        <div className="w-full md:w-44 shrink-0 space-y-2">
-                          <div className="relative aspect-[4/3] rounded-lg overflow-hidden bg-stone-100 border border-[#E2E5E2]">
-                            <img src={item.imageUrl} alt={item.title} className="w-full h-full object-cover" />
+                        <div className="w-full md:w-48 shrink-0 space-y-2">
+                          <div className="relative aspect-[4/3] rounded-lg overflow-hidden bg-stone-100 border border-[#E2E5E2] flex items-center justify-center">
+                            {hasValidUrl ? (
+                              <img
+                                src={item.imageUrl}
+                                alt={item.altText || item.title}
+                                className="w-full h-full object-cover"
+                                style={{ objectPosition: item.focalPoint || 'center center' }}
+                              />
+                            ) : (
+                              <div className="flex flex-col items-center justify-center gap-1 p-3 text-center text-stone-400">
+                                <ImageIcon className="w-6 h-6" />
+                                <span className="text-[11px] font-medium">
+                                  Upload photo to Firebase Storage
+                                </span>
+                              </div>
+                            )}
+                            {heroReady && (
+                              <span className="absolute top-2 left-2 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#087F5B]/95 text-white text-[10px] font-semibold shadow-xs">
+                                <Sparkles className="w-2.5 h-2.5" />
+                                <span>Hero Ready</span>
+                              </span>
+                            )}
                           </div>
+
+                          {(item.width && item.height) || typeof item.luminance === 'number' ? (
+                            <div className="flex items-center justify-between text-[10px] text-[#68736F] px-1">
+                              <span>
+                                {item.width && item.height ? `${item.width}x${item.height}px` : item.aspectRatio}
+                              </span>
+                              {typeof item.luminance === 'number' && (
+                                <span>Lum {Math.round(item.luminance * 100)}%</span>
+                              )}
+                            </div>
+                          ) : null}
 
                           <label className="flex items-center justify-center gap-1.5 w-full py-1.5 px-3 rounded-lg bg-white hover:bg-stone-50 text-xs text-stone-700 border border-stone-200 cursor-pointer shadow-xs transition-colors text-center">
                             <Upload className="w-3.5 h-3.5 text-[#087F5B]" />
@@ -2278,15 +2530,24 @@ function EgertonCmsAdminDashboardContent() {
                               className="hidden"
                               onChange={(e) => {
                                 const file = e.target.files?.[0];
+                                e.currentTarget.value = '';
                                 if (file) {
-                                  handleImageFileUpload(file, uploadKey, (url) => {
-                                    const updated = [...galleryData.items];
-                                    const matchIdx = updated.findIndex((i) => i.id === item.id);
-                                    if (matchIdx >= 0) {
-                                      updated[matchIdx] = { ...item, imageUrl: url };
-                                      setGalleryData({ ...galleryData, items: updated });
+                                  handleImageFileUpload(
+                                    file,
+                                    uploadKey,
+                                    (url) => updateItem({ imageUrl: url }),
+                                    (meta) => {
+                                      const ratio = meta.width && meta.height ? meta.width / meta.height : 1;
+                                      const derivedAspect: GalleryMediaItem['aspectRatio'] =
+                                        ratio >= 1.7 ? 'wide' : ratio >= 1.15 ? 'landscape' : ratio <= 0.85 ? 'portrait' : 'square';
+                                      updateItem({
+                                        width: meta.width,
+                                        height: meta.height,
+                                        luminance: meta.luminance,
+                                        aspectRatio: derivedAspect,
+                                      });
                                     }
-                                  });
+                                  );
                                 }
                               }}
                             />
@@ -2300,14 +2561,7 @@ function EgertonCmsAdminDashboardContent() {
                               <input
                                 type="text"
                                 value={item.title}
-                                onChange={(e) => {
-                                  const updated = [...galleryData.items];
-                                  const matchIdx = updated.findIndex((i) => i.id === item.id);
-                                  if (matchIdx >= 0) {
-                                    updated[matchIdx] = { ...item, title: e.target.value };
-                                    setGalleryData({ ...galleryData, items: updated });
-                                  }
-                                }}
+                                onChange={(e) => updateItem({ title: e.target.value })}
                                 className="w-full bg-stone-50/60 border border-[#E2E5E2] rounded-lg px-3 py-1.5 text-xs text-[#17201D]"
                               />
                             </div>
@@ -2316,14 +2570,7 @@ function EgertonCmsAdminDashboardContent() {
                               <label className="text-[11px] font-semibold text-[#68736F]">Category</label>
                               <select
                                 value={item.category}
-                                onChange={(e) => {
-                                  const updated = [...galleryData.items];
-                                  const matchIdx = updated.findIndex((i) => i.id === item.id);
-                                  if (matchIdx >= 0) {
-                                    updated[matchIdx] = { ...item, category: e.target.value };
-                                    setGalleryData({ ...galleryData, items: updated });
-                                  }
-                                }}
+                                onChange={(e) => updateItem({ category: e.target.value })}
                                 className="w-full bg-stone-50/60 border border-[#E2E5E2] rounded-lg px-3 py-1.5 text-xs text-[#17201D]"
                               >
                                 {normalizedGalleryCategories.map((cat) => (
@@ -2337,14 +2584,18 @@ function EgertonCmsAdminDashboardContent() {
                               <textarea
                                 rows={2}
                                 value={item.caption}
-                                onChange={(e) => {
-                                  const updated = [...galleryData.items];
-                                  const matchIdx = updated.findIndex((i) => i.id === item.id);
-                                  if (matchIdx >= 0) {
-                                    updated[matchIdx] = { ...item, caption: e.target.value };
-                                    setGalleryData({ ...galleryData, items: updated });
-                                  }
-                                }}
+                                onChange={(e) => updateItem({ caption: e.target.value })}
+                                className="w-full bg-stone-50/60 border border-[#E2E5E2] rounded-lg px-3 py-1.5 text-xs text-[#17201D]"
+                              />
+                            </div>
+
+                            <div className="space-y-1">
+                              <label className="text-[11px] font-semibold text-[#68736F]">Alt Text (Accessibility &amp; SEO)</label>
+                              <input
+                                type="text"
+                                value={item.altText || ''}
+                                onChange={(e) => updateItem({ altText: e.target.value })}
+                                placeholder="Describe cyclists, location, and lighting..."
                                 className="w-full bg-stone-50/60 border border-[#E2E5E2] rounded-lg px-3 py-1.5 text-xs text-[#17201D]"
                               />
                             </div>
@@ -2354,14 +2605,7 @@ function EgertonCmsAdminDashboardContent() {
                               <input
                                 type="text"
                                 value={item.photographer || ''}
-                                onChange={(e) => {
-                                  const updated = [...galleryData.items];
-                                  const matchIdx = updated.findIndex((i) => i.id === item.id);
-                                  if (matchIdx >= 0) {
-                                    updated[matchIdx] = { ...item, photographer: e.target.value };
-                                    setGalleryData({ ...galleryData, items: updated });
-                                  }
-                                }}
+                                onChange={(e) => updateItem({ photographer: e.target.value })}
                                 className="w-full bg-stone-50/60 border border-[#E2E5E2] rounded-lg px-3 py-1.5 text-xs text-[#17201D]"
                               />
                             </div>
@@ -2371,31 +2615,69 @@ function EgertonCmsAdminDashboardContent() {
                               <input
                                 type="text"
                                 value={item.location || ''}
-                                onChange={(e) => {
-                                  const updated = [...galleryData.items];
-                                  const matchIdx = updated.findIndex((i) => i.id === item.id);
-                                  if (matchIdx >= 0) {
-                                    updated[matchIdx] = { ...item, location: e.target.value };
-                                    setGalleryData({ ...galleryData, items: updated });
-                                  }
-                                }}
+                                onChange={(e) => updateItem({ location: e.target.value })}
                                 className="w-full bg-stone-50/60 border border-[#E2E5E2] rounded-lg px-3 py-1.5 text-xs text-[#17201D]"
                               />
                             </div>
 
-                            <div className="flex items-center justify-between pt-3">
+                            <div className="space-y-1">
+                              <label className="text-[11px] font-semibold text-[#68736F]">Focal Point</label>
+                              <select
+                                value={item.focalPoint || 'center center'}
+                                onChange={(e) => updateItem({ focalPoint: e.target.value })}
+                                className="w-full bg-stone-50/60 border border-[#E2E5E2] rounded-lg px-3 py-1.5 text-xs text-[#17201D]"
+                              >
+                                <option value="center center">Center</option>
+                                <option value="center top">Top Center</option>
+                                <option value="center bottom">Bottom Center</option>
+                                <option value="left center">Left Focus</option>
+                                <option value="right center">Right Focus</option>
+                              </select>
+                            </div>
+
+                            <div className="sm:col-span-2 space-y-1">
+                              <label className="text-[11px] font-semibold text-[#68736F] block">
+                                Eligible Hero &amp; Banner Placements
+                              </label>
+                              <div className="flex flex-wrap gap-1.5">
+                                {GALLERY_PLACEMENT_LABELS.map((place) => {
+                                  const checked = currentPlacements.includes(place.key);
+                                  return (
+                                    <label
+                                      key={`${item.id}-place-${place.key}`}
+                                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-medium cursor-pointer transition-colors ${
+                                        checked
+                                          ? 'bg-[#EAF7F2] border-[#087F5B]/40 text-[#087F5B]'
+                                          : 'bg-stone-50 border-[#E2E5E2] text-[#68736F]'
+                                      }`}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={(e) => {
+                                          const base = currentPlacements.filter((p) => p !== 'gallery_only');
+                                          const next = e.target.checked
+                                            ? Array.from(new Set([...base, place.key]))
+                                            : base.filter((p) => p !== place.key);
+                                          updateItem({
+                                            placements: (next.length > 0 ? next : ['gallery_only']) as GalleryPlacement[],
+                                          });
+                                        }}
+                                        className="rounded border-[#E2E5E2] text-[#087F5B] focus:ring-[#087F5B]"
+                                      />
+                                      <span>{place.label}</span>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center justify-between pt-3 sm:col-span-3 border-t border-[#E2E5E2]/60">
                               <label className="flex items-center gap-2 cursor-pointer text-xs text-[#17201D]">
                                 <input
                                   type="checkbox"
                                   checked={item.isPublished !== false}
-                                  onChange={(e) => {
-                                    const updated = [...galleryData.items];
-                                    const matchIdx = updated.findIndex((i) => i.id === item.id);
-                                    if (matchIdx >= 0) {
-                                      updated[matchIdx] = { ...item, isPublished: e.target.checked };
-                                      setGalleryData({ ...galleryData, items: updated });
-                                    }
-                                  }}
+                                  onChange={(e) => updateItem({ isPublished: e.target.checked })}
                                   className="rounded border-[#E2E5E2] text-[#087F5B] focus:ring-[#087F5B]"
                                 />
                                 <span>Published</span>
@@ -2478,6 +2760,129 @@ function EgertonCmsAdminDashboardContent() {
                       }
                       className="w-full bg-white border border-[#E2E5E2] rounded-xl px-3.5 py-2 text-sm text-[#17201D]"
                     />
+                  </div>
+
+                  {/* Blog Hero Background & Adaptive Scrim Controls */}
+                  <div className="md:col-span-2 p-4 rounded-xl bg-stone-50/70 border border-[#E2E5E2] space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <label className="text-xs font-semibold text-[#17201D] block">
+                          Blog &amp; Stories Hero Background Photo
+                        </label>
+                        <p className="text-[11px] text-[#68736F]">
+                          Pick a landscape photo from Firebase Gallery or upload directly for /egerton/blog.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-stone-50 text-stone-700 text-xs font-semibold rounded-lg border border-stone-200 cursor-pointer">
+                          <Upload className="w-3.5 h-3.5 text-[#087F5B]" />
+                          <span>
+                            {uploadingKey === 'blog-hero-bg'
+                              ? `${uploadProgress['blog-hero-bg'] || 0}%`
+                              : 'Upload Hero'}
+                          </span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              e.currentTarget.value = '';
+                              if (f) {
+                                handleImageFileUpload(f, 'blog-hero-bg', (url) =>
+                                  setBlogData((prev) => ({ ...prev, heroBackgroundImage: url }))
+                                );
+                              }
+                            }}
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setCmsGalleryPickerTarget('blogHero')}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#EAF7F2] hover:bg-[#D5EFE5] text-[#087F5B] text-xs font-semibold rounded-lg border border-[#BFE6D7] cursor-pointer"
+                        >
+                          <ImageIcon className="w-3.5 h-3.5" />
+                          <span>Choose from Gallery</span>
+                        </button>
+                        {blogData.heroBackgroundImage && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setBlogData((prev) => ({ ...prev, heroBackgroundImage: '' }))
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white hover:bg-rose-50 text-rose-600 text-xs font-semibold rounded-lg border border-stone-200 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                            <span>Clear</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-4 gap-3 items-center">
+                      <div className="h-24 rounded-lg overflow-hidden bg-stone-200 border border-[#E2E5E2] flex items-center justify-center">
+                        {blogData.heroBackgroundImage &&
+                        !isDisallowedImageHost(blogData.heroBackgroundImage) ? (
+                          <img
+                            src={blogData.heroBackgroundImage}
+                            alt="Blog hero preview"
+                            className="w-full h-full object-cover"
+                            style={{ objectPosition: blogData.heroFocalPoint || 'center center' }}
+                          />
+                        ) : (
+                          <span className="text-[11px] font-medium text-stone-500 px-2 text-center">
+                            No Hero Image (Gallery/Gradient Fallback)
+                          </span>
+                        )}
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-semibold text-[#68736F]">
+                          Image URL (Firebase Storage)
+                        </label>
+                        <input
+                          type="url"
+                          value={blogData.heroBackgroundImage || ''}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setBlogData((prev) => ({ ...prev, heroBackgroundImage: val }));
+                          }}
+                          placeholder="https://firebasestorage.googleapis.com/..."
+                          className="w-full bg-white border border-[#E2E5E2] rounded-lg px-3 py-1.5 text-xs text-[#17201D]"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-semibold text-[#68736F]">Focal Point</label>
+                        <select
+                          value={blogData.heroFocalPoint || 'center center'}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setBlogData((prev) => ({ ...prev, heroFocalPoint: val }));
+                          }}
+                          className="w-full bg-white border border-[#E2E5E2] rounded-lg px-3 py-1.5 text-xs text-[#17201D]"
+                        >
+                          <option value="center center">Center</option>
+                          <option value="center top">Top Center</option>
+                          <option value="center bottom">Bottom Center</option>
+                          <option value="left center">Left Focus</option>
+                          <option value="right center">Right Focus</option>
+                        </select>
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-semibold text-[#68736F]">Scrim Contrast</label>
+                        <select
+                          value={blogData.heroContrastMode || 'auto'}
+                          onChange={(e) => {
+                            const val = e.target.value as HeroContrastMode;
+                            setBlogData((prev) => ({ ...prev, heroContrastMode: val }));
+                          }}
+                          className="w-full bg-white border border-[#E2E5E2] rounded-lg px-3 py-1.5 text-xs text-[#17201D]"
+                        >
+                          <option value="auto">Auto (Luminance)</option>
+                          <option value="medium">Medium Scrim</option>
+                          <option value="high">High Contrast Scrim</option>
+                        </select>
+                      </div>
+                    </div>
                   </div>
 
                   <div className="md:col-span-2 pt-3 border-t border-[#E2E5E2] space-y-2.5">
@@ -3132,23 +3537,41 @@ function EgertonCmsAdminDashboardContent() {
                     <input
                       type="url"
                       value={settingsData.ogImageUrl || ''}
-                      onChange={(e) => setSettingsData({ ...settingsData, ogImageUrl: e.target.value })}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setSettingsData((prev) => ({ ...prev, ogImageUrl: val }));
+                      }}
                       placeholder="https://... 1200x630 share image"
                       className="w-full bg-white border border-[#E2E5E2] rounded-xl px-3.5 py-2 text-sm text-[#17201D]"
                     />
-                    <label className="inline-flex items-center gap-2 px-4 py-2 bg-white hover:bg-stone-50 text-stone-700 text-xs font-semibold rounded-xl cursor-pointer border border-stone-200 shadow-xs transition-colors">
-                      <Upload className="w-4 h-4 text-[#087F5B]" />
-                      <span>Upload Social Share Banner</span>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        className="hidden"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          if (f) handleImageFileUpload(f, 'og-image', (url) => setSettingsData({ ...settingsData, ogImageUrl: url }));
-                        }}
-                      />
-                    </label>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="inline-flex items-center gap-2 px-4 py-2 bg-white hover:bg-stone-50 text-stone-700 text-xs font-semibold rounded-xl cursor-pointer border border-stone-200 shadow-xs transition-colors">
+                        <Upload className="w-4 h-4 text-[#087F5B]" />
+                        <span>Upload Social Share Banner</span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            e.currentTarget.value = '';
+                            if (f) {
+                              handleImageFileUpload(f, 'og-image', (url) =>
+                                setSettingsData((prev) => ({ ...prev, ogImageUrl: url }))
+                              );
+                            }
+                          }}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setCmsGalleryPickerTarget('seoOg')}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#EAF7F2] hover:bg-[#D5EFE5] text-[#087F5B] text-xs font-semibold rounded-xl border border-[#BFE6D7] transition-colors cursor-pointer"
+                      >
+                        <ImageIcon className="w-4 h-4" />
+                        <span>Choose from Gallery</span>
+                      </button>
+                    </div>
                   </div>
 
                   <div className="rounded-xl overflow-hidden border border-[#E2E5E2] bg-stone-50">
@@ -3738,6 +4161,43 @@ function EgertonCmsAdminDashboardContent() {
             </div>
           </div>
         </div>
+        <GalleryPickerModal
+          isOpen={cmsGalleryPickerTarget !== null}
+          onClose={() => setCmsGalleryPickerTarget(null)}
+          galleryItems={galleryData.items || []}
+          orgId={activeOrgId}
+          preferredPlacement={
+            cmsGalleryPickerTarget === 'galleryHero'
+              ? 'gallery_hero'
+              : cmsGalleryPickerTarget === 'blogHero'
+              ? 'blog_hero'
+              : undefined
+          }
+          title={
+            cmsGalleryPickerTarget === 'galleryHero'
+              ? 'Choose Gallery Hero Background'
+              : cmsGalleryPickerTarget === 'blogHero'
+              ? 'Choose Blog Hero Background'
+              : 'Choose Social Share (OG) Banner'
+          }
+          onSelect={(item) => {
+            if (cmsGalleryPickerTarget === 'galleryHero') {
+              setGalleryData((prev) => ({
+                ...prev,
+                heroCoverImage: item.imageUrl,
+                heroFocalPoint: item.focalPoint || prev.heroFocalPoint || 'center center',
+              }));
+            } else if (cmsGalleryPickerTarget === 'blogHero') {
+              setBlogData((prev) => ({
+                ...prev,
+                heroBackgroundImage: item.imageUrl,
+                heroFocalPoint: item.focalPoint || prev.heroFocalPoint || 'center center',
+              }));
+            } else if (cmsGalleryPickerTarget === 'seoOg') {
+              setSettingsData((prev) => ({ ...prev, ogImageUrl: item.imageUrl }));
+            }
+          }}
+        />
       </SidebarLayout>
     </AdminGuard>
   );

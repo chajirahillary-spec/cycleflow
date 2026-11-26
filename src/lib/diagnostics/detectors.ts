@@ -258,8 +258,77 @@ export async function runDetectors(): Promise<DetectorRunSummary> {
     return degraded;
   });
 
+  // 7. Financial & data integrity drift detectors (Phase 5) ──────────────────
+  await safe('integrity_paid_without_payment', async () => {
+    const snap = await db
+      .collection('bookings')
+      .where('paymentStatus', '==', 'PAID')
+      .orderBy('paymentConfirmedAt', 'desc')
+      .limit(80)
+      .get()
+      .catch(() => db.collection('bookings').where('paymentStatus', '==', 'PAID').limit(50).get());
+
+    const missingIds: string[] = [];
+    for (const bDoc of snap.docs) {
+      const pSnap = await db.collection('payments').where('bookingId', '==', bDoc.id).limit(1).get();
+      if (pSnap.empty) missingIds.push(bDoc.data().bookingCode || bDoc.id);
+    }
+
+    if (missingIds.length > 0) {
+      aggregateActive.add('integrity_paid_without_payment');
+      await raiseAggregate('integrity_paid_without_payment', 'PAID bookings without payment ledger rows', {
+        message: `${missingIds.length} PAID booking(s) lack linked payment records (${missingIds.slice(0, 5).join(', ')}).`,
+        severity: 'P1',
+        area: 'mpesa',
+        code: 'DETECTOR_PAID_WITHOUT_PAYMENT',
+        context: { count: missingIds.length, sample: missingIds.slice(0, 10) },
+      });
+    }
+    return missingIds.length;
+  });
+
+  await safe('integrity_payment_without_receipt', async () => {
+    const snap = await db
+      .collection('payments')
+      .where('createdAt', '>=', hoursAgo(24))
+      .orderBy('createdAt', 'desc')
+      .limit(100)
+      .get()
+      .catch(() => ({ docs: [] as FirebaseFirestore.QueryDocumentSnapshot[] }));
+
+    const missing: string[] = [];
+    for (const pDoc of snap.docs) {
+      const p = pDoc.data();
+      const status = String(p.status || '').toUpperCase();
+      const cash = Number(p.cashAmount ?? p.amount ?? 0) || 0;
+      if ((status === 'COMPLETED' || status === 'PAID') && cash > 0 && !p.receiptId) {
+        missing.push(pDoc.id);
+      }
+    }
+
+    if (missing.length > 0) {
+      aggregateActive.add('integrity_payment_without_receipt');
+      await raiseAggregate('integrity_payment_without_receipt', 'Monetary payments missing official receipt', {
+        message: `${missing.length} recent monetary payment(s) have no linked receipt in receipts/.`,
+        severity: 'P1',
+        area: 'mpesa',
+        code: 'DETECTOR_PAYMENT_WITHOUT_RECEIPT',
+        context: { count: missing.length, sample: missing.slice(0, 10) },
+      });
+    }
+    return missing.length;
+  });
+
   // ── Auto-resolve aggregate issues whose condition has cleared ──
-  const aggregateNames = ['stuck_stk', 'orphan_callbacks', 'failure_spike', 'provider_degraded_daraja', 'provider_degraded_gemini'];
+  const aggregateNames = [
+    'stuck_stk',
+    'orphan_callbacks',
+    'failure_spike',
+    'provider_degraded_daraja',
+    'provider_degraded_gemini',
+    'integrity_paid_without_payment',
+    'integrity_payment_without_receipt',
+  ];
   for (const name of aggregateNames) {
     if (aggregateActive.has(name)) continue;
     try {
@@ -269,6 +338,8 @@ export async function runDetectors(): Promise<DetectorRunSummary> {
         failure_spike: 'DETECTOR_FAILURE_SPIKE',
         provider_degraded_daraja: 'DETECTOR_PROVIDER_DEGRADED',
         provider_degraded_gemini: 'DETECTOR_PROVIDER_DEGRADED',
+        integrity_paid_without_payment: 'DETECTOR_PAID_WITHOUT_PAYMENT',
+        integrity_payment_without_receipt: 'DETECTOR_PAYMENT_WITHOUT_RECEIPT',
       };
       const fp = detectorFingerprint({ detectorKey: name, code: codeByName[name], routeKey: `detector.${name}` });
       const ref = db.collection(DIAGNOSTICS_COLLECTIONS.issues).doc(fp);

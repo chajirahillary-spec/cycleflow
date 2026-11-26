@@ -24,6 +24,7 @@ export interface ImageOptimizationResult {
   file: File;
   width: number;
   height: number;
+  luminance?: number;
   mimeType: string;
   originalSizeBytes: number;
   optimizedSizeBytes: number;
@@ -224,6 +225,29 @@ export async function optimizeImageForWeb(
   canvas.height = targetHeight;
   const ctx = canvas.getContext('2d', { alpha: true });
 
+  const computeLuminance = (): number | undefined => {
+    try {
+      const sampleCanvas = document.createElement('canvas');
+      sampleCanvas.width = 32;
+      sampleCanvas.height = 32;
+      const sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
+      if (!sampleCtx) return undefined;
+      sampleCtx.drawImage(img, 0, 0, 32, 32);
+      const data = sampleCtx.getImageData(0, 0, 32, 32).data;
+      let total = 0;
+      const pixels = data.length / 4;
+      for (let i = 0; i < data.length; i += 4) {
+        const lum = (0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]) / 255;
+        total += lum;
+      }
+      return pixels > 0 ? Number((total / pixels).toFixed(3)) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const luminance = computeLuminance();
+
   if (!ctx) {
     return {
       file,
@@ -234,6 +258,7 @@ export async function optimizeImageForWeb(
       optimizedSizeBytes: originalSizeBytes,
       compressionRatio: 1,
       wasOptimized: false,
+      luminance,
     };
   }
 
@@ -259,6 +284,7 @@ export async function optimizeImageForWeb(
       optimizedSizeBytes: originalSizeBytes,
       compressionRatio: 1,
       wasOptimized: false,
+      luminance,
     };
   }
 
@@ -273,6 +299,7 @@ export async function optimizeImageForWeb(
       optimizedSizeBytes: originalSizeBytes,
       compressionRatio: 1,
       wasOptimized: false,
+      luminance,
     };
   }
 
@@ -301,5 +328,6 @@ export async function optimizeImageForWeb(
     optimizedSizeBytes,
     compressionRatio,
     wasOptimized: true,
+    luminance,
   };
 }

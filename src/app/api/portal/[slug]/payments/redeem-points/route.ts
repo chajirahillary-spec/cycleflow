@@ -1,8 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue } from 'firebase-admin/firestore';
-import { generatePhoneLookupKeys } from '@/lib/phoneUtils';
+import { verifyApiAuth } from '@/lib/firebase/authServer';
+import { isSameCanonicalPhone } from '@/lib/phoneUtils';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
+import { lookupCustomerByPhone } from '@/lib/customerResolver';
+import { getLoyaltyConfig } from '@/lib/loyaltyEngine';
+import { calculateLoyaltyRedemption } from '@/lib/loyaltyMeter';
 
 type RouteContext = { params: Promise<{ slug: string }> };
 
@@ -38,26 +42,61 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
 
     const businessId = bizDoc.id;
     const bookingRef = adminDb.collection('bookings').doc(bookingId);
-
-    // 2. Resolve Customer by phone (if provided)
-    let customerDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null;
-    if (phone) {
-      const phoneKeys = generatePhoneLookupKeys(phone).slice(0, 30);
-      const custSnap = await adminDb
-        .collection('customers')
-        .where('businessId', '==', businessId)
-        .where('phone', 'in', phoneKeys)
-        .limit(1)
-        .get();
-
-      if (!custSnap.empty) {
-        customerDoc = custSnap.docs[0];
-      }
+    const bookingPreSnap = await bookingRef.get();
+    if (!bookingPreSnap.exists) {
+      return NextResponse.json({ error: 'Booking not found' }, { status: 404 });
+    }
+    const bookingPreData = bookingPreSnap.data()!;
+    if (bookingPreData.businessId !== businessId) {
+      return NextResponse.json({ error: 'Unauthorized booking access' }, { status: 403 });
     }
 
+    const targetPhone = phone || bookingPreData.customerPhone || '';
+
+    // 2. Security Gate: Must be authenticated business staff OR the verified customer owning this phone
+    const staffAuth = await verifyApiAuth(req, { requiredBusinessId: businessId }).catch(() => null);
+    const isStaff = Boolean(staffAuth && !staffAuth.errorResponse);
+    let actorLabel = staffAuth?.authContext?.email || staffAuth?.authContext?.uid || 'customer_self_service';
+
+    if (!isStaff) {
+      const callerAuth = await verifyApiAuth(req, { skipBusinessCheck: true }).catch(() => null);
+      if (!callerAuth || callerAuth.errorResponse || !callerAuth.authContext) {
+        return NextResponse.json(
+          { error: 'Authentication required: Please sign in with your verified rider account to redeem loyalty points or vouchers.' },
+          { status: 401 }
+        );
+      }
+
+      const userDoc = await adminDb.collection('users').doc(callerAuth.authContext.uid).get();
+      const verifiedPhone = userDoc.data()?.phone;
+      const matchesRequested = targetPhone ? isSameCanonicalPhone(verifiedPhone, targetPhone) : false;
+      const matchesBooking = bookingPreData.customerPhone
+        ? isSameCanonicalPhone(verifiedPhone, bookingPreData.customerPhone)
+        : false;
+      const matchesUserId = bookingPreData.userId && bookingPreData.userId === callerAuth.authContext.uid;
+
+      if (!matchesRequested && !matchesBooking && !matchesUserId) {
+        return NextResponse.json(
+          { error: 'Forbidden: Your verified account does not own this booking or loyalty balance.' },
+          { status: 403 }
+        );
+      }
+      actorLabel = `customer:${callerAuth.authContext.uid}`;
+    }
+
+    // 3. Load Firestore-driven rewards configuration & customer records before transaction
+    const [{ rewards }, phoneLookup] = await Promise.all([
+      getLoyaltyConfig(businessId),
+      targetPhone
+        ? lookupCustomerByPhone(businessId, targetPhone)
+        : Promise.resolve({ primaryDoc: null, allDocs: [], canonicalPhone: '' }),
+    ]);
+
+    const cleanVoucher = typeof voucherCode === 'string' ? voucherCode.trim().toUpperCase() : '';
     let resultPayload: any = null;
 
     await adminDb.runTransaction(async (transaction) => {
+      // ALL READS FIRST
       const bSnap = await transaction.get(bookingRef);
       if (!bSnap.exists) {
         throw new Error('Booking not found');
@@ -73,82 +112,119 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       }
 
       const totalFare = Number(booking.totalFare ?? booking.amountExpected ?? 0);
-      const currentPaid = Number(booking.amountPaid || 0);
+      const currentCashPaid =
+        booking.paidCashAmount !== undefined && booking.paidCashAmount !== null
+          ? Number(booking.paidCashAmount) || 0
+          : Math.max(0, (Number(booking.amountPaid) || 0) - (Number(booking.loyaltyDiscountAmount) || 0));
       const currentDiscount = Number(booking.loyaltyDiscountAmount || 0);
-      const remainingDue = Math.max(0, totalFare - currentPaid);
+      const remainingDue = Math.max(0, totalFare - currentDiscount - currentCashPaid);
 
       if (remainingDue <= 0) {
         throw new Error('Nothing due on this rental pass.');
       }
 
-      // Case A: Voucher Code Redemption
-      if (voucherCode && typeof voucherCode === 'string') {
-        const cleanVoucher = voucherCode.trim().toUpperCase();
-        const voucherQuery = adminDb!
-          .collection('loyaltyVouchers')
-          .where('businessId', '==', businessId)
-          .where('code', '==', cleanVoucher)
-          .where('status', '==', 'ACTIVE')
-          .limit(1);
+      const customerRef = booking.customerId
+        ? adminDb!.collection('customers').doc(booking.customerId)
+        : phoneLookup.primaryDoc
+        ? phoneLookup.primaryDoc.ref
+        : null;
 
-        const vSnap = await voucherQuery.get();
-        if (vSnap.empty) {
+      const duplicateRefs = phoneLookup.allDocs
+        .map((d) => d.ref)
+        .filter((r) => customerRef && r.id !== customerRef.id);
+
+      const voucherQuery = cleanVoucher
+        ? adminDb!
+            .collection('loyaltyVouchers')
+            .where('businessId', '==', businessId)
+            .where('code', '==', cleanVoucher)
+            .where('status', '==', 'ACTIVE')
+            .limit(1)
+        : null;
+
+      const [custSnap, voucherSnap, ...dupSnaps] = await Promise.all([
+        customerRef ? transaction.get(customerRef) : Promise.resolve(null),
+        voucherQuery ? transaction.get(voucherQuery) : Promise.resolve(null),
+        ...duplicateRefs.map((ref) => transaction.get(ref)),
+      ]);
+
+      // Case A: Voucher Code Redemption (transactional read ensures no race condition)
+      if (cleanVoucher) {
+        if (!voucherSnap || voucherSnap.empty) {
           throw new Error('Invalid, expired, or already redeemed voucher code.');
         }
 
-        const vDoc = vSnap.docs[0];
+        const vDoc = voucherSnap.docs[0];
         const vData = vDoc.data();
 
-        // Calculate voucher discount (e.g. FREE_HOUR = 50 KES, FULL_DAY_PASS = 300 KES, REFRESHMENT = 100 KES)
-        let voucherValue = 50;
-        if (vData.rewardType === 'FULL_DAY_PASS') voucherValue = 300;
-        else if (vData.rewardType === 'REFRESHMENT') voucherValue = 100;
-        else if (vData.rewardType === 'FREE_HOUR') voucherValue = 50;
+        // Check voucher ownership unless staff is applying it
+        if (!isStaff && targetPhone) {
+          const matchesOwner = vData.customerPhone ? isSameCanonicalPhone(vData.customerPhone, targetPhone) : true;
+          const matchesBeneficiary = vData.beneficiaryPhone
+            ? isSameCanonicalPhone(vData.beneficiaryPhone, targetPhone)
+            : false;
+          if (!matchesOwner && !matchesBeneficiary) {
+            throw new Error('This voucher belongs to a different customer account.');
+          }
+        }
+
+        let voucherValue = Number(vData.value) || 50;
+        if (vData.rewardType === 'FULL_DAY_PASS') voucherValue = Math.max(voucherValue, 300);
+        else if (vData.rewardType === 'REFRESHMENT') voucherValue = Math.max(voucherValue, 100);
+        else if (vData.rewardType === 'FREE_HOUR') voucherValue = Math.max(voucherValue, 50);
 
         const appliedDiscount = Math.min(voucherValue, remainingDue);
-        const newRemaining = Math.max(0, remainingDue - appliedDiscount);
+        const newDiscount = currentDiscount + appliedDiscount;
+        const netCollectible = Math.max(0, totalFare - newDiscount);
+        const newRemaining = Math.max(0, netCollectible - currentCashPaid);
         const isFullyPaid = newRemaining === 0;
 
-        // Mark voucher as redeemed
         transaction.update(vDoc.ref, {
           status: 'USED',
           usedAt: FieldValue.serverTimestamp(),
           usedBookingId: bookingId,
           usedBookingCode: booking.bookingCode,
+          usedBy: actorLabel,
           updatedAt: FieldValue.serverTimestamp(),
         });
 
-        // Update booking
         transaction.update(bookingRef, {
-          loyaltyDiscountAmount: currentDiscount + appliedDiscount,
-          amountPaid: currentPaid + appliedDiscount,
+          loyaltyDiscountAmount: newDiscount,
+          netCollectibleAmount: netCollectible,
+          outstandingBalance: newRemaining,
+          paidCashAmount: currentCashPaid,
+          amountPaid: currentCashPaid + newDiscount,
           loyaltyVoucherCode: cleanVoucher,
-          ...(isFullyPaid ? {
-            paymentStatus: 'PAID',
-            bookingStatus: 'COMPLETED',
-            paymentMethod: currentPaid > 0 ? 'mixed' : 'loyalty_points',
-            paymentConfirmedAt: FieldValue.serverTimestamp(),
-            paymentConfirmedBy: 'customer_voucher_self_service',
-          } : {}),
+          ...(isFullyPaid
+            ? {
+                paymentStatus: 'PAID',
+                bookingStatus: 'COMPLETED',
+                paymentMethod: currentCashPaid > 0 ? 'mixed' : 'loyalty_points',
+                paymentConfirmedAt: FieldValue.serverTimestamp(),
+                paymentConfirmedBy: actorLabel,
+              }
+            : {}),
           updatedAt: FieldValue.serverTimestamp(),
         });
 
-        // If fully paid, create payments ledger entry
         if (isFullyPaid) {
-          const paymentDocRef = adminDb!.collection('payments').doc();
+          const paymentDocRef = adminDb!.collection('payments').doc(`pay_${bookingId}_voucher_${cleanVoucher}`);
           transaction.set(paymentDocRef, {
             id: paymentDocRef.id,
             businessId,
             bookingId,
             bookingCode: booking.bookingCode,
-            customerId: booking.customerId || (customerDoc ? customerDoc.id : null),
+            customerId: booking.customerId || (custSnap?.exists ? custSnap.id : null),
             customerName: booking.customerName || 'Customer',
+            customerPhone: booking.customerPhone || targetPhone || null,
             amount: 0,
+            cashAmount: 0,
+            discountSettled: appliedDiscount,
             currency: 'KES',
-            method: currentPaid > 0 ? 'mixed' : 'loyalty_points',
+            method: currentCashPaid > 0 ? 'mixed' : 'loyalty_points',
             reference: cleanVoucher,
             notes: `Settled via voucher ${cleanVoucher} (KES ${appliedDiscount} discount)`,
-            recordedBy: 'Customer Portal Self-Service',
+            recordedBy: actorLabel,
             status: 'COMPLETED',
             timestamp: FieldValue.serverTimestamp(),
             createdAt: FieldValue.serverTimestamp(),
@@ -169,104 +245,130 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
         return;
       }
 
-      // Case B: Direct Loyalty Points Redemption (100 pts = KES 50 discount)
-      if (!customerDoc) {
-        throw new Error('Customer profile not found for this phone number.');
-      }
-
-      const custSnap = await transaction.get(customerDoc.ref);
-      if (!custSnap.exists) {
-        throw new Error('Customer account not found');
+      // Case B: Direct Loyalty Points Redemption via admin-configured reward rules
+      if (!custSnap || !custSnap.exists) {
+        throw new Error('Customer profile not found for this booking/phone.');
       }
 
       const custData = custSnap.data()!;
       const currentPoints = Number(custData.loyaltyPoints) || 0;
+      const requestedMaxPts =
+        points !== undefined && points !== null && Number(points) > 0
+          ? Math.min(currentPoints, Math.floor(Number(points)))
+          : currentPoints;
 
-      if (currentPoints < 100) {
-        throw new Error(`Minimum 100 PedalPoints required to redeem (current balance: ${currentPoints} pts).`);
+      const redemption = calculateLoyaltyRedemption({
+        availablePoints: requestedMaxPts,
+        totalFare: remainingDue,
+        baseRentalFare: Math.min(remainingDue, Number(booking.baseRentalFare ?? remainingDue)),
+        durationMinutes: booking.durationMinutes ?? null,
+        rentalType: booking.rentalType || 'hourly',
+        hourlyRate: booking.hourlyRate || 50,
+        rewards,
+        redeemActive: true,
+      });
+
+      if (!redemption.canRedeem || redemption.pointsToRedeem <= 0 || redemption.discountToApply <= 0) {
+        throw new Error(
+          `Minimum ${redemption.minPointsRequired} PedalPoints required to redeem (current balance: ${currentPoints} pts).`
+        );
       }
 
-      // Max points that can be effectively utilized for the remaining fare
-      const maxPointsForFare = Math.ceil(remainingDue / 50) * 100;
-      let requestedPoints = points ? Number(points) : currentPoints;
-      let pointsToRedeem = Math.min(requestedPoints, currentPoints, maxPointsForFare);
-      pointsToRedeem = Math.floor(pointsToRedeem / 100) * 100;
-
-      if (pointsToRedeem < 100) {
-        throw new Error('Points must be redeemed in minimum blocks of 100 (100 pts = KES 50).');
-      }
-
-      const calculatedDiscount = (pointsToRedeem / 100) * 50;
-      const appliedDiscount = Math.min(calculatedDiscount, remainingDue);
-      const newRemaining = Math.max(0, remainingDue - appliedDiscount);
+      const pointsToRedeem = redemption.pointsToRedeem;
+      const appliedDiscount = Math.min(redemption.discountToApply, remainingDue);
+      const newDiscount = currentDiscount + appliedDiscount;
+      const netCollectible = Math.max(0, totalFare - newDiscount);
+      const newRemaining = Math.max(0, netCollectible - currentCashPaid);
       const isFullyPaid = newRemaining === 0;
 
-      const newBalance = currentPoints - pointsToRedeem;
+      const newBalance = Math.max(0, currentPoints - pointsToRedeem);
       const redemptionCostKES = Number((pointsToRedeem * 0.5).toFixed(2));
       const currentRedemptionCost = Number(custData.loyaltyRedemptionCostKES) || 0;
       const currentTotalSpent = Number(custData.totalSpent) || 0;
       const newRedemptionCost = Number((currentRedemptionCost + redemptionCostKES).toFixed(2));
       const newNetProfitKES = Number((currentTotalSpent - newRedemptionCost).toFixed(2));
 
-      // 1. Deduct customer points
-      transaction.update(customerDoc.ref, {
+      // 1. Deduct customer points on primary (and sync duplicate customer profiles if any exist)
+      const custUpdate = {
         loyaltyPoints: newBalance,
         loyaltyRedemptionCostKES: newRedemptionCost,
         loyaltyNetProfitKES: newNetProfitKES,
         updatedAt: FieldValue.serverTimestamp(),
-      });
+      };
+      transaction.update(custSnap.ref, custUpdate);
+      for (const dupSnap of dupSnaps) {
+        if (dupSnap.exists) {
+          transaction.update(dupSnap.ref, {
+            loyaltyPoints: newBalance,
+            loyaltyRedemptionCostKES: newRedemptionCost,
+            loyaltyNetProfitKES: newNetProfitKES,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
+      }
 
-      // 2. Immutable loyalty transaction ledger entry
-      const ledgerRef = adminDb!.collection('loyaltyTransactions').doc();
+      // 2. Deterministic idempotent loyalty ledger entry
+      const ledgerDocId = `redeem_${bookingId}_${pointsToRedeem}_${currentPoints}`;
+      const ledgerRef = adminDb!.collection('loyaltyTransactions').doc(ledgerDocId);
       transaction.set(ledgerRef, {
-        id: ledgerRef.id,
+        id: ledgerDocId,
         businessId,
-        customerId: customerDoc.id,
+        customerId: custSnap.id,
         customerName: booking.customerName || custData.name || 'Customer',
-        customerPhone: booking.customerPhone || custData.phone || phone,
+        customerPhone: booking.customerPhone || custData.phone || targetPhone,
         type: 'REDEEM',
         points: -pointsToRedeem,
-        source: 'customer_portal_checkout',
+        source: isStaff ? 'staff_assisted_redemption' : 'customer_portal_checkout',
         rideId: bookingId,
+        bookingId,
         bookingCode: booking.bookingCode,
-        idempotencyKey: `${bookingId}_customer_redeem_${pointsToRedeem}`,
-        description: `Customer self-redeemed ${pointsToRedeem} pts (KES ${appliedDiscount} discount) on pass #${booking.bookingCode}`,
+        idempotencyKey: ledgerDocId,
+        description: `Redeemed ${pointsToRedeem} pts (${redemption.appliedRewardLabel}, KES ${appliedDiscount} discount) on pass #${booking.bookingCode}`,
         balanceBefore: currentPoints,
         balanceAfter: newBalance,
+        createdBy: actorLabel,
         createdAt: FieldValue.serverTimestamp(),
       });
 
-      // 3. Update booking
+      // 3. Update booking (strictly preserve paidCashAmount vs loyaltyDiscountAmount)
       transaction.update(bookingRef, {
         loyaltyPointsRedeemed: (booking.loyaltyPointsRedeemed || 0) + pointsToRedeem,
-        loyaltyDiscountAmount: currentDiscount + appliedDiscount,
-        amountPaid: currentPaid + appliedDiscount,
-        ...(isFullyPaid ? {
-          paymentStatus: 'PAID',
-          bookingStatus: 'COMPLETED',
-          paymentMethod: currentPaid > 0 ? 'mixed' : 'loyalty_points',
-          paymentConfirmedAt: FieldValue.serverTimestamp(),
-          paymentConfirmedBy: 'customer_points_self_service',
-        } : {}),
+        loyaltyDiscountAmount: newDiscount,
+        netCollectibleAmount: netCollectible,
+        outstandingBalance: newRemaining,
+        paidCashAmount: currentCashPaid,
+        amountPaid: currentCashPaid + newDiscount,
+        ...(isFullyPaid
+          ? {
+              paymentStatus: 'PAID',
+              bookingStatus: 'COMPLETED',
+              paymentMethod: currentCashPaid > 0 ? 'mixed' : 'loyalty_points',
+              paymentConfirmedAt: FieldValue.serverTimestamp(),
+              paymentConfirmedBy: actorLabel,
+            }
+          : {}),
         updatedAt: FieldValue.serverTimestamp(),
       });
 
-      // 4. If fully paid, create payments ledger entry
+      // 4. If 100% covered by points, record zero-cash payment settlement audit row
       if (isFullyPaid) {
-        const paymentDocRef = adminDb!.collection('payments').doc();
+        const paymentDocRef = adminDb!.collection('payments').doc(`pay_${bookingId}_pts_${pointsToRedeem}`);
         transaction.set(paymentDocRef, {
           id: paymentDocRef.id,
           businessId,
           bookingId,
           bookingCode: booking.bookingCode,
-          customerId: customerDoc.id,
-          customerName: booking.customerName || 'Customer',
+          customerId: custSnap.id,
+          customerName: booking.customerName || custData.name || 'Customer',
+          customerPhone: booking.customerPhone || custData.phone || targetPhone || null,
           amount: 0,
+          cashAmount: 0,
+          discountSettled: appliedDiscount,
           currency: 'KES',
-          method: currentPaid > 0 ? 'mixed' : 'loyalty_points',
+          method: currentCashPaid > 0 ? 'mixed' : 'loyalty_points',
           reference: `PTS-${pointsToRedeem}`,
           notes: `Settled with ${pointsToRedeem} PedalPoints (KES ${appliedDiscount} discount)`,
-          recordedBy: 'Customer Portal Self-Service',
+          recordedBy: actorLabel,
           status: 'COMPLETED',
           timestamp: FieldValue.serverTimestamp(),
           createdAt: FieldValue.serverTimestamp(),

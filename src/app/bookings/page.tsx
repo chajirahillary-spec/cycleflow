@@ -17,17 +17,30 @@ import {
 } from 'firebase/firestore';
 import { db, auth } from '@/lib/firebase/client';
 import { useAuth } from '@/context/AuthContext';
-import { Booking, BookingStatus, Bike, BookingAttachedDrink } from '@/lib/types';
+import { Booking, BookingStatus, Bike, BookingAttachedDrink, GroupCheckout } from '@/lib/types';
 import AdminGuard from '@/components/layout/AdminGuard';
 import SidebarLayout from '@/components/layout/SidebarLayout';
 import StudentRiskBadge from '@/components/common/StudentRiskBadge';
+import TimeSelector, { validateTimeValue, getSameDayMinTime } from '@/components/common/TimeSelector';
+import { resolveGroupCheckoutConfig } from '@/lib/groupCheckout';
+import {
+  MPESA_RECEIPT_REGEX,
+  normalizeMpesaReceipt,
+} from '@/lib/mpesa/receipt';
 
 const QRScannerModal = dynamic(() => import('@/components/common/QRScannerModal'), { ssr: false });
 const ReceiptModal = dynamic(() => import('@/components/common/ReceiptModal'), { ssr: false });
 const PostRideDrinksPicker = dynamic(() => import('@/components/common/PostRideDrinksPicker'), { ssr: false });
 const AddDrinkToBookingModal = dynamic(() => import('@/components/common/AddDrinkToBookingModal'), { ssr: false });
 const BikeSwapModal = dynamic(() => import('@/components/common/BikeSwapModal'), { ssr: false });
+const GroupRidesPanel = dynamic(() => import('@/components/bookings/GroupRidesPanel'), { ssr: false });
+const GroupCheckoutForm = dynamic(() => import('@/components/bookings/GroupCheckoutForm'), { ssr: false });
+const GroupReturnModal = dynamic(() => import('@/components/bookings/GroupReturnModal'), { ssr: false });
+const GroupBookingRow = dynamic(() => import('@/components/bookings/GroupBookingRow'), { ssr: false });
+import { GroupBookingItem } from '@/components/bookings/GroupBookingRow';
+const SingleGroupBikeReturnModal = dynamic(() => import('@/components/bookings/SingleGroupBikeReturnModal'), { ssr: false });
 import MpesaPromptCheckoutPanel from '@/components/payments/MpesaPromptCheckoutPanel';
+import BookingReceiptBadge from '@/components/payments/BookingReceiptBadge';
 
 import { 
   Plus, 
@@ -63,6 +76,7 @@ import {
   CheckCircle2,
   AlertCircle,
   Star,
+  Users,
 } from 'lucide-react';
 import { format } from 'date-fns';
 import { 
@@ -209,6 +223,18 @@ export default function BookingsPage() {
       ? Boolean(currentBusiness.settings.modules.mpesaStkPush)
       : false;
   const businessSlugForMpesa = currentBusiness?.slug || currentBusiness?.id || 'swift-pedals';
+
+  const isGroupCheckoutOrg =
+    currentBusiness?.groupCheckoutEnabled !== undefined
+      ? Boolean(currentBusiness.groupCheckoutEnabled)
+      : currentBusiness?.settings?.modules?.groupCheckout !== undefined
+      ? Boolean(currentBusiness.settings.modules.groupCheckout)
+      : false;
+
+  const groupCheckoutConfig = useMemo(
+    () => resolveGroupCheckoutConfig(currentBusiness),
+    [currentBusiness]
+  );
 
   // Accurate real-time booking counts directly from Firestore (never capped at 200)
   const [firestoreTabCounts, setFirestoreTabCounts] = useState<Record<string, number>>({});
@@ -388,6 +414,7 @@ export default function BookingsPage() {
 
   // Batch Operations & Receipt States
   const [selectedBookingIds, setSelectedBookingIds] = useState<string[]>([]);
+  const [selectedGroupIds, setSelectedGroupIds] = useState<string[]>([]);
   const [batchProcessing, setBatchProcessing] = useState(false);
   const [receiptModalOpen, setReceiptModalOpen] = useState(false);
   const [receiptBooking, setReceiptBooking] = useState<Booking | null>(null);
@@ -444,7 +471,31 @@ export default function BookingsPage() {
     }
   }, [bookings]);
 
-  // Booking Form State
+  // Booking Form & Group States
+  const canViewGroupCheckouts = hasPerm('GROUP_CHECKOUT_VIEW');
+  const canDispatchGroupCheckouts = hasPerm('GROUP_CHECKOUT_DISPATCH');
+  const [bookingMode, setBookingMode] = useState<'single' | 'group'>('single');
+  const [groupTypeFilter, setGroupTypeFilter] = useState<'all' | 'single' | 'group'>('all');
+  const [selectedGroupForReturn, setSelectedGroupForReturn] = useState<GroupCheckout | null>(null);
+  const [singleBikeForReturn, setSingleBikeForReturn] = useState<Booking | null>(null);
+
+  const handleOpenGroupReturn = async (groupId: string) => {
+    if (!canViewGroupCheckouts) {
+      showError('Your account does not have permission to view Group Check-Outs.');
+      return;
+    }
+    try {
+      const snap = await getDoc(doc(db, 'groupCheckouts', groupId));
+      if (snap.exists()) {
+        setSelectedGroupForReturn({ id: snap.id, ...snap.data() } as GroupCheckout);
+      } else {
+        showError('Group check-out record not found.');
+      }
+    } catch (err: any) {
+      showError(err.message || 'Could not load group record.');
+    }
+  };
+
   const [customerPhone, setCustomerPhone] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [customerEmail, setCustomerEmail] = useState('');
@@ -460,7 +511,7 @@ export default function BookingsPage() {
   // Reset page when filters change
   useEffect(() => {
     setPage(1);
-  }, [debouncedSearch, statusFilter, sortBy, dateFrom, dateTo, pageSize]);
+  }, [debouncedSearch, statusFilter, sortBy, dateFrom, dateTo, pageSize, groupTypeFilter]);
 
   // Keep phone typing 100% local & responsive; clear previous auto-filled match if phone is edited
   const handlePhoneChange = (val: string) => {
@@ -632,6 +683,7 @@ export default function BookingsPage() {
   }, [formOpen, customerPhone, businessId, user]);
 
   const resetBookingForm = () => {
+    setBookingMode('single');
     setCustomerPhone('');
     setCustomerName('');
     setCustomerEmail('');
@@ -648,6 +700,12 @@ export default function BookingsPage() {
     e.preventDefault();
     if (!selectedBikeId || !startTime || !customerName || !customerPhone) {
       setError('Please fill in all mandatory fields.');
+      return;
+    }
+
+    const startTimeError = validateTimeValue(startTime);
+    if (startTimeError) {
+      setError(startTimeError);
       return;
     }
 
@@ -829,6 +887,26 @@ export default function BookingsPage() {
 
   const submitReturn = async () => {
     if (!selectedBooking) return;
+    const returnTimeError = validateTimeValue(returnTime, {
+      min: getSameDayMinTime(selectedBooking.actualStartAt?.toDate?.() ?? selectedBooking.scheduledStartAt?.toDate?.()),
+    });
+    if (returnTimeError) {
+      showError(returnTimeError);
+      return;
+    }
+
+    const returnUsesMpesa =
+      isPaid && finalReturnPaymentMethod === 'mpesa';
+    let cleanReturnRef = '';
+    if (returnUsesMpesa && returnPaymentRef.trim()) {
+      const normalized = normalizeMpesaReceipt(returnPaymentRef);
+      if (!normalized || !MPESA_RECEIPT_REGEX.test(normalized)) {
+        showError('Enter a valid 10-character M-Pesa SMS receipt code (e.g. UA28K7XYZ1) or leave blank.');
+        return;
+      }
+      cleanReturnRef = normalized;
+    }
+
     setSubmitting(true);
     
     // Combine today's Kenya date with entered return time and +03:00 timezone offset
@@ -846,7 +924,7 @@ export default function BookingsPage() {
       selectedDrinks: selectedDrinks.length > 0 ? selectedDrinks : undefined,
       ...(isPaid ? {
         paymentMethod: finalReturnPaymentMethod,
-        paymentReference: returnPaymentRef.trim(),
+        paymentReference: returnUsesMpesa ? cleanReturnRef : returnPaymentRef.trim(),
         redeemLoyalty: isPayingWithReturnPoints && returnPointsToUse > 0,
         pointsToRedeem: returnPointsToUse,
         loyaltyDiscountAmount: returnDiscountToApply,
@@ -902,6 +980,36 @@ export default function BookingsPage() {
   // Process payment with optional loyalty redemption and chosen payment method
   const processPaymentWithLoyalty = async () => {
     if (!paymentBooking) return;
+
+    const totalFarePre = Number(paymentBooking.totalFare || paymentBooking.amountExpected || 0);
+    const extrasPre = Number((paymentBooking as any).damageFee || 0) + Number((paymentBooking as any).drinksTotal || 0);
+    const calcPre = calculateLoyaltyRedemption({
+      availablePoints: paymentCustomerPoints,
+      totalFare: totalFarePre,
+      baseRentalFare: Math.max(0, totalFarePre - extrasPre),
+      durationMinutes: Number(paymentBooking.durationMinutes || 0),
+      rentalType: paymentBooking.rentalType,
+      hourlyRate: Number(paymentBooking.hourlyRate || 50),
+      rewards: loyaltyRewards,
+    });
+    const isPtsPre = paymentMethod === 'loyalty_points' || paymentRedeemToggle;
+    const cashRemPre = isPtsPre && calcPre.canRedeem ? calcPre.cashRemaining : totalFarePre;
+    const ptsPre = isPtsPre && calcPre.canRedeem ? calcPre.pointsToRedeem : 0;
+    const fullPtsPre = ptsPre > 0 && cashRemPre === 0;
+    const preMethod = paymentMethod === 'loyalty_points'
+      ? (fullPtsPre ? 'loyalty_points' : paymentRemainderMethod)
+      : (fullPtsPre ? 'loyalty_points' : paymentMethod);
+    const confirmUsesMpesa = preMethod === 'mpesa';
+    let cleanConfirmRef = '';
+    if (confirmUsesMpesa && paymentRefCode.trim()) {
+      const normalized = normalizeMpesaReceipt(paymentRefCode);
+      if (!normalized || !MPESA_RECEIPT_REGEX.test(normalized)) {
+        showError('Enter a valid 10-character M-Pesa SMS receipt code (e.g. UA28K7XYZ1) or leave blank.');
+        return;
+      }
+      cleanConfirmRef = normalized;
+    }
+
     setPaymentProcessing(true);
     try {
       const totalFare = Number(paymentBooking.totalFare || paymentBooking.amountExpected || 0);
@@ -930,7 +1038,7 @@ export default function BookingsPage() {
 
       const redeemArgs: Record<string, any> = {
         paymentMethod: finalMethod,
-        paymentReference: paymentRefCode.trim(),
+        paymentReference: confirmUsesMpesa ? cleanConfirmRef : paymentRefCode.trim(),
         amountReceived: cashRemaining,
       };
 
@@ -1041,10 +1149,84 @@ export default function BookingsPage() {
       });
   }, [bookings, debouncedSearch, statusFilter, dateFrom, dateTo, sortBy]);
 
-  const totalPages = Math.ceil(filteredBookings.length / pageSize) || 1;
+  type TableDisplayItem =
+    | { type: 'single'; booking: Booking }
+    | { type: 'group'; group: GroupBookingItem };
+
+  const displayItems = useMemo<TableDisplayItem[]>(() => {
+    const source = filteredBookings.filter((b) => {
+      if (!canViewGroupCheckouts && b.groupCheckoutId) return false;
+      if (groupTypeFilter === 'single') return !b.groupCheckoutId;
+      if (groupTypeFilter === 'group') return Boolean(b.groupCheckoutId);
+      return true;
+    });
+
+    const items: TableDisplayItem[] = [];
+    const groupMap = new Map<string, GroupBookingItem>();
+
+    for (const b of source) {
+      if (b.groupCheckoutId) {
+        const gId = b.groupCheckoutId;
+        if (!groupMap.has(gId)) {
+          const isAct = b.bookingStatus === 'ACTIVE';
+          const isRet = b.bookingStatus === 'COMPLETED';
+          const isGroupClosed = (b as any).groupStatus === 'CLOSED' || Boolean((b as any).collateralReleased);
+          const groupItem: GroupBookingItem = {
+            groupId: gId,
+            groupCode: b.groupCheckoutCode || 'GRP-RIDE',
+            bookings: [b],
+            leaderName: b.groupLeaderName || b.customerName,
+            leaderPhone: b.customerPhone,
+            leaderEmail: b.customerEmail || undefined,
+            leaderRegNumber: (b.registrationNumber || b.customerRegNumber) || undefined,
+            startedAt: b.actualStartAt || b.scheduledStartAt,
+            bikeCount: 1,
+            activeCount: isAct ? 1 : 0,
+            returnedCount: isRet ? 1 : 0,
+            totalFare: b.totalFare || 0,
+            status: isGroupClosed ? 'CLOSED' : isAct ? 'ACTIVE' : isRet ? 'COMPLETED' : 'PAYMENT_PENDING',
+            collateralReleased: isGroupClosed,
+          };
+          groupMap.set(gId, groupItem);
+          items.push({ type: 'group', group: groupItem });
+        } else {
+          const existing = groupMap.get(gId)!;
+          existing.bookings.push(b);
+          existing.bikeCount += 1;
+          if (b.bookingStatus === 'ACTIVE') existing.activeCount += 1;
+          if (b.bookingStatus === 'COMPLETED') existing.returnedCount += 1;
+          if (b.totalFare) existing.totalFare += b.totalFare;
+          if ((b as any).groupStatus === 'CLOSED' || Boolean((b as any).collateralReleased)) {
+            existing.collateralReleased = true;
+          }
+          if (existing.collateralReleased) {
+            existing.status = 'CLOSED';
+          } else if (existing.activeCount > 0) {
+            existing.status = 'ACTIVE';
+          } else if (existing.returnedCount === existing.bikeCount) {
+            existing.status = 'COMPLETED';
+          }
+        }
+      } else {
+        items.push({ type: 'single', booking: b });
+      }
+    }
+
+    return items;
+  }, [filteredBookings, groupTypeFilter, canViewGroupCheckouts]);
+
+  const totalPages = Math.ceil(displayItems.length / pageSize) || 1;
+  const paginatedItems = useMemo(
+    () => displayItems.slice((page - 1) * pageSize, page * pageSize),
+    [displayItems, page, pageSize]
+  );
+
   const paginatedBookings = useMemo(
-    () => filteredBookings.slice((page - 1) * pageSize, page * pageSize),
-    [filteredBookings, page, pageSize]
+    () =>
+      paginatedItems
+        .filter((it): it is { type: 'single'; booking: Booking } => it.type === 'single')
+        .map((it) => it.booking),
+    [paginatedItems]
   );
 
   // Batch Operations
@@ -1052,6 +1234,70 @@ export default function BookingsPage() {
     setSelectedBookingIds((prev) =>
       prev.includes(bookingId) ? prev.filter((id) => id !== bookingId) : [...prev, bookingId]
     );
+  };
+
+  const handleToggleSelectGroup = (groupId: string) => {
+    setSelectedGroupIds((prev) =>
+      prev.includes(groupId) ? prev.filter((id) => id !== groupId) : [...prev, groupId]
+    );
+  };
+
+  const handleDeleteGroupCheckout = async (groupItem: GroupBookingItem) => {
+    if (groupItem.activeCount > 0) {
+      showError(`Cannot delete group ride while ${groupItem.activeCount} bike(s) are still active.`);
+      return;
+    }
+    const confirmed = window.confirm(
+      `Are you sure you want to delete group check-out ${groupItem.groupCode} (${groupItem.leaderName}) and all ${groupItem.bikeCount} booking records? This action cannot be undone.`
+    );
+    if (!confirmed) return;
+
+    try {
+      const token = await getFastIdToken(user);
+      const res = await fetch(`/api/group-checkouts/${groupItem.groupId}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'x-business-id': businessId || '',
+        },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to delete group check-out.');
+      showSuccess(`Group check-out ${groupItem.groupCode} and linked records deleted.`);
+      setSelectedGroupIds((prev) => prev.filter((id) => id !== groupItem.groupId));
+    } catch (err: any) {
+      showError(err.message || 'Failed to delete group check-out.');
+    }
+  };
+
+  const handleBatchDeleteGroups = async () => {
+    if (selectedGroupIds.length === 0) return;
+    const confirmed = window.confirm(
+      `Are you sure you want to permanently delete all ${selectedGroupIds.length} selected completed group check-out(s) and their linked booking records?`
+    );
+    if (!confirmed) return;
+
+    setBatchProcessing(true);
+    try {
+      const token = await getFastIdToken(user);
+      let successCount = 0;
+      for (const gId of selectedGroupIds) {
+        const res = await fetch(`/api/group-checkouts/${gId}`, {
+          method: 'DELETE',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'x-business-id': businessId || '',
+          },
+        });
+        if (res.ok) successCount += 1;
+      }
+      showSuccess(`Deleted ${successCount} group check-out record(s).`);
+      setSelectedGroupIds([]);
+    } catch (err: any) {
+      showError(err.message || 'Failed to delete selected group check-outs.');
+    } finally {
+      setBatchProcessing(false);
+    }
   };
 
   const handleSelectAll = () => {
@@ -1436,6 +1682,11 @@ export default function BookingsPage() {
             </div>
           </div>
 
+          {/* Group Rides Overview Panel */}
+          {isGroupCheckoutOrg && businessId && canViewGroupCheckouts && (
+            <GroupRidesPanel businessId={businessId} />
+          )}
+
           {/* Search, Filter & Sort Controls */}
           <div className="bg-white border border-stone-200/80 rounded-2xl shadow-sm p-2 flex flex-col gap-2 relative">
             <div className="flex flex-col md:flex-row gap-2">
@@ -1494,6 +1745,47 @@ export default function BookingsPage() {
               )}
             </div>
 
+            {/* Quick Rental Type Filter: All | Single | Group */}
+            {isGroupCheckoutOrg && canViewGroupCheckouts && (
+              <div className="flex items-center gap-1.5 px-2 pt-1.5 border-t border-stone-100 flex-wrap">
+                <span className="text-[10px] font-bold text-stone-400 uppercase tracking-wider mr-1">Rental Type:</span>
+                <button
+                  type="button"
+                  onClick={() => setGroupTypeFilter('all')}
+                  className={`px-3 py-1 rounded-full text-xs font-bold transition-all cursor-pointer ${
+                    groupTypeFilter === 'all'
+                      ? 'bg-stone-900 text-white shadow-xs'
+                      : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
+                  }`}
+                >
+                  All Rentals
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGroupTypeFilter('single')}
+                  className={`px-3 py-1 rounded-full text-xs font-bold transition-all cursor-pointer ${
+                    groupTypeFilter === 'single'
+                      ? 'bg-stone-900 text-white shadow-xs'
+                      : 'bg-stone-100 text-stone-600 hover:bg-stone-200'
+                  }`}
+                >
+                  Single Riders
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGroupTypeFilter('group')}
+                  className={`px-3 py-1 rounded-full text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                    groupTypeFilter === 'group'
+                      ? 'bg-indigo-700 text-white shadow-xs'
+                      : 'bg-indigo-50 text-indigo-800 hover:bg-indigo-100 border border-indigo-200'
+                  }`}
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  Group Rides
+                </button>
+              </div>
+            )}
+
             {/* Scrollable Status Filters */}
             <div className="relative">
               <div className="flex overflow-x-auto sidebar-scrollbar gap-2 px-2 pb-2 pt-1 items-center">
@@ -1532,7 +1824,7 @@ export default function BookingsPage() {
               <div className="w-8 h-8 border-3 border-emerald-600/20 border-t-emerald-600 rounded-full animate-spin mb-4"></div>
               <p className="text-sm text-stone-500 font-medium">Synchronizing Bookings...</p>
             </div>
-          ) : filteredBookings.length === 0 ? (
+          ) : displayItems.length === 0 ? (
             <div className="bg-stone-50/50 border-2 border-dashed border-stone-200 rounded-2xl p-16 text-center flex flex-col items-center justify-center">
               <div className="w-16 h-16 bg-white rounded-full shadow-sm flex items-center justify-center mb-4">
                 <Search className="w-6 h-6 text-stone-400" />
@@ -1549,21 +1841,37 @@ export default function BookingsPage() {
           ) : (
             <div className="bg-white border border-stone-200 rounded-lg shadow-sm overflow-hidden">
               {/* Batch Floating Action Bar */}
-              {selectedBookingIds.length > 0 && (
+              {(selectedBookingIds.length > 0 || selectedGroupIds.length > 0) && (
                 <div className="bg-[#174A3A] text-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs animate-in fade-in slide-in-from-top-2 duration-200">
                   <div className="flex items-center gap-2 font-bold">
                     <CheckSquare className="w-4 h-4 text-emerald-300" />
-                    <span>{selectedBookingIds.length} Bookings Selected</span>
+                    <span>
+                      {selectedBookingIds.length > 0 && `${selectedBookingIds.length} Booking(s)`}
+                      {selectedBookingIds.length > 0 && selectedGroupIds.length > 0 && ' • '}
+                      {selectedGroupIds.length > 0 && `${selectedGroupIds.length} Group Ride(s)`}
+                      {' Selected'}
+                    </span>
                   </div>
                   <div className="flex items-center gap-2">
-                    <button
-                      onClick={handleBatchConfirmPayment}
-                      disabled={batchProcessing}
-                      className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-md font-bold transition-colors shadow-xs cursor-pointer flex items-center gap-1"
-                    >
-                      <Banknote className="w-3.5 h-3.5" /> Batch Mark Paid
-                    </button>
-                    {hasPerm('EXPORT_DATA') && (
+                    {selectedGroupIds.length > 0 && hasPerm('MANAGE_BOOKINGS') && (
+                      <button
+                        onClick={handleBatchDeleteGroups}
+                        disabled={batchProcessing}
+                        className="px-3 py-1 bg-red-600 hover:bg-red-700 text-white rounded-md font-bold transition-colors shadow-xs cursor-pointer flex items-center gap-1"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" /> Delete Group{selectedGroupIds.length > 1 ? 's' : ''} ({selectedGroupIds.length})
+                      </button>
+                    )}
+                    {selectedBookingIds.length > 0 && (
+                      <button
+                        onClick={handleBatchConfirmPayment}
+                        disabled={batchProcessing}
+                        className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-md font-bold transition-colors shadow-xs cursor-pointer flex items-center gap-1"
+                      >
+                        <Banknote className="w-3.5 h-3.5" /> Batch Mark Paid
+                      </button>
+                    )}
+                    {selectedBookingIds.length > 0 && hasPerm('EXPORT_DATA') && (
                       <button
                         onClick={handleExportSelectedCSV}
                         className="px-3 py-1 bg-white/10 hover:bg-white/20 text-white border border-white/20 rounded-md font-bold transition-colors cursor-pointer flex items-center gap-1"
@@ -1572,7 +1880,10 @@ export default function BookingsPage() {
                       </button>
                     )}
                     <button
-                      onClick={() => setSelectedBookingIds([])}
+                      onClick={() => {
+                        setSelectedBookingIds([]);
+                        setSelectedGroupIds([]);
+                      }}
                       className="px-2 py-1 text-emerald-200 hover:text-white underline text-[11px] cursor-pointer"
                     >
                       Deselect All
@@ -1609,7 +1920,33 @@ export default function BookingsPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-stone-100 text-sm text-stone-600">
-                    {paginatedBookings.map((b) => {
+                    {paginatedItems.map((item) => {
+                      if (item.type === 'group') {
+                        return (
+                          <GroupBookingRow
+                            key={item.group.groupId}
+                            item={item.group}
+                            isSelected={selectedGroupIds.includes(item.group.groupId)}
+                            onToggleSelect={hasPerm('MANAGE_BOOKINGS') ? handleToggleSelectGroup : undefined}
+                            onDeleteGroup={hasPerm('MANAGE_BOOKINGS') ? handleDeleteGroupCheckout : undefined}
+                            onOpenGroupReturn={handleOpenGroupReturn}
+                            onReturnSingleBike={(b) => {
+                              if (!hasPerm('GROUP_CHECKOUT_RETURN')) {
+                                showError('Your account does not have permission to check in Group Check-Out bikes.');
+                                return;
+                              }
+                              setSingleBikeForReturn(b);
+                            }}
+                            onOpenReceipt={(b) => {
+                              setReceiptBooking(b);
+                              setReceiptModalOpen(true);
+                            }}
+                            formatCurrency={formatCurrency}
+                          />
+                        );
+                      }
+
+                      const b = item.booking;
                       const statusStyle = STATUS_STYLES[b.bookingStatus] || STATUS_STYLES.PENDING;
                       const paymentStyle = b.paymentStatus === 'PAID' 
                         ? 'bg-emerald-50 text-emerald-800 border-emerald-200' 
@@ -1648,10 +1985,31 @@ export default function BookingsPage() {
                                 <Key className="w-2.5 h-2.5 text-stone-400" /> PIN: {b.reservationPin}
                               </div>
                             )}
+                            {b.groupCheckoutCode && (
+                              <div>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (b.groupCheckoutId) handleOpenGroupReturn(b.groupCheckoutId);
+                                  }}
+                                  className="inline-flex items-center gap-1 font-mono text-[9px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-1.5 py-0.5 rounded mt-0.5 cursor-pointer"
+                                  title="Group ride check-out — click to view/manage"
+                                >
+                                  <Users className="w-2.5 h-2.5 text-indigo-600" />
+                                  {b.groupCheckoutCode}
+                                </button>
+                              </div>
+                            )}
                           </td>
                           <td className="px-4 py-3">
                             <div className="flex items-center gap-2">
                               <span className="font-semibold text-stone-900 group-hover:text-[#1A4335] transition-colors">{b.customerName}</span>
+                              {b.isGroupBooking && (
+                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 text-[9px] font-bold tracking-tight">
+                                  <Users className="w-2.5 h-2.5 text-indigo-600" /> Group Leader
+                                </span>
+                              )}
                               <StudentRiskBadge 
                                 isOverdue={b.bookingStatus === 'ACTIVE' && (Date.now() - (b.actualStartAt?.toDate().getTime() || b.scheduledStartAt.toDate().getTime())) > 7200000}
                                 unpaidBalance={b.paymentStatus === 'PENDING' && b.bookingStatus === 'COMPLETED' ? (b.totalFare || 0) : 0}
@@ -1729,14 +2087,19 @@ export default function BookingsPage() {
                                   {b.paymentStatus}
                                 </span>
                               )}
-                              {(b.mpesaReceiptNumber || b.transactionCode || b.paymentReference) && (
-                                <span
-                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-stone-100 text-stone-700 border border-stone-200 text-[9px] font-mono font-bold tracking-wider"
-                                  title="Transaction / Payment Reference Code"
-                                >
-                                  Ref: {b.mpesaReceiptNumber || b.transactionCode || b.paymentReference}
-                                </span>
-                              )}
+                              <BookingReceiptBadge
+                                booking={b}
+                                businessId={businessId}
+                                allowAttach={hasPerm('RECORD_PAYMENT')}
+                                onAttached={(receipt) =>
+                                  applyOptimisticBookingPatch(b.id, {
+                                    mpesaReceiptNumber: receipt,
+                                    mpesaReceiptPending: false,
+                                    paymentReference: receipt,
+                                    transactionCode: receipt,
+                                  })
+                                }
+                              />
                             </div>
                           </td>
                           <td className="px-4 py-3 whitespace-nowrap">
@@ -1874,6 +2237,10 @@ export default function BookingsPage() {
                                   <button
                                     onClick={(e) => {
                                       e.stopPropagation();
+                                      if (b.groupCheckoutId) {
+                                        handleOpenGroupReturn(b.groupCheckoutId);
+                                        return;
+                                      }
                                       setSelectedBooking(b);
                                       setSelectedDrinks([]);
                                       setManualFareOverridden(false);
@@ -1923,11 +2290,11 @@ export default function BookingsPage() {
               </div>
 
               {/* Pagination Controls */}
-              {filteredBookings.length > 0 && (
+              {displayItems.length > 0 && (
                 <div className="bg-stone-50 border-t border-stone-200 px-4 py-3 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-stone-600">
                   <div className="flex items-center gap-2">
                     <span>
-                      Showing <strong className="text-stone-900">{filteredBookings.length > 0 ? (page - 1) * pageSize + 1 : 0}</strong> to <strong className="text-stone-900">{Math.min(filteredBookings.length, page * pageSize)}</strong> of <strong className="text-stone-900">{firestoreTabCounts[statusFilter] || filteredBookings.length}</strong> bookings
+                      Showing <strong className="text-stone-900">{displayItems.length > 0 ? (page - 1) * pageSize + 1 : 0}</strong> to <strong className="text-stone-900">{Math.min(displayItems.length, page * pageSize)}</strong> of <strong className="text-stone-900">{displayItems.length}</strong> {groupTypeFilter === 'group' ? 'group rides' : groupTypeFilter === 'single' ? 'single rides' : 'rentals'}
                     </span>
                     <select
                       value={pageSize}
@@ -1983,26 +2350,74 @@ export default function BookingsPage() {
         {formOpen && (
           <div className="fixed inset-0 z-50 flex justify-end">
             <div className="fixed inset-0 bg-stone-900/40 backdrop-blur-sm transition-opacity" onClick={() => setFormOpen(false)}></div>
-            <div className="relative w-full max-w-md bg-white h-full shadow-2xl flex flex-col animate-in slide-in-from-right duration-300">
+            <div className={`relative w-full ${isGroupCheckoutOrg && bookingMode === 'group' ? 'max-w-2xl' : 'max-w-md'} bg-white h-full shadow-2xl flex flex-col animate-in slide-in-from-right duration-300`}>
               <div className="flex items-center justify-between px-6 py-4 border-b border-stone-100 bg-stone-50/50">
                 <div>
-                  <h2 className="text-lg font-bold text-stone-900 font-heading">New Booking</h2>
-                  <p className="text-xs text-stone-500">Record a new bike rental</p>
+                  <h2 className="text-lg font-bold text-stone-900 font-heading">
+                    {bookingMode === 'group' ? 'Group Check-Out' : 'New Booking'}
+                  </h2>
+                  <p className="text-xs text-stone-500">
+                    {bookingMode === 'group'
+                      ? 'Dispatch multiple bikes under one group leader'
+                      : 'Record a new bike rental'}
+                  </p>
                 </div>
                 <button onClick={() => setFormOpen(false)} className="p-2 rounded-full text-stone-400 hover:bg-white hover:text-stone-600 shadow-sm transition-all bg-stone-100 border border-stone-200 cursor-pointer">
                   <X className="w-4 h-4" />
                 </button>
               </div>
 
-              <div className="flex-1 overflow-y-auto p-6 sidebar-scrollbar">
-                {error && (
-                  <div className="mb-6 p-3 bg-red-50 border border-red-200 rounded-lg flex items-start gap-2">
-                    <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-                    <p className="text-xs text-red-800">{error}</p>
-                  </div>
-                )}
+              {/* Mode Toggle if Group Checkout is enabled for this business */}
+              {isGroupCheckoutOrg && canDispatchGroupCheckouts && (
+                <div className="px-6 py-2.5 bg-stone-50/70 border-b border-stone-200 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setBookingMode('single')}
+                    className={`flex-1 py-1.5 px-3 text-xs font-bold rounded-lg border transition-all cursor-pointer ${
+                      bookingMode === 'single'
+                        ? 'bg-white text-stone-900 border-stone-300 shadow-xs'
+                        : 'text-stone-500 border-transparent hover:text-stone-800'
+                    }`}
+                  >
+                    Single Rider
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBookingMode('group')}
+                    className={`flex-1 py-1.5 px-3 text-xs font-bold rounded-lg border flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                      bookingMode === 'group'
+                        ? 'bg-[#174A3A] text-white border-[#174A3A] shadow-xs'
+                        : 'text-stone-500 border-transparent hover:text-stone-800'
+                    }`}
+                  >
+                    <Users className="w-3.5 h-3.5" />
+                    Group Ride
+                  </button>
+                </div>
+              )}
 
-                <form id="booking-form" onSubmit={handleCreateBooking} className="space-y-6">
+              <div className="flex-1 overflow-y-auto p-6 sidebar-scrollbar">
+                {bookingMode === 'group' && canDispatchGroupCheckouts ? (
+                  <GroupCheckoutForm
+                    businessId={businessId!}
+                    bikes={bikes}
+                    config={groupCheckoutConfig}
+                    onSuccess={() => {
+                      setFormOpen(false);
+                      showSuccess('Group check-out created successfully.');
+                    }}
+                    onCancel={() => setFormOpen(false)}
+                  />
+                ) : (
+                  <>
+                    {error && (
+                      <div className="mb-6 p-3 bg-red-50 border border-red-200 rounded-lg flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                        <p className="text-xs text-red-800">{error}</p>
+                      </div>
+                    )}
+
+                    <form id="booking-form" onSubmit={handleCreateBooking} className="space-y-6">
                   {/* Customer Search / Details */}
                   <div className="space-y-4">
                     <div className="flex items-center justify-between border-b border-stone-100 pb-2">
@@ -2146,23 +2561,8 @@ export default function BookingsPage() {
                     </div>
 
                     <div>
-                      <div className="flex justify-between items-center mb-1">
-                        <label className="block text-xs font-semibold text-stone-600">Start Time *</label>
-                        <button
-                          type="button"
-                          onClick={() => setStartTime(format(new Date(), 'HH:mm'))}
-                          className="text-[10px] font-bold text-emerald-700 hover:text-emerald-900 cursor-pointer flex items-center gap-1"
-                        >
-                          <Clock className="w-3 h-3 text-emerald-700 inline" /> Set to Current Time
-                        </button>
-                      </div>
-                      <input
-                        type="time"
-                        required
-                        value={startTime}
-                        onChange={(e) => setStartTime(e.target.value)}
-                        className="block w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#174A3A]/20 focus:border-[#174A3A] font-mono transition-all"
-                      />
+                      <label className="block text-xs font-semibold text-stone-600 mb-1.5">Start Time *</label>
+                      <TimeSelector kind="start" value={startTime} onChange={setStartTime} />
                       <p className="text-[10px] text-stone-500 mt-1">Date is automatically set to today ({format(new Date(), 'dd MMM yyyy')}).</p>
                     </div>
 
@@ -2178,19 +2578,23 @@ export default function BookingsPage() {
                     </div>
                   </div>
                 </form>
+              </>
+            )}
               </div>
               
               {/* Footer Actions */}
-              <div className="p-6 border-t border-stone-100 bg-stone-50/50">
-                <button
-                  type="submit"
-                  form="booking-form"
-                  disabled={submitting}
-                  className="w-full inline-flex items-center justify-center px-4 py-3 border border-transparent rounded-lg shadow-sm text-sm font-bold text-white bg-[#174A3A] hover:bg-[#123B30] focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-[#174A3A] disabled:opacity-50 disabled:cursor-not-allowed transition-all cursor-pointer"
-                >
-                  {submitting ? 'Starting Rental...' : 'Start Rental'}
-                </button>
-              </div>
+              {bookingMode === 'single' && (
+                <div className="p-6 border-t border-stone-100 bg-stone-50/50">
+                  <button
+                    type="submit"
+                    form="booking-form"
+                    disabled={submitting}
+                    className="w-full inline-flex items-center justify-center px-4 py-3 border border-transparent rounded-lg shadow-sm text-sm font-bold text-white bg-[#174A3A] hover:bg-[#123B30] focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-[#174A3A] disabled:opacity-50 disabled:cursor-not-allowed transition-all cursor-pointer"
+                  >
+                    {submitting ? 'Starting Rental...' : 'Start Rental'}
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -2306,13 +2710,12 @@ export default function BookingsPage() {
                 })()}
 
                 <div>
-                  <label className="block text-xs font-semibold text-stone-600 mb-1">Return Time *</label>
-                  <input
-                    type="time"
-                    required
+                  <label className="block text-xs font-semibold text-stone-600 mb-1.5">Return Time *</label>
+                  <TimeSelector
+                    kind="return"
                     value={returnTime}
-                    onChange={(e) => setReturnTime(e.target.value)}
-                    className="block w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#174A3A]/20 focus:border-[#174A3A] font-mono transition-all"
+                    onChange={setReturnTime}
+                    min={getSameDayMinTime(selectedBooking.actualStartAt?.toDate?.() ?? selectedBooking.scheduledStartAt?.toDate?.())}
                   />
                   <p className="text-[10px] text-stone-500 mt-1">Date is automatically set to today.</p>
                 </div>
@@ -2382,6 +2785,12 @@ export default function BookingsPage() {
                       }}
                       isSubmittingExternal={submitting}
                       onEnsureBikeReturned={async () => {
+                        const mpesaReturnTimeError = validateTimeValue(returnTime, {
+                          min: getSameDayMinTime(selectedBooking.actualStartAt?.toDate?.() ?? selectedBooking.scheduledStartAt?.toDate?.()),
+                        });
+                        if (mpesaReturnTimeError) {
+                          return { ok: false, error: mpesaReturnTimeError };
+                        }
                         setSubmitting(true);
                         const today = getKenyaDateString();
                         const actualReturnAt = toKenyaISOString(today, returnTime);
@@ -2447,6 +2856,7 @@ export default function BookingsPage() {
                             ? `M-Pesa payment confirmed (Ref: ${mpesaReceiptNumber})! Bicycle return completed.`
                             : 'M-Pesa payment confirmed! Bicycle return completed.'
                         );
+                        if (!mpesaReceiptNumber) return;
                         setTimeout(() => {
                           setReturnModalOpen(false);
                           setSelectedBooking(null);
@@ -2692,13 +3102,14 @@ export default function BookingsPage() {
                         {(returnPaymentMethod === 'mpesa' || (returnPaymentMethod === 'loyalty_points' && canRedeemReturn && !isReturn100PercentPoints && returnRemainderMethod === 'mpesa')) && (
                           <div className="pt-1">
                             <label className="block text-[11px] font-semibold text-stone-600 mb-1">
-                              M-Pesa Transaction Code / Ref (Optional)
+                              M-Pesa Receipt Code from SMS (Optional)
                             </label>
                             <input
                               type="text"
                               value={returnPaymentRef}
-                              onChange={(e) => setReturnPaymentRef(e.target.value.toUpperCase())}
-                              placeholder="e.g. QKJ12ABC34"
+                              maxLength={10}
+                              onChange={(e) => setReturnPaymentRef(e.target.value.toUpperCase().replace(/\s+/g, ''))}
+                              placeholder="10-char code e.g. UA28K7XYZ1"
                               className="w-full px-3 py-1.5 bg-white border border-stone-200 rounded-lg text-xs font-mono uppercase focus:ring-2 focus:ring-emerald-600 focus:outline-none"
                             />
                           </div>
@@ -2869,16 +3280,31 @@ export default function BookingsPage() {
                             : 'KES 0.00 — Unpaid'}
                         </span>
                       </div>
-                      {(selectedBooking.mpesaReceiptNumber || selectedBooking.transactionCode || selectedBooking.paymentReference) && (
-                        <div className="flex justify-between items-center text-xs text-emerald-800 pt-1">
-                          <span className="font-semibold">
-                            {selectedBooking.mpesaReceiptNumber ? 'M-Pesa Receipt / Ref:' : 'Transaction Ref:'}
-                          </span>
-                          <span className="font-mono font-bold tracking-wider px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200">
-                            {selectedBooking.mpesaReceiptNumber || selectedBooking.transactionCode || selectedBooking.paymentReference}
-                          </span>
-                        </div>
-                      )}
+                      <BookingReceiptBadge
+                        booking={selectedBooking}
+                        businessId={businessId}
+                        variant="row"
+                        allowAttach={hasPerm('RECORD_PAYMENT')}
+                        onAttached={(receipt) => {
+                          applyOptimisticBookingPatch(selectedBooking.id, {
+                            mpesaReceiptNumber: receipt,
+                            mpesaReceiptPending: false,
+                            paymentReference: receipt,
+                            transactionCode: receipt,
+                          });
+                          setSelectedBooking((prev) =>
+                            prev?.id === selectedBooking.id
+                              ? {
+                                  ...prev,
+                                  mpesaReceiptNumber: receipt,
+                                  mpesaReceiptPending: false,
+                                  paymentReference: receipt,
+                                  transactionCode: receipt,
+                                }
+                              : prev
+                          );
+                        }}
+                      />
                       {selectedBooking.paymentStatus !== 'PAID' && (
                         <div className="flex justify-between text-sm text-red-600">
                           <span>Outstanding Balance:</span>
@@ -3319,11 +3745,13 @@ export default function BookingsPage() {
                                 amountPaid: amountPaid || totalFare,
                                 paymentMethod: 'mpesa' as any,
                                 mpesaReceiptNumber: mpesaReceiptNumber || prev.mpesaReceiptNumber,
+                                mpesaReceiptPending: !mpesaReceiptNumber && !prev.mpesaReceiptNumber,
                                 transactionCode: mpesaReceiptNumber || prev.transactionCode,
                                 paymentReference: mpesaReceiptNumber || prev.paymentReference,
                               }
                             : prev
                         );
+                        if (!mpesaReceiptNumber) return;
                         setTimeout(() => {
                           setPaymentModalOpen(false);
                           setPaymentBooking(null);
@@ -3531,13 +3959,14 @@ export default function BookingsPage() {
                     {(paymentMethod === 'mpesa' || (paymentMethod === 'loyalty_points' && canRedeem && !is100PercentPoints && paymentRemainderMethod === 'mpesa')) && (
                       <div>
                         <label className="block text-[11px] font-medium text-stone-500 mb-1">
-                          M-Pesa Transaction Code (Optional)
+                          M-Pesa Receipt Code from SMS (Optional)
                         </label>
                         <input
                           type="text"
                           value={paymentRefCode}
-                          onChange={(e) => setPaymentRefCode(e.target.value.toUpperCase())}
-                          placeholder="e.g. SJD82K19LP"
+                          maxLength={10}
+                          onChange={(e) => setPaymentRefCode(e.target.value.toUpperCase().replace(/\s+/g, ''))}
+                          placeholder="10-char code e.g. UA28K7XYZ1"
                           className="w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-xl text-xs font-mono text-stone-900 focus:outline-hidden focus:ring-2 focus:ring-emerald-500 uppercase"
                         />
                       </div>
@@ -3641,6 +4070,11 @@ export default function BookingsPage() {
               (b) => b.bikeId === bike.id && b.bookingStatus === 'ACTIVE'
             );
             if (targetBooking) {
+              if (targetBooking.groupCheckoutId) {
+                setScannerOpen(false);
+                handleOpenGroupReturn(targetBooking.groupCheckoutId);
+                return;
+              }
               setSelectedBooking(targetBooking);
               setSelectedDrinks([]);
               setManualFareOverridden(false);
@@ -3651,6 +4085,26 @@ export default function BookingsPage() {
             }
           }}
         />
+
+        {/* Group Return Modal triggered from table, scanner, or deep-link */}
+        {selectedGroupForReturn && canViewGroupCheckouts && (
+          <GroupReturnModal
+            group={selectedGroupForReturn}
+            onClose={() => setSelectedGroupForReturn(null)}
+          />
+        )}
+
+        {/* Single Group Bike Return Modal (individual bike return from accordion) */}
+        {singleBikeForReturn && hasPerm('GROUP_CHECKOUT_RETURN') && (
+          <SingleGroupBikeReturnModal
+            booking={singleBikeForReturn}
+            isOpen={Boolean(singleBikeForReturn)}
+            onClose={() => setSingleBikeForReturn(null)}
+            onSuccess={() => {
+              setSingleBikeForReturn(null);
+            }}
+          />
+        )}
       </SidebarLayout>
     </AdminGuard>
   );

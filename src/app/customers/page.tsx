@@ -31,7 +31,8 @@ import {
 } from 'lucide-react';
 import { format } from 'date-fns';
 import { formatKenyaDate } from '@/lib/kenyaTime';
-import { phoneMatchesQuery, matchCustomerQuery, formatPhoneDisplay } from '@/lib/phoneUtils';
+import { phoneMatchesQuery, matchCustomerQuery, formatPhoneDisplay, generatePhoneLookupKeys } from '@/lib/phoneUtils';
+import { getCanonicalTier } from '@/lib/metrics/definitions';
 
 import { useTenant } from '@/context/TenantContext';
 import { useToast } from '@/context/ToastContext';
@@ -39,11 +40,12 @@ import { useFinancialPrivacy } from '@/context/FinancialPrivacyContext';
 import { getCachedSWR, setCachedSWR, invalidateSWR, getFastIdToken } from '@/lib/swrCache';
 import StudentRiskBadge from '@/components/common/StudentRiskBadge';
 
-// Loyalty tier helper
-function getLoyaltyTier(totalRentals: number): { label: string; color: string } {
-  if (totalRentals >= 30) return { label: 'Platinum', color: 'bg-purple-100 text-purple-800 border-purple-200' };
-  if (totalRentals >= 15) return { label: 'Gold', color: 'bg-amber-100 text-amber-800 border-amber-200' };
-  if (totalRentals >= 5)  return { label: 'Silver', color: 'bg-slate-100 text-slate-700 border-slate-200' };
+// Unified Loyalty Tier helper (aligned with loyaltyEngine & Portal: Platinum 500+, Gold 250+, Silver 100+, Bronze <100)
+function getLoyaltyTier(pointsOrLifetime: number): { label: string; color: string } {
+  const tier = getCanonicalTier(pointsOrLifetime);
+  if (tier === 'Platinum') return { label: 'Platinum', color: 'bg-purple-100 text-purple-800 border-purple-200' };
+  if (tier === 'Gold') return { label: 'Gold', color: 'bg-amber-100 text-amber-800 border-amber-200' };
+  if (tier === 'Silver') return { label: 'Silver', color: 'bg-slate-100 text-slate-700 border-slate-200' };
   return { label: 'Bronze', color: 'bg-orange-50 text-orange-700 border-orange-200' };
 }
 
@@ -303,7 +305,10 @@ export default function CustomersPage() {
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const list: Customer[] = [];
       snapshot.forEach((doc) => {
-        list.push({ id: doc.id, ...doc.data() } as Customer);
+        const data = doc.data();
+        if (data?.status !== 'ARCHIVED') {
+          list.push({ id: doc.id, ...data } as Customer);
+        }
       });
       setCustomers(list);
       setLoading(false);
@@ -316,7 +321,7 @@ export default function CustomersPage() {
     return () => unsubscribe();
   }, [businessId, customerLimit]);
 
-  // Fetch Booking History when a customer is selected (scoped by businessId, bounded to 50)
+  // Fetch Booking History when a customer is selected (by customerId AND phone lookup keys, deduplicated)
   useEffect(() => {
     if (!selectedCustomer || !businessId) {
       setCustomerBookings([]);
@@ -326,18 +331,50 @@ export default function CustomersPage() {
     const fetchHistory = async () => {
       setBookingsLoading(true);
       try {
-        const q = query(
+        const byIdQ = query(
           collection(db, 'bookings'),
           where('businessId', '==', businessId),
           where('customerId', '==', selectedCustomer.id),
           orderBy('createdAt', 'desc'),
           limit(50)
         );
-        const snapshot = await getDocs(q);
-        const list: Booking[] = [];
-        snapshot.forEach((doc) => {
-          list.push({ id: doc.id, ...doc.data() } as Booking);
+        const phoneKeys = selectedCustomer.phone
+          ? generatePhoneLookupKeys(selectedCustomer.phone).slice(0, 30)
+          : [];
+        const byPhoneQ =
+          phoneKeys.length > 0
+            ? query(
+                collection(db, 'bookings'),
+                where('businessId', '==', businessId),
+                where('customerPhone', 'in', phoneKeys),
+                limit(50)
+              )
+            : null;
+
+        const [byIdSnap, byPhoneSnap] = await Promise.all([
+          getDocs(byIdQ),
+          byPhoneQ ? getDocs(byPhoneQ).catch(() => null) : Promise.resolve(null),
+        ]);
+
+        const seen = new Map<string, Booking>();
+        byIdSnap.forEach((doc) => {
+          seen.set(doc.id, { id: doc.id, ...doc.data() } as Booking);
         });
+        if (byPhoneSnap) {
+          byPhoneSnap.forEach((doc) => {
+            if (!seen.has(doc.id)) {
+              seen.set(doc.id, { id: doc.id, ...doc.data() } as Booking);
+            }
+          });
+        }
+
+        const toMs = (ts: any): number => {
+          if (!ts) return 0;
+          if (typeof ts.toMillis === 'function') return ts.toMillis();
+          if (typeof ts.seconds === 'number') return ts.seconds * 1000;
+          return 0;
+        };
+        const list = Array.from(seen.values()).sort((a, b) => toMs(b.createdAt) - toMs(a.createdAt));
         setCustomerBookings(list);
       } catch (err) {
         console.error('Error fetching customer bookings:', err);
@@ -465,18 +502,37 @@ export default function CustomersPage() {
     if (!selectedCustomer) return;
     setEditSaving(true);
     try {
-      const ref = doc(db, 'customers', selectedCustomer.id);
-      await updateDoc(ref, {
-        name: editName.trim() || selectedCustomer.name,
-        email: editEmail.trim() || null,
-        registrationNumber: editRegNumber.trim() || null,
-        notes: editNotes.trim(),
-        updatedAt: serverTimestamp(),
+      const token = await getFastIdToken();
+      if (!token) {
+        showError('Authentication required to update customer.');
+        return;
+      }
+      const res = await fetch(`/api/customers/${selectedCustomer.id}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          ...(currentBusiness?.id ? { 'x-business-id': currentBusiness.id } : {}),
+        },
+        body: JSON.stringify({
+          name: editName.trim() || selectedCustomer.name,
+          email: editEmail.trim() || null,
+          registrationNumber: editRegNumber.trim() || null,
+          notes: editNotes.trim(),
+        }),
       });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || 'Failed to update customer profile.');
+      }
       setIsEditing(false);
+      invalidateSWR('customers:');
+      invalidateSWR('loyalty:customers:');
       fetchCustomerStats();
-    } catch (err) {
+      showSuccess('Customer profile updated.');
+    } catch (err: any) {
       console.error('Failed to save customer edits:', err);
+      showError(err?.message || 'Failed to save customer edits.');
     } finally {
       setEditSaving(false);
     }
@@ -737,7 +793,7 @@ export default function CustomersPage() {
                   </thead>
                   <tbody className="bg-white divide-y divide-stone-100 text-xs text-stone-600">
                     {paginatedCustomers.map((c) => {
-                      const tier = getLoyaltyTier(c.totalRentals);
+                      const tier = getLoyaltyTier(c.lifetimePoints ?? c.loyaltyPoints ?? 0);
                       return (
                       <tr 
                         key={c.id} 
@@ -975,7 +1031,7 @@ export default function CustomersPage() {
                   {(selectedCustomer.loyaltyPoints || 0).toLocaleString()} <span className="text-xs font-normal text-amber-700">pts</span>
                 </p>
                 <p className="text-[10px] text-amber-700 mt-0.5 font-medium">
-                  Tier: {selectedCustomer.membershipTier || getLoyaltyTier(selectedCustomer.totalRentals || 0).label}
+                  Tier: {selectedCustomer.membershipTier || getLoyaltyTier(selectedCustomer.lifetimePoints ?? selectedCustomer.loyaltyPoints ?? 0).label}
                 </p>
                 <div className="mt-2 flex items-center justify-between gap-1 flex-wrap pt-1 border-t border-amber-200/60">
                   <a

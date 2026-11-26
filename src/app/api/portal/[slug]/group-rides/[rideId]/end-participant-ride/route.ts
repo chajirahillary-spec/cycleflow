@@ -102,14 +102,21 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
           finalFare = hours * hourlyRate;
         }
 
-        // Update booking to COMPLETED, paymentStatus PENDING at station (Section 54, 83)
+        // Update booking to COMPLETED, paymentStatus PENDING at station (store pending bonus until paid)
         transaction.update(bookingRef, {
           actualReturnAt: FieldValue.serverTimestamp(),
           durationMinutes,
           totalFare: finalFare,
+          grossFare: finalFare,
+          netCollectibleAmount: finalFare,
+          paidCashAmount: 0,
+          outstandingBalance: finalFare,
           bookingStatus: 'COMPLETED',
           paymentStatus: 'PENDING',
-          loyaltyPointsEarned: earnedPoints,
+          loyaltyPointsEarned: 0,
+          pendingGroupBonusPoints: earnedPoints,
+          rentalStatsCounted: false,
+          totalRentalsIncremented: false,
           isReviewed: Boolean(rating),
           updatedAt: FieldValue.serverTimestamp(),
         });
@@ -130,49 +137,14 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
         }
       }
 
-      // Mark member completedAt
+      // Mark member completedAt (store pending points; credited when payment confirms)
       transaction.update(memberRef, {
         completedAt: FieldValue.serverTimestamp(),
-        pointsAwarded: earnedPoints,
+        pendingPointsAward: earnedPoints,
+        pointsAwarded: 0,
         finalFare,
         updatedAt: FieldValue.serverTimestamp(),
       });
-
-      // Award loyalty points to customer record (Section 56)
-      const custQuery = await adminDb!.collection('customers')
-        .where('businessId', '==', businessId)
-        .where('phone', '==', cleanPhone)
-        .limit(1)
-        .get();
-
-      if (!custQuery.empty) {
-        const custDoc = custQuery.docs[0];
-        const currentBalance = custDoc.data().loyaltyPoints || 0;
-        const newBalance = currentBalance + earnedPoints;
-
-        transaction.update(custDoc.ref, {
-          loyaltyPoints: newBalance,
-          lifetimePoints: FieldValue.increment(earnedPoints),
-          updatedAt: FieldValue.serverTimestamp(),
-        });
-
-        // Create loyalty ledger transaction (Section 61)
-        const ledgerRef = adminDb!.collection('loyaltyTransactions').doc();
-        transaction.set(ledgerRef, {
-          id: ledgerRef.id,
-          businessId,
-          customerId: custDoc.id,
-          customerPhone: cleanPhone,
-          type: 'EARN',
-          points: earnedPoints,
-          source: 'GROUP_RIDE_COMPLETION',
-          rideId,
-          description: `Group Ride Completion: ${rideData.title}`,
-          balanceBefore: currentBalance,
-          balanceAfter: newBalance,
-          createdAt: FieldValue.serverTimestamp(),
-        });
-      }
 
       // If user provided a bike review (Section 53 & 86)
       if (bikeId && rating) {

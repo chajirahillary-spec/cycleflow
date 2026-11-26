@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue, AggregateField } from 'firebase-admin/firestore';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
+import { resolveOrCreateCustomer } from '@/lib/customerResolver';
+import { getBookingPaidCashAmount, getBookingOutstandingBalance } from '@/lib/metrics/definitions';
 
 export async function GET(req: NextRequest) {
   try {
@@ -19,39 +21,39 @@ export async function GET(req: NextRequest) {
     if (isStats) {
       const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
 
-      // Single-field queries on businessId avoid composite index errors entirely
-      const [customersSnap, tripsCountSnap, bookingsPaidAggSnap] = await Promise.all([
+      const [customersSnap, bookingsSnap] = await Promise.all([
         adminDb
           .collection('customers')
           .where('businessId', '==', businessId)
-          .select('totalRentals', 'totalSpent', 'lastRentalAt', 'walletBalance', 'notes')
+          .select('status', 'totalRentals', 'totalSpent', 'lastRentalAt', 'walletBalance', 'notes', 'loyaltyPoints')
           .get(),
         adminDb
           .collection('bookings')
           .where('businessId', '==', businessId)
-          .where('bookingStatus', '==', 'COMPLETED')
-          .count()
-          .get()
-          .catch(() => null),
-        adminDb
-          .collection('bookings')
-          .where('businessId', '==', businessId)
-          .where('paymentStatus', '==', 'PAID')
-          .aggregate({
-            totalPaid: AggregateField.sum('amountPaid'),
-            totalFare: AggregateField.sum('totalFare'),
-          })
-          .get()
-          .catch(() => null),
+          .select(
+            'customerId',
+            'bookingStatus',
+            'paymentStatus',
+            'cancellationType',
+            'totalFare',
+            'grossFare',
+            'amountExpected',
+            'amountPaid',
+            'paidCashAmount',
+            'cashAmountPaid',
+            'loyaltyDiscountAmount'
+          )
+          .get(),
       ]);
 
-      const totalCustomers = customersSnap.size;
+      const activeCustomers = customersSnap.docs.filter((d) => d.data().status !== 'ARCHIVED');
+      const totalCustomers = activeCustomers.length;
       let customersTotalSpent = 0;
       let repeatRentersCount = 0;
       let frequentCount = 0;
       let inactiveCount = 0;
 
-      for (const doc of customersSnap.docs) {
+      for (const doc of activeCustomers) {
         const d = doc.data();
         const rentals = Number(d.totalRentals) || 0;
         const spent = Number(d.totalSpent) || 0;
@@ -76,46 +78,51 @@ export async function GET(req: NextRequest) {
         }
       }
 
-      // Safe debt count: attempt fast query, fallback to negative wallet balances
-      let debtCount = 0;
-      try {
-        const debtSnap = await adminDb
-          .collection('bookings')
-          .where('businessId', '==', businessId)
-          .where('paymentStatus', '==', 'PENDING')
-          .where('bookingStatus', '==', 'COMPLETED')
-          .count()
-          .get();
-        debtCount = debtSnap.data().count;
-      } catch {
-        debtCount = customersSnap.docs.filter(
-          (d) =>
-            (Number(d.data().walletBalance) || 0) < 0 ||
-            (typeof d.data().notes === 'string' &&
-              (d.data().notes.toLowerCase().includes('unpaid') ||
-                d.data().notes.toLowerCase().includes('debt')))
-        ).length;
+      // Compute verified revenue, paid trips, and customer debt directly from bookings ledger
+      let verifiedPaidRevenue = 0;
+      let unpaidReceivables = 0;
+      let completedTripsCount = 0;
+      const debtorsSet = new Set<string>();
+
+      for (const bDoc of bookingsSnap.docs) {
+        const b = bDoc.data();
+        const bStatus = String(b.bookingStatus || '').toUpperCase();
+        if (bStatus === 'COMPLETED') completedTripsCount++;
+        if (b.paymentStatus === 'PAID') {
+          verifiedPaidRevenue += getBookingPaidCashAmount(b);
+        } else {
+          const owed = getBookingOutstandingBalance(b);
+          if (owed > 0 && (bStatus === 'COMPLETED' || bStatus === 'PAYMENT_PENDING')) {
+            unpaidReceivables += owed;
+            if (b.customerId) debtorsSet.add(b.customerId);
+          }
+        }
       }
 
-      const bookingsPaidRevenue =
-        Number(bookingsPaidAggSnap?.data()?.totalPaid || bookingsPaidAggSnap?.data()?.totalFare) || 0;
-      const totalRevenueAll = Math.max(customersTotalSpent, bookingsPaidRevenue);
+      for (const doc of activeCustomers) {
+        if ((Number(doc.data().walletBalance) || 0) < 0) {
+          debtorsSet.add(doc.id);
+        }
+      }
 
       const totalTripsAll =
-        tripsCountSnap?.data()?.count ??
-        customersSnap.docs.reduce((sum, d) => sum + (Number(d.data().totalRentals) || 0), 0);
+        completedTripsCount > 0
+          ? completedTripsCount
+          : activeCustomers.reduce((sum, d) => sum + (Number(d.data().totalRentals) || 0), 0);
 
       return NextResponse.json({
         success: true,
         stats: {
           totalCustomers,
           totalTripsAll,
-          totalRevenueAll: Math.round(totalRevenueAll),
+          totalRevenueAll: Number(verifiedPaidRevenue.toFixed(2)),
+          customersAggregateSpend: Number(customersTotalSpent.toFixed(2)),
+          unpaidReceivables: Number(unpaidReceivables.toFixed(2)),
           repeatRentersCount,
           segmentCounts: {
             ALL: totalCustomers,
             FREQUENT: frequentCount,
-            DEBT: debtCount,
+            DEBT: debtorsSet.size,
             INACTIVE: inactiveCount,
           },
         },
@@ -130,7 +137,9 @@ export async function GET(req: NextRequest) {
       .limit(limitNum)
       .get();
 
-    const customers = listSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const customers = listSnap.docs
+      .filter((d) => d.data().status !== 'ARCHIVED')
+      .map((d) => ({ id: d.id, ...d.data() }));
     return NextResponse.json({ success: true, customers });
   } catch (error: any) {
     console.error('Get customers error:', error);
@@ -159,9 +168,7 @@ export async function POST(req: NextRequest) {
 
     const regNum = (registrationNumber || body.customerRegNumber || body.studentId || '').trim();
 
-    const custDocRef = adminDb.collection('customers').doc();
-    await custDocRef.set({
-      id: custDocRef.id,
+    const resolved = await resolveOrCreateCustomer({
       businessId,
       name: name.trim(),
       phone: phone.trim(),
@@ -170,17 +177,16 @@ export async function POST(req: NextRequest) {
       nationalId: nationalId ? nationalId.trim() : '',
       address: address ? address.trim() : '',
       notes: notes ? notes.trim() : '',
-      totalRentals: 0,
-      totalSpent: 0,
-      loyaltyPoints: 0,
-      lifetimePoints: 0,
-      membershipTier: 'Bronze',
-      walletBalance: 0,
-      createdAt: FieldValue.serverTimestamp(),
-      updatedAt: FieldValue.serverTimestamp(),
+      overwriteName: true,
+      updateRegNo: Boolean(regNum),
     });
 
-    return NextResponse.json({ success: true, customerId: custDocRef.id });
+    return NextResponse.json({
+      success: true,
+      customerId: resolved.customerId,
+      canonicalPhone: resolved.canonicalPhone,
+      deduplicated: !resolved.isNew,
+    });
   } catch (error: any) {
     console.error('Create customer error:', error);
     return NextResponse.json({ error: error.message || 'Failed to create customer' }, { status: 500 });
@@ -216,18 +222,62 @@ export async function DELETE(req: NextRequest) {
     }
 
     // Check if customer has active rentals
-    const activeRentalsSnap = await adminDb!
-      .collection('bookings')
-      .where('customerId', '==', customerId)
-      .where('bookingStatus', '==', 'ACTIVE')
-      .get();
+    const [activeRentalsSnap, anyBookingSnap] = await Promise.all([
+      adminDb!
+        .collection('bookings')
+        .where('customerId', '==', customerId)
+        .where('bookingStatus', '==', 'ACTIVE')
+        .limit(1)
+        .get(),
+      adminDb!
+        .collection('bookings')
+        .where('customerId', '==', customerId)
+        .limit(1)
+        .get(),
+    ]);
 
     if (!activeRentalsSnap.empty) {
       return NextResponse.json({ error: 'Cannot delete customer with active ongoing rentals.' }, { status: 400 });
     }
 
-    await customerRef.delete();
-    return NextResponse.json({ success: true, message: 'Customer deleted successfully.' });
+    const batch = adminDb!.batch();
+    const auditRef = adminDb!.collection('auditLogs').doc();
+    if (!anyBookingSnap.empty || Number(customer.totalSpent || 0) > 0 || Number(customer.loyaltyPoints || 0) > 0) {
+      batch.update(customerRef, {
+        status: 'ARCHIVED',
+        archivedAt: FieldValue.serverTimestamp(),
+        archivedBy: authContext!.uid,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      batch.set(auditRef, {
+        id: auditRef.id,
+        businessId: customerBusinessId,
+        action: 'CUSTOMER_ARCHIVE',
+        performedByUid: authContext!.uid,
+        performedByEmail: authContext!.email || 'staff',
+        entityId: customerId,
+        details: { name: customer.name, phone: customer.phone },
+        timestamp: FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
+      });
+      await batch.commit();
+      return NextResponse.json({ success: true, archived: true, message: 'Customer archived cleanly (historical records preserved).' });
+    }
+
+    batch.delete(customerRef);
+    batch.set(auditRef, {
+      id: auditRef.id,
+      businessId: customerBusinessId,
+      action: 'CUSTOMER_DELETE',
+      performedByUid: authContext!.uid,
+      performedByEmail: authContext!.email || 'staff',
+      entityId: customerId,
+      details: { name: customer.name, phone: customer.phone },
+      timestamp: FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
+    });
+    await batch.commit();
+    return NextResponse.json({ success: true, archived: false, message: 'Customer deleted successfully.' });
   } catch (error: any) {
     console.error('Delete customer error:', error);
     return NextResponse.json({ error: error.message || 'Failed to delete customer' }, { status: 500 });

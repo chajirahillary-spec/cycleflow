@@ -78,6 +78,11 @@ export default function MpesaGatewayForm({
     initialGateway ?? null
   );
   const [auditTrail, setAuditTrail] = useState<MpesaAuditEvent[]>([]);
+  const [vaultHealth, setVaultHealth] = useState<{
+    vaultMode: string;
+    canDecryptStoredSecrets: boolean;
+    issueMessage: string | null;
+  } | null>(null);
 
   const [enabled, setEnabled] = useState<boolean>(initialGateway?.enabled ?? true);
   const [environment, setEnvironment] = useState<MpesaEnvironment>(
@@ -158,6 +163,7 @@ export default function MpesaGatewayForm({
       if (res.ok && json?.gateway) {
         syncFromSummary(json.gateway as SafeTenantGatewaySummary);
         setAuditTrail(Array.isArray(json.auditTrail) ? json.auditTrail : []);
+        setVaultHealth(json.vaultHealth || null);
       }
     } catch {
       // Keep initialGateway summary if fetch fails
@@ -527,6 +533,16 @@ export default function MpesaGatewayForm({
           </span>
         </div>
       </div>
+
+      {vaultHealth?.issueMessage && (
+        <div className="rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs text-rose-950 flex items-start gap-3">
+          <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="font-bold">Server M-Pesa Vault Key Mismatch / Missing</p>
+            <p className="leading-relaxed">{vaultHealth.issueMessage}</p>
+          </div>
+        </div>
+      )}
 
       {/* Security Information Panel */}
       <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-xs text-emerald-950 flex items-start gap-3">

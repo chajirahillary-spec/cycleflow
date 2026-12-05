@@ -15,6 +15,7 @@ import {
 import {
   decryptTenantMpesaField,
   encryptTenantMpesaField,
+  getVaultRuntimeStatus,
   hashCallbackToken,
   isEncryptedVaultValue,
 } from '@/lib/mpesa/secretVault';
@@ -26,6 +27,7 @@ import {
   type MpesaTestStatusCode,
   type TenantMpesaStoredDoc,
 } from '@/lib/mpesa/tenantConfigPure';
+import { isSafeDocId } from '@/lib/customers/searchPure';
 
 function resolveRequestCallbackBaseUrl(req: NextRequest): string {
   const envExplicit = (process.env.MPESA_CALLBACK_BASE_URL || '').trim().replace(/\/+$/, '');
@@ -51,7 +53,6 @@ function resolveRequestCallbackBaseUrl(req: NextRequest): string {
   }
   return getDefaultCallbackBaseUrl();
 }
-import { isSafeDocId } from '@/lib/customers/searchPure';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -79,24 +80,27 @@ function canManageOrgGateway(authContext: NonNullable<Awaited<ReturnType<typeof 
 function decryptStoredMpesaForValidation(
   businessId: string,
   docData: TenantMpesaStoredDoc | null
-): TenantMpesaStoredDoc | null {
-  if (!docData) return null;
-  let existingCallbackToken = '';
-  try {
-    existingCallbackToken = decryptTenantMpesaField(
-      businessId,
-      'callbackToken',
-      docData.callbackToken
-    );
-  } catch {
-    existingCallbackToken = '';
-  }
+): { plain: TenantMpesaStoredDoc | null; hadDecryptionFailure: boolean } {
+  if (!docData) return { plain: null, hadDecryptionFailure: false };
+  let hadDecryptionFailure = false;
+  const safeDecrypt = (field: 'consumerKey' | 'consumerSecret' | 'passkey' | 'callbackToken', raw: unknown): string => {
+    if (typeof raw !== 'string' || !raw.trim()) return '';
+    try {
+      return decryptTenantMpesaField(businessId, field, raw);
+    } catch {
+      hadDecryptionFailure = true;
+      return '';
+    }
+  };
   return {
-    ...docData,
-    consumerKey: decryptTenantMpesaField(businessId, 'consumerKey', docData.consumerKey),
-    consumerSecret: decryptTenantMpesaField(businessId, 'consumerSecret', docData.consumerSecret),
-    passkey: decryptTenantMpesaField(businessId, 'passkey', docData.passkey),
-    callbackToken: existingCallbackToken,
+    hadDecryptionFailure,
+    plain: {
+      ...docData,
+      consumerKey: safeDecrypt('consumerKey', docData.consumerKey),
+      consumerSecret: safeDecrypt('consumerSecret', docData.consumerSecret),
+      passkey: safeDecrypt('passkey', docData.passkey),
+      callbackToken: safeDecrypt('callbackToken', docData.callbackToken),
+    },
   };
 }
 
@@ -204,16 +208,35 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const bizSnap = await adminDb.collection('businesses').doc(requestedBizId).get();
+    const [bizSnap, gwSingleSnap] = await Promise.all([
+      adminDb.collection('businesses').doc(requestedBizId).get(),
+      adminDb.collection('paymentGatewayConfigs').doc(requestedBizId).get(),
+    ]);
     if (!bizSnap.exists) {
       return NextResponse.json({ error: 'Organization not found' }, { status: 404 });
     }
     const b = bizSnap.data()!;
+    const tenantMpesaRaw = gwSingleSnap.exists
+      ? ((gwSingleSnap.data()?.mpesa as TenantMpesaStoredDoc) || null)
+      : null;
     const summary = await getTenantGatewaySummary({
       businessId: bizSnap.id,
       slug: String(b.slug || bizSnap.id),
       bizMpesaEnabled: Boolean(b.mpesaEnabled || b.settings?.modules?.mpesaStkPush),
+      tenantDocData: tenantMpesaRaw,
     });
+    const vaultStatus = getVaultRuntimeStatus();
+    const decryptCheck = decryptStoredMpesaForValidation(bizSnap.id, tenantMpesaRaw);
+    const vaultHealth = {
+      vaultMode: vaultStatus.mode,
+      canDecryptStoredSecrets: !decryptCheck.hadDecryptionFailure,
+      issueMessage:
+        vaultStatus.mode === 'unconfigured'
+          ? 'M-Pesa Vault key is not configured on this server (set MPESA_VAULT_MASTER_KEY or FIREBASE_PRIVATE_KEY in App Hosting Secret Manager & apphosting.yaml).'
+          : decryptCheck.hadDecryptionFailure
+            ? 'Stored M-Pesa credentials could not be decrypted with this server vault key. Mount the matching MPESA_VAULT_MASTER_KEY / FIREBASE_PRIVATE_KEY secret, or re-enter and save credentials here.'
+            : null,
+    };
 
     let auditTrail: Array<{
       id: string;
@@ -281,7 +304,7 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    return NextResponse.json({ success: true, gateway: summary, auditTrail });
+    return NextResponse.json({ success: true, gateway: summary, auditTrail, vaultHealth });
   }
 
   const [bizSnap, gwSnap] = await Promise.all([
@@ -372,7 +395,20 @@ export async function POST(req: NextRequest) {
   const existingMpesaRaw = gwSnap.exists
     ? ((gwSnap.data()?.mpesa as TenantMpesaStoredDoc) || null)
     : null;
-  const existingMpesaPlain = decryptStoredMpesaForValidation(businessId, existingMpesaRaw);
+  const { plain: existingMpesaPlain, hadDecryptionFailure } = decryptStoredMpesaForValidation(
+    businessId,
+    existingMpesaRaw
+  );
+  const vaultRuntime = getVaultRuntimeStatus();
+  if ((action === 'save' || action === 'rotate_callback_token') && vaultRuntime.mode === 'unconfigured') {
+    return NextResponse.json(
+      {
+        error:
+          'M-Pesa vault master key is not configured on this server. Add MPESA_VAULT_MASTER_KEY (or FIREBASE_PRIVATE_KEY) in Firebase App Hosting Secret Manager and apphosting.yaml before saving credentials.',
+      },
+      { status: 400 }
+    );
+  }
 
   if (action === 'rotate_callback_token') {
     if (!existingMpesaPlain) {
@@ -390,7 +426,15 @@ export async function POST(req: NextRequest) {
       }
     );
     if (!validated.ok) {
-      return NextResponse.json({ error: validated.error }, { status: 400 });
+      return NextResponse.json(
+        {
+          error:
+            hadDecryptionFailure && vaultRuntime.mode !== 'unconfigured'
+              ? `${validated.error} Existing encrypted secrets on file were encrypted under a different vault key—re-enter Consumer Key, Consumer Secret, and Passkey or mount the original vault key.`
+              : validated.error,
+        },
+        { status: 400 }
+      );
     }
 
     const encryptedMpesa = buildEncryptedMpesaPersistence({
@@ -581,7 +625,15 @@ export async function POST(req: NextRequest) {
     );
 
     if (!validated.ok) {
-      return NextResponse.json({ error: validated.error }, { status: 400 });
+      return NextResponse.json(
+        {
+          error:
+            hadDecryptionFailure && vaultRuntime.mode !== 'unconfigured'
+              ? `${validated.error} Existing encrypted secrets on file were encrypted under a different vault key—re-enter Consumer Key, Consumer Secret, and Passkey or mount the original vault key.`
+              : validated.error,
+        },
+        { status: 400 }
+      );
     }
 
     const cfg = validated.config;

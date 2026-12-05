@@ -21,3 +21,5 @@ env:
     value: "1294908"
   - variable: MPESA_PARTY_B
     value: "1765305"
+  - variable: MPESA_VAULT_MASTER_KEY
+    secret: MPESA_VAULT_MASTER_KEY

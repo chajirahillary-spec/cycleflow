@@ -96,12 +96,12 @@ export default function JoinOrganizationPage({ params }: PageProps) {
         throw new Error(data.error || 'Failed to accept invitation.');
       }
 
-      // Switch context & update storage
-      setActiveBusinessId(data.businessId);
+      // Switch context & update storage + admin session cookie immediately before navigation
+      setActiveBusinessId(data.businessId, { force: true });
       await switchBusiness(data.businessId);
       await refreshUserProfile();
 
-      // Navigate to operations dashboard
+      // AdminGuard automatically lands staff without VIEW_DASHBOARD on their first allowed workspace
       router.replace('/dashboard');
     } catch (err: any) {
       console.error('Accept invite error:', err);

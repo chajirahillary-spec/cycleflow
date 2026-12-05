@@ -5,7 +5,8 @@ import { useTenant } from '@/context/TenantContext';
 import { useRouter, usePathname } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { Permission } from '@/lib/permissions';
+import { Permission, resolveDefaultOperatorRoute } from '@/lib/permissions';
+import { normalizeBusinessStatus } from '@/lib/governancePure';
 import { BusinessRole } from '@/lib/types';
 import { Bike, Building2, ArrowRight, ArrowLeft, LogOut, KeyRound, ShieldAlert } from 'lucide-react';
 import PlatformLogo from '@/components/common/PlatformLogo';
@@ -19,6 +20,7 @@ interface AdminGuardProps {
 }
 
 const ROUTE_PERMISSION_MAP: Array<{ prefix: string; permission: Permission }> = [
+  { prefix: '/dashboard', permission: 'VIEW_DASHBOARD' },
   { prefix: '/fleet', permission: 'VIEW_FLEET' },
   { prefix: '/bookings', permission: 'VIEW_BOOKINGS' },
   { prefix: '/pos', permission: 'VIEW_POS' },
@@ -31,8 +33,10 @@ const ROUTE_PERMISSION_MAP: Array<{ prefix: string; permission: Permission }> = 
   { prefix: '/reports', permission: 'VIEW_REPORTS' },
   { prefix: '/staff', permission: 'MANAGE_STAFF' },
   { prefix: '/loyalty', permission: 'VIEW_LOYALTY' },
+  { prefix: '/wallet', permission: 'VIEW_WALLET_OVERVIEW' },
+  { prefix: '/notifications', permission: 'VIEW_NOTIFICATIONS' },
   { prefix: '/settings', permission: 'MANAGE_BUSINESS_SETTINGS' },
-  { prefix: '/admin/website', permission: 'MANAGE_BUSINESS_SETTINGS' },
+  { prefix: '/admin/website', permission: 'MANAGE_CMS' },
 ];
 
 export default function AdminGuard({
@@ -58,7 +62,9 @@ export default function AdminGuard({
   const hasCmsAccess =
     isPlatformAdmin ||
     (Boolean(currentBusiness?.cmsApproved || currentBusiness?.settings?.modules?.websiteCms) &&
-      hasPerm('MANAGE_CMS'));
+      (hasPerm('MANAGE_CMS') || hasPerm('PUBLISH_CMS')));
+
+  const defaultAllowedRoute = resolveDefaultOperatorRoute(hasPerm, currentBusiness, isPlatformAdmin);
 
   useEffect(() => {
     if (!loading) {
@@ -76,8 +82,18 @@ export default function AdminGuard({
           return;
         }
       }
+
+      // Auto-redirect staff without VIEW_DASHBOARD from /dashboard straight to their permitted workspace
+      if (
+        (isAdmin || isPlatformAdmin) &&
+        pathname === '/dashboard' &&
+        !hasPerm('VIEW_DASHBOARD') &&
+        defaultAllowedRoute !== '/dashboard'
+      ) {
+        router.replace(defaultAllowedRoute);
+      }
     }
-  }, [user, isAdmin, isPlatformAdmin, loading, router, pathname]);
+  }, [user, isAdmin, isPlatformAdmin, loading, router, pathname, hasPerm, defaultAllowedRoute]);
 
   if (loading) {
     return (
@@ -205,8 +221,9 @@ export default function AdminGuard({
     );
   }
 
-  // Permission Gate Denials with clear Access Denied state
+  // Permission & Lifecycle Gate Denials with clear Access Denied state
   let accessRestriction: { title: string; message: string; requirement: string } | null = null;
+  const orgLifecycleStatus = normalizeBusinessStatus(currentBusiness?.status);
 
   if (platformOnly && !isPlatformAdmin) {
     accessRestriction = {
@@ -214,13 +231,28 @@ export default function AdminGuard({
       message: 'This area is restricted to global platform administrators. Your account does not have platform-level governance privileges.',
       requirement: 'Platform Admin Privilege',
     };
+  } else if (!platformOnly && !isPlatformAdmin && currentBusiness && orgLifecycleStatus === 'DEACTIVATED') {
+    accessRestriction = {
+      title: 'Organization Deactivated',
+      message:
+        currentBusiness.deactivationReason ||
+        `${currentBusiness.name} has been deactivated by the CycleFlow Platform Administrator. Operational and portal access are closed while historical financial and audit records remain preserved.`,
+      requirement: 'Organization Status: DEACTIVATED',
+    };
   } else if (requiresCmsApproval && !hasCmsAccess) {
     accessRestriction = {
       title: 'Website CMS Module Restricted',
       message: 'Website CMS management is not enabled for this organization or your account does not hold the MANAGE_CMS permission.',
       requirement: 'Module: Website CMS (Approval Required)',
     };
-  } else if (effectivePermission && !hasPerm(effectivePermission) && !isPlatformAdmin) {
+  } else if (
+    effectivePermission &&
+    !(
+      hasPerm(effectivePermission) ||
+      (effectivePermission === 'MANAGE_STAFF' && hasPerm('MANAGE_ACCESS_CONTROL'))
+    ) &&
+    !isPlatformAdmin
+  ) {
     accessRestriction = {
       title: 'Administrative Permission Required',
       message: `Your current role in ${currentBusiness?.name || 'this organization'} does not hold the required authorization to view or modify this resource.`,
@@ -285,10 +317,10 @@ export default function AdminGuard({
 
           <div className="flex flex-col sm:flex-row items-center gap-3 pt-2">
             <Link
-              href="/dashboard"
+              href={defaultAllowedRoute}
               className="w-full sm:flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#087F5B] hover:bg-[#066749] text-white rounded-xl text-xs font-semibold shadow-xs transition-colors"
             >
-              <span>Return to Dashboard</span>
+              <span>{defaultAllowedRoute === '/dashboard' ? 'Return to Dashboard' : 'Go to Permitted Workspace'}</span>
               <ArrowRight className="w-4 h-4" />
             </Link>
             <button

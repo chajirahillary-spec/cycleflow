@@ -84,7 +84,7 @@ export default function POSPage() {
   const { isRevealed, mask } = useFinancialPrivacy();
   const router = useRouter();
 
-  const isStaff = currentRole === 'staff';
+  const isStaff = !hasPerm('VIEW_FINANCIAL_METRICS');
   const businessId = currentBusiness?.id;
   const isMpesaOrg = Boolean(currentBusiness?.mpesaEnabled || currentBusiness?.settings?.modules?.mpesaStkPush);
   const businessSlugForMpesa = currentBusiness?.slug || businessId || 'swift-pedals';
@@ -490,26 +490,29 @@ export default function POSPage() {
     if (!businessId || !serviceName.trim()) return;
     setServiceSubmitting(true);
     try {
+      const token = await user?.getIdToken();
+      if (!token) throw new Error('Authentication required');
       const price = parseFloat(servicePrice) || 0;
-      if (editingService) {
-        await updateDoc(doc(db, 'businesses', businessId, 'repair_services', editingService.id), {
+      const res = await fetch('/api/pos/services', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          id: editingService?.id || undefined,
           name: serviceName.trim(),
           price,
           description: serviceDescription.trim() || '',
-          updatedAt: serverTimestamp(),
-        });
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to save repair service');
+
+      if (editingService) {
         setToastMessage(`Updated repair service "${serviceName}"`);
       } else {
-        await addDoc(collection(db, 'businesses', businessId, 'repair_services'), {
-          businessId,
-          name: serviceName.trim(),
-          price,
-          category: 'repair',
-          description: serviceDescription.trim() || '',
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        showSuccess(editingService ? `Updated repair service "${serviceName}"` : `Added new repair service "${serviceName}"`);
+        showSuccess(`Added new repair service "${serviceName}"`);
       }
       setRepairServiceModalOpen(false);
       setEditingService(null);
@@ -518,7 +521,7 @@ export default function POSPage() {
       setServiceDescription('');
     } catch (err) {
       console.error('Failed to save repair service:', err);
-      showError('Failed to save repair service. Please try again.');
+      showError(err instanceof Error ? err.message : 'Failed to save repair service. Please try again.');
     } finally {
       setServiceSubmitting(false);
     }
@@ -529,11 +532,18 @@ export default function POSPage() {
     if (!businessId) return;
     if (!confirm(`Are you sure you want to delete the service "${name}" from your workshop menu?`)) return;
     try {
-      await deleteDoc(doc(db, 'businesses', businessId, 'repair_services', serviceId));
+      const token = await user?.getIdToken();
+      if (!token) throw new Error('Authentication required');
+      const res = await fetch(`/api/pos/services?id=${encodeURIComponent(serviceId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to delete service');
       showSuccess(`Deleted repair service "${name}"`);
     } catch (err) {
       console.error('Failed to delete service:', err);
-      showError('Failed to delete service. Please try again.');
+      showError(err instanceof Error ? err.message : 'Failed to delete service. Please try again.');
     }
   };
 

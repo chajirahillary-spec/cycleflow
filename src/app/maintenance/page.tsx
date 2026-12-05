@@ -46,7 +46,7 @@ const MAINTENANCE_PAGE_SIZE = 25;
 
 export default function MaintenancePage() {
   const { user } = useAuth();
-  const { currentBusiness, formatCurrency } = useTenant();
+  const { currentBusiness, formatCurrency, hasPerm } = useTenant();
   const { showSuccess, showError } = useToast();
   const { isRevealed, mask } = useFinancialPrivacy();
   const router = useRouter();
@@ -419,20 +419,24 @@ export default function MaintenancePage() {
               <p className="text-sm text-stone-500 font-mono">Log bicycle issues, track repairs in progress, and manage maintenance costs.</p>
             </div>
             <div className="flex items-center gap-2">
-              <button
-                onClick={() => router.push('/inventory')}
-                className="inline-flex items-center justify-center px-3.5 py-2 border border-stone-300 rounded-lg text-xs font-semibold text-stone-700 bg-white hover:bg-stone-50 transition-all cursor-pointer shadow-xs gap-1.5"
-              >
-                <Package className="w-4 h-4 text-[#087F5B]" />
-                Spare Parts Inventory
-              </button>
-              <button
-                onClick={() => { setFormOpen(true); resetForm(); }}
-                className="inline-flex items-center justify-center px-4 py-2 border border-transparent rounded-lg text-xs font-bold text-white bg-[#174A3A] hover:bg-[#123B30] transition-all cursor-pointer shadow-xs gap-1.5"
-              >
-                <Plus className="w-4 h-4" />
-                Report Issue
-              </button>
+              {hasPerm('VIEW_INVENTORY') && (
+                <button
+                  onClick={() => router.push('/inventory')}
+                  className="inline-flex items-center justify-center px-3.5 py-2 border border-stone-300 rounded-lg text-xs font-semibold text-stone-700 bg-white hover:bg-stone-50 transition-all cursor-pointer shadow-xs gap-1.5"
+                >
+                  <Package className="w-4 h-4 text-[#087F5B]" />
+                  Spare Parts Inventory
+                </button>
+              )}
+              {(hasPerm('CREATE_MAINTENANCE') || hasPerm('MANAGE_MAINTENANCE')) && (
+                <button
+                  onClick={() => { setFormOpen(true); resetForm(); }}
+                  className="inline-flex items-center justify-center px-4 py-2 border border-transparent rounded-lg text-xs font-bold text-white bg-[#174A3A] hover:bg-[#123B30] transition-all cursor-pointer shadow-xs gap-1.5"
+                >
+                  <Plus className="w-4 h-4" />
+                  Report Issue
+                </button>
+              )}
             </div>
           </div>
 
@@ -696,7 +700,7 @@ export default function MaintenancePage() {
                           </td>
                           <td className="px-4 py-3 whitespace-nowrap text-right sticky right-0 bg-white group-hover:bg-stone-50 shadow-[-4px_0_6px_-2px_rgba(0,0,0,0.05)]">
                             <div className="flex justify-end gap-1.5">
-                              {r.status === 'OPEN' && (
+                              {r.status === 'OPEN' && hasPerm('MANAGE_MAINTENANCE') && (
                                 <button
                                   onClick={() => executeAction(r.id, 'start-work')}
                                   className="inline-flex items-center justify-center px-3 py-1.5 bg-emerald-600 border border-emerald-600 rounded-lg text-xs font-bold text-white hover:bg-emerald-700 transition-colors shadow-xs cursor-pointer gap-1.5 active:scale-95"
@@ -704,7 +708,7 @@ export default function MaintenancePage() {
                                   <Play className="w-3 h-3 fill-white" /> Start
                                 </button>
                               )}
-                              {r.status === 'IN_PROGRESS' && (
+                              {r.status === 'IN_PROGRESS' && (hasPerm('CLOSE_MAINTENANCE') || hasPerm('MANAGE_MAINTENANCE')) && (
                                 <button
                                   onClick={() => {
                                     setSelectedRecord(r);
@@ -727,17 +731,19 @@ export default function MaintenancePage() {
                                   <Check className="w-3 h-3" /> Repaired
                                 </span>
                               )}
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setRecordToDelete(r);
-                                  setDeleteModalOpen(true);
-                                }}
-                                className="p-1.5 rounded-lg text-stone-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer"
-                                title="Delete maintenance record"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
+                              {hasPerm('MANAGE_MAINTENANCE') && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRecordToDelete(r);
+                                    setDeleteModalOpen(true);
+                                  }}
+                                  className="p-1.5 rounded-lg text-stone-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer"
+                                  title="Delete maintenance record"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                             </div>
                           </td>
                         </tr>

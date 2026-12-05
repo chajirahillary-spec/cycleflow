@@ -122,7 +122,7 @@ export default function AdminWebsiteManagementPage() {
   };
 
   return (
-    <AdminGuard requiredPermission="MANAGE_BUSINESS_SETTINGS">
+    <AdminGuard requiredPermission="MANAGE_CMS" requiresCmsApproval={true}>
       <SidebarLayout>
         <div className="max-w-6xl mx-auto px-4 py-8 space-y-8">
           {/* Toast Notification */}

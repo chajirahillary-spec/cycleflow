@@ -129,7 +129,7 @@ const EXPENSES_PAGE_SIZE = 25;
 
 export default function ExpensesPage() {
   const { user } = useAuth();
-  const { currentBusiness, formatCurrency } = useTenant();
+  const { currentBusiness, formatCurrency, hasPerm } = useTenant();
   const { showSuccess, showError, showInfo } = useToast();
   const { isRevealed, mask } = useFinancialPrivacy();
   const businessId = currentBusiness?.id;
@@ -677,43 +677,50 @@ export default function ExpensesPage() {
     setSubmitting(true);
 
     try {
+      const token = await user?.getIdToken();
+      if (!token) throw new Error('Authentication required');
+
       const qNum = parseInt(quantity, 10) || 1;
       const uNum = parseFloat(unitPrice) || 0;
-      const totalAmount = qNum * uNum;
-      const codeSuffix = Math.floor(1000 + Math.random() * 9000);
-
-      const expenseDateObj = parseISO(expenseDate);
-      const expenseTimestamp = isNaN(expenseDateObj.getTime())
-        ? Timestamp.now()
-        : Timestamp.fromDate(expenseDateObj);
 
       if (editingExpense) {
-        await updateDoc(doc(db, 'businesses', businessId, 'expenses', editingExpense.id), {
-          item: item.trim(),
-          category,
-          quantity: qNum,
-          unitPrice: uNum,
-          amount: totalAmount,
-          date: expenseTimestamp,
-          dateStr: expenseDate,
-          note: note.trim() || '',
+        const res = await fetch('/api/expenses', {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            id: editingExpense.id,
+            item: item.trim(),
+            category,
+            quantity: qNum,
+            unitPrice: uNum,
+            dateStr: expenseDate,
+            note: note.trim() || '',
+          }),
         });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || 'Failed to update expense');
         showSuccess(`Expense "${item}" updated.`);
       } else {
-        await addDoc(collection(db, 'businesses', businessId, 'expenses'), {
-          businessId,
-          expenseCode: `EXP-${codeSuffix}`,
-          item: item.trim(),
-          category,
-          quantity: qNum,
-          unitPrice: uNum,
-          amount: totalAmount,
-          date: expenseTimestamp,
-          dateStr: expenseDate,
-          note: note.trim() || '',
-          recordedBy: user?.email || 'Admin',
-          createdAt: Timestamp.now(),
+        const res = await fetch('/api/expenses', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            item: item.trim(),
+            category,
+            quantity: qNum,
+            unitPrice: uNum,
+            dateStr: expenseDate,
+            note: note.trim() || '',
+          }),
         });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || 'Failed to record expense');
         showSuccess(`Expense "${item}" recorded successfully.`);
       }
 
@@ -721,7 +728,7 @@ export default function ExpensesPage() {
       resetForm();
     } catch (err) {
       console.error('Failed to save expense:', err);
-      showError('Error saving expense record. Please verify fields.');
+      showError(err instanceof Error ? err.message : 'Error saving expense record. Please verify fields.');
     } finally {
       setSubmitting(false);
     }
@@ -732,11 +739,18 @@ export default function ExpensesPage() {
     if (!window.confirm(`Are you sure you want to delete expense "${name}"?`)) return;
 
     try {
-      await deleteDoc(doc(db, 'businesses', businessId, 'expenses', id));
+      const token = await user?.getIdToken();
+      if (!token) throw new Error('Authentication required');
+      const res = await fetch(`/api/expenses?id=${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to delete expense');
       showSuccess(`Deleted expense "${name}".`);
     } catch (err) {
       console.error('Failed to delete expense:', err);
-      showError('Could not delete expense.');
+      showError(err instanceof Error ? err.message : 'Could not delete expense.');
     }
   };
 
@@ -755,22 +769,26 @@ export default function ExpensesPage() {
     setQuickTokenMenuOpen(false);
     if (!businessId) return;
     try {
-      const codeSuffix = Math.floor(1000 + Math.random() * 9000);
+      const token = await user?.getIdToken();
+      if (!token) throw new Error('Authentication required');
       const todayStr = getKenyaDateString();
-      await addDoc(collection(db, 'businesses', businessId, 'expenses'), {
-        businessId,
-        expenseCode: `EXP-${codeSuffix}`,
-        item: `KPLC Prepaid Tokens KES ${amount}`,
-        category: 'Utilities',
-        quantity: 1,
-        unitPrice: amount,
-        amount,
-        date: Timestamp.now(),
-        dateStr: todayStr,
-        note: `Instant meter token top-up (${amount} KES)`,
-        recordedBy: user?.email || 'Staff',
-        createdAt: Timestamp.now(),
+      const res = await fetch('/api/expenses', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          item: `KPLC Prepaid Tokens KES ${amount}`,
+          category: 'Utilities',
+          quantity: 1,
+          unitPrice: amount,
+          dateStr: todayStr,
+          note: `Instant meter token top-up (${amount} KES)`,
+        }),
       });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to record token expense');
       showSuccess(`KES ${amount} prepaid token recorded.`);
     } catch (err) {
       console.error('Failed to log quick token:', err);
@@ -839,68 +857,73 @@ export default function ExpensesPage() {
             </div>
 
             <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
-              {/* Quick Utilities Dropdown */}
-              <div className="relative" ref={quickTokenRef}>
-                <button
-                  type="button"
-                  onClick={() => setQuickTokenMenuOpen(!quickTokenMenuOpen)}
-                  className="inline-flex items-center justify-center px-3 py-1.5 rounded-lg text-xs font-semibold text-amber-800 bg-amber-50/90 border border-amber-200 hover:bg-amber-100 transition-all shadow-xs gap-1.5 cursor-pointer"
-                  title="Quick Prepaid Electricity Token"
-                >
-                  <Zap className="w-3.5 h-3.5 text-amber-600 fill-amber-500" />
-                  <span>Quick Utilities</span>
-                  <ChevronDown className="w-3 h-3 text-amber-700" />
-                </button>
+              {hasPerm('MANAGE_EXPENSES') && (
+                <div className="relative" ref={quickTokenRef}>
+                  <button
+                    type="button"
+                    onClick={() => setQuickTokenMenuOpen(!quickTokenMenuOpen)}
+                    className="inline-flex items-center justify-center px-3 py-1.5 rounded-lg text-xs font-semibold text-amber-800 bg-amber-50/90 border border-amber-200 hover:bg-amber-100 transition-all shadow-xs gap-1.5 cursor-pointer"
+                    title="Quick Prepaid Electricity Token"
+                  >
+                    <Zap className="w-3.5 h-3.5 text-amber-600 fill-amber-500" />
+                    <span>Quick Utilities</span>
+                    <ChevronDown className="w-3 h-3 text-amber-700" />
+                  </button>
 
-                {quickTokenMenuOpen && (
-                  <div className="absolute right-0 mt-1.5 w-60 bg-white border border-stone-200 rounded-xl shadow-lg p-2.5 z-50 animate-in fade-in zoom-in-95 duration-150 space-y-2">
-                    <div className="border-b border-stone-100 pb-1.5 px-1">
-                      <div className="flex items-center gap-1.5 text-xs font-bold text-stone-800">
-                        <Zap className="w-3.5 h-3.5 text-amber-600" />
-                        <span>Prepaid Electricity</span>
+                  {quickTokenMenuOpen && (
+                    <div className="absolute right-0 mt-1.5 w-60 bg-white border border-stone-200 rounded-xl shadow-lg p-2.5 z-50 animate-in fade-in zoom-in-95 duration-150 space-y-2">
+                      <div className="border-b border-stone-100 pb-1.5 px-1">
+                        <div className="flex items-center gap-1.5 text-xs font-bold text-stone-800">
+                          <Zap className="w-3.5 h-3.5 text-amber-600" />
+                          <span>Prepaid Electricity</span>
+                        </div>
+                        <p className="text-[10px] text-stone-500">1-tap KPLC meter token recording</p>
                       </div>
-                      <p className="text-[10px] text-stone-500">1-tap KPLC meter token recording</p>
-                    </div>
 
-                    <div className="grid grid-cols-2 gap-1.5">
-                      {[100, 200, 500, 1000].map((amt) => (
-                        <button
-                          key={amt}
-                          type="button"
-                          onClick={() => handleQuickToken(amt)}
-                          className="py-1.5 px-2 bg-stone-50 hover:bg-amber-50 hover:border-amber-300 border border-stone-200 rounded-lg text-xs font-semibold text-stone-800 hover:text-amber-900 transition-colors text-center cursor-pointer flex items-center justify-between"
-                        >
-                          <span>+{amt}</span>
-                          <span className="text-[10px] text-stone-400 font-normal">KES</span>
-                        </button>
-                      ))}
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {[100, 200, 500, 1000].map((amt) => (
+                          <button
+                            key={amt}
+                            type="button"
+                            onClick={() => handleQuickToken(amt)}
+                            className="py-1.5 px-2 bg-stone-50 hover:bg-amber-50 hover:border-amber-300 border border-stone-200 rounded-lg text-xs font-semibold text-stone-800 hover:text-amber-900 transition-colors text-center cursor-pointer flex items-center justify-between"
+                          >
+                            <span>+{amt}</span>
+                            <span className="text-[10px] text-stone-400 font-normal">KES</span>
+                          </button>
+                        ))}
+                      </div>
                     </div>
-                  </div>
-                )}
-              </div>
+                  )}
+                </div>
+              )}
 
               {/* Export CSV */}
-              <button
-                type="button"
-                onClick={exportCSV}
-                className="inline-flex items-center justify-center px-3 py-1.5 rounded-lg text-xs font-semibold text-stone-700 bg-white border border-stone-200 hover:bg-stone-50 transition-all shadow-xs gap-1.5 cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5 text-[#087F5B]" />
-                <span className="hidden sm:inline">Export CSV</span>
-              </button>
+              {hasPerm('EXPORT_DATA') && (
+                <button
+                  type="button"
+                  onClick={exportCSV}
+                  className="inline-flex items-center justify-center px-3 py-1.5 rounded-lg text-xs font-semibold text-stone-700 bg-white border border-stone-200 hover:bg-stone-50 transition-all shadow-xs gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#087F5B]" />
+                  <span className="hidden sm:inline">Export CSV</span>
+                </button>
+              )}
 
               {/* Log Expense */}
-              <button
-                type="button"
-                onClick={() => {
-                  resetForm();
-                  setModalOpen(true);
-                }}
-                className="inline-flex items-center justify-center px-3.5 py-1.5 rounded-lg text-xs font-semibold text-white bg-[#087F5B] hover:bg-[#075E4A] transition-all shadow-xs gap-1.5 cursor-pointer"
-              >
-                <Plus className="w-4 h-4" />
-                <span>Log Expense</span>
-              </button>
+              {hasPerm('MANAGE_EXPENSES') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetForm();
+                    setModalOpen(true);
+                  }}
+                  className="inline-flex items-center justify-center px-3.5 py-1.5 rounded-lg text-xs font-semibold text-white bg-[#087F5B] hover:bg-[#075E4A] transition-all shadow-xs gap-1.5 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Log Expense</span>
+                </button>
+              )}
             </div>
           </div>
 

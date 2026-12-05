@@ -11,6 +11,18 @@ import {
   resolveGroupCheckoutConfig,
 } from '@/lib/groupCheckout';
 import { assertGroupPermissionOrLog } from '@/lib/groupCheckoutAuth';
+import {
+  buildInitialObligationDrafts,
+  computeGroupPaymentSummary,
+  validateCustomSplitAllocations,
+} from '@/lib/payments/groupObligations';
+import type { GroupCheckoutParticipant, GroupPaymentMode } from '@/lib/types';
+import {
+  evaluateCustomerBikeAllocation,
+  recordBikeAllocationDecision,
+} from '@/lib/intelligence/allocationEngine';
+import { hasAuthPermission } from '@/lib/groupCheckoutAuth';
+import { recomputeCustomerBikePreferences } from '@/lib/intelligence/preferences';
 
 class ValidationError extends Error {}
 
@@ -78,6 +90,28 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Bad Request: Start time cannot be in the future.' }, { status: 400 });
     }
 
+    let expectedEnd: Date | null = null;
+    if (body?.expectedReturnAt) {
+      expectedEnd = new Date(body.expectedReturnAt);
+      if (isNaN(expectedEnd.getTime())) {
+        return NextResponse.json({ error: 'Bad Request: Invalid expected return time.' }, { status: 400 });
+      }
+      if (expectedEnd.getTime() <= newStart.getTime()) {
+        return NextResponse.json({ error: 'Bad Request: Expected return time must be after start time.' }, { status: 400 });
+      }
+    }
+
+    const rawPaymentMode = String(body?.paymentMode || 'LEADER_PAYS_ALL').toUpperCase();
+    const paymentMode: GroupPaymentMode =
+      rawPaymentMode === 'INDIVIDUAL_PAYS_OWN'
+        ? 'INDIVIDUAL_PAYS_OWN'
+        : rawPaymentMode === 'CUSTOM_SPLIT'
+        ? 'CUSTOM_SPLIT'
+        : 'LEADER_PAYS_ALL';
+
+    const rawParticipants: any[] = Array.isArray(body?.participants) ? body.participants : [];
+    const rawCustomSplits: any[] = Array.isArray(body?.customSplits) ? body.customSplits : [];
+
     // Fresh read (never cached): the Super-Admin flag and owner limits must apply immediately.
     const bizSnap = await adminDb.collection('businesses').doc(businessId).get();
     const biz = bizSnap.exists ? bizSnap.data()! : null;
@@ -128,6 +162,35 @@ export async function POST(req: NextRequest) {
         { error: 'Bad Request: The group risk acknowledgement must be confirmed before dispatch.' },
         { status: 400 }
       );
+    }
+
+    const allocationEval = await evaluateCustomerBikeAllocation({
+      businessId,
+      customerPhone: leaderPhone,
+      bikeIds,
+    });
+    const blockedEvals = allocationEval.evaluations.filter((e) => !e.allowedWithoutOverride);
+    const allocationOverrideReason = String(body?.allocationOverrideReason || '').trim();
+    let allocationOverridden = false;
+
+    if (blockedEvals.length > 0) {
+      if (!hasAuthPermission(authContext!, 'OVERRIDE_ALLOCATION_RESTRICTION')) {
+        return NextResponse.json(
+          {
+            error: `Restricted Bike Allocation: ${blockedEvals
+              .map((b) => `${b.bikeCode} (${b.reason})`)
+              .join('; ')}. Owner/Manager override required.`,
+          },
+          { status: 403 }
+        );
+      }
+      if (allocationOverrideReason.length < 5) {
+        return NextResponse.json(
+          { error: `Override Reason Required (min 5 chars): ${blockedEvals[0].reason}` },
+          { status: 400 }
+        );
+      }
+      allocationOverridden = true;
     }
 
     const tenantCounterRef = adminDb.collection('businesses').doc(businessId).collection('settings').doc('counters');
@@ -188,12 +251,46 @@ export async function POST(req: NextRequest) {
       groupId = groupRef.id;
       groupCode = `GC-${codePrefix}-${String(nextGroupCount).padStart(4, '0')}`;
 
-      for (const { ref, id, data: bike } of bikeDataList) {
+      const participantsByBike = new Map<string, any>();
+      for (const p of rawParticipants) {
+        if (p?.bikeId) participantsByBike.set(String(p.bikeId), p);
+      }
+
+      const participants: GroupCheckoutParticipant[] = [];
+      const firstHourlyRate = bikeDataList[0]?.data?.hourlyRate || bizHourly || 50;
+      const estimatedPerBikeFare = rentalType === 'daily' ? 300 : firstHourlyRate;
+
+      bikeDataList.forEach(({ ref, id, data: bike }, idx) => {
         nextBookingCount += 1;
         const bookingCode = `BK-${codePrefix}-${String(nextBookingCount).padStart(4, '0')}`;
         const newBookingRef = bookingsCollection.doc();
         bookingIds.push(newBookingRef.id);
         bookingCodes.push(bookingCode);
+
+        const pRaw = participantsByBike.get(id);
+        const participantId = `part_${idx + 1}`;
+        const isLeaderRider = pRaw?.isLeader === true || (idx === 0 && !pRaw?.name);
+        const participantName = String(
+          pRaw?.name || (isLeaderRider ? leaderName : `Participant ${idx + 1}`)
+        ).trim();
+        const participantPhone = pRaw?.phone ? String(pRaw.phone).trim() : (isLeaderRider ? leaderPhone : null);
+        const obligationId =
+          paymentMode === 'INDIVIDUAL_PAYS_OWN'
+            ? `${groupId}_ob_${idx + 1}`
+            : paymentMode === 'LEADER_PAYS_ALL'
+            ? `${groupId}_ob_leader`
+            : null;
+
+        participants.push({
+          participantId,
+          name: participantName,
+          phone: participantPhone,
+          bikeId: id,
+          bikeCode: bike.bikeCode,
+          bookingId: newBookingRef.id,
+          isLeader: isLeaderRider,
+          assignedAmount: rentalType === 'daily' ? 300 : (bike.hourlyRate || bizHourly),
+        });
 
         transaction.set(newBookingRef, {
           id: newBookingRef.id,
@@ -211,6 +308,8 @@ export async function POST(req: NextRequest) {
           bikeName: bike.name,
           scheduledStartAt: Timestamp.fromDate(newStart),
           actualStartAt: Timestamp.fromDate(newStart),
+          originalScheduledEndAt: expectedEnd ? Timestamp.fromDate(expectedEnd) : null,
+          scheduledEndAt: expectedEnd ? Timestamp.fromDate(expectedEnd) : null,
           actualReturnAt: null,
           bookingStatus: 'ACTIVE',
           paymentStatus: 'PENDING',
@@ -224,13 +323,58 @@ export async function POST(req: NextRequest) {
           groupCheckoutId: groupId,
           groupCheckoutCode: groupCode,
           groupLeaderName: leaderName,
+          participantId,
+          participantName,
+          participantPhone,
+          paymentObligationId: obligationId,
+          paymentMode,
           confirmedBy: uid,
           createdAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
         });
 
         transaction.update(ref, { status: 'RENTED', updatedAt: FieldValue.serverTimestamp() });
+      });
+
+      const estimatedGroupTotal = Number((estimatedPerBikeFare * participants.length).toFixed(2));
+      if (paymentMode === 'CUSTOM_SPLIT') {
+        const splitValidation = validateCustomSplitAllocations(
+          estimatedGroupTotal,
+          rawCustomSplits.map((s) => ({
+            payerName: String(s?.payerName || ''),
+            allocatedAmount: Number(s?.allocatedAmount || 0),
+          }))
+        );
+        if (!splitValidation.valid) {
+          throw new ValidationError(splitValidation.error || 'Invalid custom split allocations.');
+        }
       }
+
+      const obligationDrafts = buildInitialObligationDrafts({
+        businessId,
+        groupCheckoutId: groupId,
+        groupCode,
+        paymentMode,
+        leader: {
+          customerId,
+          name: leaderName,
+          phone: resolvedCustomer.localPhone || leaderPhone,
+        },
+        participants,
+        estimatedPerBikeFare,
+        customSplits: rawCustomSplits,
+      });
+
+      const obligationsCollection = adminDb!.collection('paymentObligations');
+      for (const draft of obligationDrafts) {
+        transaction.set(obligationsCollection.doc(draft.id), {
+          ...draft,
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      }
+
+      const paymentSummary = computeGroupPaymentSummary(paymentMode, obligationDrafts);
 
       transaction.set(groupRef, {
         id: groupId,
@@ -248,6 +392,14 @@ export async function POST(req: NextRequest) {
         bikeCount: bikeIds.length,
         declaredHeadcount,
         startedAt: Timestamp.fromDate(newStart),
+        originalScheduledEndAt: expectedEnd ? Timestamp.fromDate(expectedEnd) : null,
+        scheduledEndAt: expectedEnd ? Timestamp.fromDate(expectedEnd) : null,
+        leaderArrivedAt: null,
+        completedAt: null,
+        extensionHistory: [],
+        paymentMode,
+        participants,
+        paymentSummary,
         riskAcknowledged: {
           by: uid,
           byEmail: email || null,
@@ -303,6 +455,28 @@ export async function POST(req: NextRequest) {
         createdAt: FieldValue.serverTimestamp(),
       });
     });
+
+    if (allocationEval.customerId && allocationEval.evaluations.length > 0) {
+      await Promise.all(
+        allocationEval.evaluations.map((ev, idx) =>
+          recordBikeAllocationDecision({
+            businessId,
+            bookingId: bookingIds[idx] || null,
+            groupCheckoutId: groupId,
+            customerId: allocationEval.customerId!,
+            customerName: leaderName,
+            bikeId: ev.bikeId,
+            bikeCode: ev.bikeCode,
+            evaluation: ev,
+            reliabilityTier: allocationEval.reliability.tier,
+            reliabilityScore: allocationEval.reliability.score,
+            wasOverridden: allocationOverridden && !ev.allowedWithoutOverride,
+            overrideReason: allocationOverridden ? allocationOverrideReason : null,
+            performedByUid: uid,
+          }).catch(() => {})
+        )
+      );
+    }
 
     return NextResponse.json({ success: true, groupCheckoutId: groupId, groupCode, bookingIds, bookingCodes, businessId });
   } catch (error: any) {

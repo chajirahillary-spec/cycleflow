@@ -17,6 +17,8 @@ import { db, auth } from '@/lib/firebase/client';
 import { Bike, Booking, MaintenanceRecord, BIKE_STATUS_STYLES } from '@/lib/types';
 import AdminGuard from '@/components/layout/AdminGuard';
 import SidebarLayout from '@/components/layout/SidebarLayout';
+import FleetIntelligencePanel from '@/components/fleet/FleetIntelligencePanel';
+import DamageIncidentsPanel from '@/components/intelligence/DamageIncidentsPanel';
 import { 
   ArrowLeft, 
   Calendar, 
@@ -63,7 +65,7 @@ export default function BikeDetailsPage({ params }: { params: Promise<{ id: stri
   const { showSuccess, showError } = useToast();
   const { isRevealed, mask } = useFinancialPrivacy();
 
-  const isStaff = currentRole === 'staff';
+  const isStaff = !hasPerm('VIEW_FINANCIAL_METRICS');
 
   // Core Data States
   const [bike, setBike] = useState<Bike | null>(null);
@@ -233,20 +235,35 @@ export default function BikeDetailsPage({ params }: { params: Promise<{ id: stri
     e.preventDefault();
     setSubmitting(true);
     try {
-      const docRef = doc(db, 'bikes', id);
-      await updateDoc(docRef, {
-        name: editFormData.name,
-        category: editFormData.category,
-        type: editFormData.type,
-        color: editFormData.color,
-        specifications: editFormData.specifications,
-        hourlyRate: editFormData.hourlyRate,
-        dailyRate: editFormData.dailyRate,
-        location: editFormData.location,
-        condition: editFormData.condition,
-        status: editFormData.status,
-        updatedAt: Timestamp.now()
+      const targetBikeId = bike?.id || id;
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) throw new Error('Authentication session required.');
+      const res = await fetch('/api/bikes', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          ...(businessId ? { 'x-business-id': businessId } : {}),
+        },
+        body: JSON.stringify({
+          id: targetBikeId,
+          name: editFormData.name,
+          category: editFormData.category,
+          type: editFormData.type,
+          color: editFormData.color,
+          specifications: editFormData.specifications,
+          hourlyRate: editFormData.hourlyRate,
+          dailyRate: editFormData.dailyRate,
+          location: editFormData.location,
+          condition: editFormData.condition,
+          status: editFormData.status,
+          ...(hasPerm('MANAGE_BIKE_CLASSIFICATIONS') && editFormData.performanceClass
+            ? { performanceClass: editFormData.performanceClass }
+            : {}),
+        }),
       });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to update bike');
       setIsEditing(false);
       showSuccess('Bike details updated successfully.');
     } catch (err: any) {
@@ -623,6 +640,24 @@ export default function BikeDetailsPage({ params }: { params: Promise<{ id: stri
                         <option value="RETIRED">RETIRED</option>
                       </select>
                     </div>
+                    {hasPerm('MANAGE_BIKE_CLASSIFICATIONS') && (
+                      <div>
+                        <label className="block text-xs font-semibold text-stone-500 uppercase tracking-wider">
+                          Performance Classification
+                        </label>
+                        <select
+                          name="performanceClass"
+                          value={editFormData.performanceClass || 'STANDARD'}
+                          onChange={handleInputChange}
+                          className="mt-1 block w-full px-3 py-2 border border-stone-300 rounded-md text-sm bg-white focus:outline-none focus:ring-1 focus:ring-emerald-800 focus:border-emerald-800"
+                        >
+                          <option value="STANDARD">Standard Bike</option>
+                          <option value="HIGH_PERFORMING">High Performing Bike</option>
+                          <option value="PREMIUM">Premium Bike</option>
+                          <option value="SPECIAL_CATEGORY">Special Category Bike</option>
+                        </select>
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex items-center justify-end space-x-3 pt-4 border-t border-stone-100">
@@ -811,7 +846,11 @@ export default function BikeDetailsPage({ params }: { params: Promise<{ id: stri
             {/* TAB 3: MAINTENANCE LOGS */}
             {activeTab === 'maintenance' && (
               <div className="space-y-6">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                {businessId && (
+                  <DamageIncidentsPanel businessId={businessId} bikeId={bike.id} compact />
+                )}
+
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-stone-100">
                   <h3 className="text-sm font-semibold text-[#17201D]">Maintenance Activity Register</h3>
                   <button
                     onClick={() => router.push(`/maintenance`)}
@@ -840,18 +879,20 @@ export default function BikeDetailsPage({ params }: { params: Promise<{ id: stri
                             }`}>
                               {record.status}
                             </span>
-                            <span className="text-xs text-[#68736F] font-mono">{record.dateReported.toDate().toLocaleDateString()}</span>
+                            <span className="text-xs text-[#68736F] font-mono">
+                              {(record.dateReported || (record as any).reportedAt)?.toDate?.().toLocaleDateString() || '—'}
+                            </span>
                           </div>
-                          <h4 className="text-sm font-semibold text-[#17201D] truncate">{record.issue}</h4>
+                          <h4 className="text-sm font-semibold text-[#17201D] truncate">{record.issue || (record as any).issueType || 'Service'}</h4>
                           <p className="text-xs text-[#68736F] leading-relaxed break-words">{record.description}</p>
                           {record.partsUsed?.length > 0 && (
                             <div className="text-[10px] text-[#68736F]">Parts: <span className="font-medium text-[#17201D]">{record.partsUsed.join(', ')}</span></div>
                           )}
                         </div>
                         <div className="sm:text-right font-mono text-xs shrink-0">
-                          <div className="font-semibold text-[#17201D]">Total: KES {record.totalCost}</div>
-                          <div className="text-[#68736F] mt-0.5">Labor: KES {record.laborCost}</div>
-                          <div className="text-[#68736F]">Parts: KES {record.partsCost}</div>
+                          <div className="font-semibold text-[#17201D]">Total: KES {record.totalCost ?? (record as any).cost ?? 0}</div>
+                          <div className="text-[#68736F] mt-0.5">Labor: KES {record.laborCost || 0}</div>
+                          <div className="text-[#68736F]">Parts: KES {record.partsCost || 0}</div>
                         </div>
                       </div>
                     ))}
@@ -862,48 +903,7 @@ export default function BikeDetailsPage({ params }: { params: Promise<{ id: stri
 
             {/* TAB 4: PERFORMANCE ANALYTICS */}
             {activeTab === 'analytics' && !isStaff && (
-              chartData.length === 0 ? (
-                <div className="py-12 text-center text-stone-500 text-xs">
-                  <Activity className="w-8 h-8 text-stone-300 mx-auto mb-2" />
-                  Not enough completed rental data to plot performance charts.
-                </div>
-              ) : (
-                <div className="space-y-8">
-                  <div>
-                    <h3 className="text-sm font-semibold text-stone-700 mb-4">Historical Revenue Trend (Completed Rentals)</h3>
-                    <div className="h-64 min-w-0">
-                      <ResponsiveContainer width="100%" height="100%">
-                        <LineChart data={chartData} margin={{ top: 10, right: 30, left: 10, bottom: 0 }}>
-                          <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#F2EFE9" />
-                          <XAxis dataKey="date" tick={{ fontSize: 10, fill: '#888' }} stroke="#D6D3D1" />
-                          <YAxis tick={{ fontSize: 10, fill: '#888' }} stroke="#D6D3D1" />
-                          <Tooltip 
-                            contentStyle={{ background: '#FFF', border: '1px solid #E4E4E7', borderRadius: '6px', fontSize: '12px' }}
-                          />
-                          <Line type="monotone" dataKey="revenue" stroke="#1A4335" strokeWidth={2} dot={{ r: 4, fill: '#1A4335' }} name="Revenue (KES)" />
-                        </LineChart>
-                      </ResponsiveContainer>
-                    </div>
-                  </div>
-
-                  <div>
-                    <h3 className="text-sm font-semibold text-stone-700 mb-4">Daily Rentals Trend</h3>
-                    <div className="h-64 min-w-0">
-                      <ResponsiveContainer width="100%" height="100%">
-                        <BarChart data={chartData} margin={{ top: 10, right: 30, left: 10, bottom: 0 }}>
-                          <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#F2EFE9" />
-                          <XAxis dataKey="date" tick={{ fontSize: 10, fill: '#888' }} stroke="#D6D3D1" />
-                          <YAxis tick={{ fontSize: 10, fill: '#888' }} stroke="#D6D3D1" />
-                          <Tooltip 
-                            contentStyle={{ background: '#FFF', border: '1px solid #E4E4E7', borderRadius: '6px', fontSize: '12px' }}
-                          />
-                          <Bar dataKey="rentals" fill="#1A4335" radius={[4, 4, 0, 0]} name="Rental Count" />
-                        </BarChart>
-                      </ResponsiveContainer>
-                    </div>
-                  </div>
-                </div>
-              )
+              <FleetIntelligencePanel bikeId={bike.id} />
             )}
           </div>
         </div>

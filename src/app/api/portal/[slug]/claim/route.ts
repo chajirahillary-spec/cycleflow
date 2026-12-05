@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { expireReservationAtomic } from '@/lib/reservationExpiration';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
+import { hasAuthPermission } from '@/lib/groupCheckoutAuth';
+import { requireApprovedPortalBusiness } from '@/lib/mpesa/business';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
 import { normalizeKenyanPhone } from '@/lib/phoneUtils';
 
@@ -16,6 +18,12 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
     if (!adminDb) {
       return NextResponse.json({ error: 'Database not initialized' }, { status: 500 });
     }
+
+    const portalCheck = await requireApprovedPortalBusiness(slug, 'PORTAL_OPERATION');
+    if (portalCheck.errorResponse || !portalCheck.business) {
+      return portalCheck.errorResponse || NextResponse.json({ error: 'Organization not found or portal disabled' }, { status: 404 });
+    }
+    const businessId = portalCheck.business.id;
 
     const body = await req.json();
     const { bookingId, checkOnly, phone, pin } = body;
@@ -32,22 +40,22 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
     }
 
     let currentBooking = bookingDoc.data()!;
-
-    // Resolve business
-    let bizDoc = await adminDb.collection('businesses').doc(slug).get();
-    if (!bizDoc.exists) {
-      const snap = await adminDb.collection('businesses').where('slug', '==', slug).limit(1).get();
-      if (!snap.empty) bizDoc = snap.docs[0];
+    if (currentBooking.businessId !== businessId) {
+      return NextResponse.json({ error: 'Booking not found' }, { status: 404 });
     }
-    const businessId = bizDoc.exists ? bizDoc.id : slug;
 
-    // Check staff authorization
-    const staffAuth = await verifyApiAuth(req, { requiredBusinessId: businessId }).catch(() => null);
-    const isStaff = Boolean(staffAuth && !staffAuth.errorResponse);
-
-    // Check customer user auth
-    const userAuth = await verifyApiAuth(req, { skipBusinessCheck: true }).catch(() => null);
+    const userAuth = req.headers.get('Authorization')?.startsWith('Bearer ')
+      ? await verifyApiAuth(req, { skipBusinessCheck: true }).catch(() => null)
+      : null;
     const callerUid = userAuth && !userAuth.errorResponse ? userAuth.authContext?.uid : null;
+    const isStaff = Boolean(
+      userAuth &&
+        !userAuth.errorResponse &&
+        userAuth.authContext &&
+        (userAuth.authContext.isPlatformAdmin ||
+          (userAuth.authContext.businessId === businessId &&
+            hasAuthPermission(userAuth.authContext, 'CREATE_BOOKING')))
+    );
 
     // Just-in-time authoritative expiration check
     const nowMs = Date.now();
@@ -86,6 +94,7 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
           bookingStatus: currentBooking.bookingStatus,
           paymentStatus: currentBooking.paymentStatus,
           paymentMethod: currentBooking.paymentMethod || null,
+          secondaryPaymentMethod: currentBooking.secondaryPaymentMethod || null,
           totalFare: Number(currentBooking.totalFare ?? currentBooking.amountExpected ?? 0),
           amountExpected: Number(currentBooking.amountExpected ?? currentBooking.totalFare ?? 0),
           amountPaid: Number(currentBooking.amountPaid || 0),
@@ -95,6 +104,8 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
           durationMinutes: Number(currentBooking.durationMinutes || 0),
           billableHours: Number(currentBooking.billableHours || 1),
           mpesaReceiptNumber: currentBooking.mpesaReceiptNumber || null,
+          latestReceiptNumber: currentBooking.latestReceiptNumber || null,
+          paymentReference: currentBooking.paymentReference || null,
           reservationExpiresAt: currentBooking.reservationExpiresAt?.toDate?.()?.toISOString() || null,
           actualStartAt: currentBooking.actualStartAt?.toDate?.()?.toISOString() || null,
           scheduledDate: currentBooking.scheduledDate || null,
@@ -110,8 +121,11 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       { error: 'Self-service ride activation is disabled. Please present your reservation pass and Station PIN to the attendant at the rental desk.' },
       { status: 403 }
     );
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('Start ride error:', error);
-    return NextResponse.json({ error: error.message || 'Failed to start ride' }, { status: 400 });
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : 'Failed to start ride' },
+      { status: 400 }
+    );
   }
 }

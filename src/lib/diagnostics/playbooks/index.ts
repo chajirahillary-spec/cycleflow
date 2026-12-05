@@ -17,6 +17,8 @@ import { applyStkResult, MPESA_TX_COLLECTION } from '@/lib/mpesa/settlement';
 import { expireOverdueReservations } from '@/lib/reservationExpiration';
 import { invalidateAuthCache } from '@/lib/firebase/authServer';
 import { recalculatePlatformLoyaltyPoints } from '@/lib/loyaltyRecalculation';
+import { reconcilePendingWalletDepositsBatch } from '@/lib/wallet/reconciliation';
+import { postVerifiedDepositToLedger } from '@/lib/wallet/deposits';
 import { DIAGNOSTICS_COLLECTIONS, type ErrorProposal } from '../types';
 
 export interface PlaybookExecutionResult {
@@ -222,6 +224,40 @@ export const PLAYBOOK_REGISTRY: Record<
       return {
         ok: true,
         message: uid ? `Auth cache invalidated for user ${uid}.` : 'Global auth cache flushed.',
+      };
+    },
+  },
+
+  'wallet.reconcilePendingBatch': {
+    name: 'Reconcile Pending & Unposted Wallet Deposits',
+    description: 'Retries verified unposted wallet deposits and checks pending M-Pesa wallet STK requests.',
+    requiredParams: [],
+    fn: async () => {
+      const summary = await reconcilePendingWalletDepositsBatch(25);
+      return {
+        ok: true,
+        message: `Wallet batch reconcile complete. Posted: ${summary.postedNow}, Queried Daraja: ${summary.queriedDaraja}.`,
+        details: summary,
+      };
+    },
+  },
+
+  'wallet.retryDepositPosting': {
+    name: 'Retry Verified Wallet Deposit Posting',
+    description: 'Idempotently posts an externally verified M-Pesa deposit to the wallet ledger.',
+    requiredParams: ['businessId', 'depositId'],
+    fn: async (params, actor) => {
+      const businessId = String(params.businessId || '').trim();
+      const depositId = String(params.depositId || '').trim();
+      const res = await postVerifiedDepositToLedger({ businessId, depositId, actorUid: actor });
+      return {
+        ok: res.ok,
+        message: res.ok
+          ? res.alreadyPosted
+            ? `Deposit ${depositId} was already posted.`
+            : `Deposit ${depositId} posted to ledger.`
+          : `Failed to post deposit ${depositId}: ${res.error}`,
+        details: res,
       };
     },
   },

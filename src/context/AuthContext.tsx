@@ -17,8 +17,9 @@ interface AuthContextType {
   isAdmin: boolean;
   isPlatformAdmin: boolean;
   memberships: BusinessMember[];
+  membershipsLoaded: boolean;
   activeBusinessId: string;
-  setActiveBusinessId: (businessId: string) => void;
+  setActiveBusinessId: (businessId: string, options?: { force?: boolean }) => void;
   loading: boolean;
   signInWithGoogle: () => Promise<User>;
   linkPhoneToProfile: (phone: string, regNumber?: string, name?: string, businessId?: string) => Promise<any>;
@@ -32,6 +33,7 @@ const AuthContext = createContext<AuthContextType>({
   isAdmin: false,
   isPlatformAdmin: false,
   memberships: [],
+  membershipsLoaded: false,
   activeBusinessId: '',
   setActiveBusinessId: () => {},
   loading: true,
@@ -107,14 +109,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [isAdmin, setIsAdmin] = useState<boolean>(false);
   const [isPlatformAdmin, setIsPlatformAdmin] = useState<boolean>(false);
   const [memberships, setMemberships] = useState<BusinessMember[]>([]);
+  const [membershipsLoaded, setMembershipsLoaded] = useState(false);
   const [activeBusinessId, setActiveBusinessIdState] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(true);
 
   // Store the active Firestore membership listener to unsubscribe immediately on logout
   const memberUnsubscribeRef = useRef<(() => void) | null>(null);
+  const activeBusinessIdRef = useRef<string>('');
+  useEffect(() => {
+    activeBusinessIdRef.current = activeBusinessId;
+  }, [activeBusinessId]);
 
-  const setActiveBusinessId = useCallback((businessId: string) => {
-    if (!isPlatformAdmin && memberships.length > 0 && businessId && !memberships.some((m) => m.businessId === businessId)) {
+  const setActiveBusinessId = useCallback((businessId: string, options?: { force?: boolean }) => {
+    if (
+      !options?.force &&
+      !isPlatformAdmin &&
+      memberships.length > 0 &&
+      businessId &&
+      !memberships.some((m) => m.businessId === businessId)
+    ) {
       console.warn(`Unauthorized attempt to switch to business ${businessId}`);
       return;
     }
@@ -122,6 +135,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (typeof window !== 'undefined') {
       if (businessId) {
         localStorage.setItem(ACTIVE_BUSINESS_STORAGE_KEY, businessId);
+        if (options?.force) {
+          setIsAdmin(true);
+          document.cookie = 'cf_admin_session=true; path=/; SameSite=Lax';
+        }
       } else {
         localStorage.removeItem(ACTIVE_BUSINESS_STORAGE_KEY);
       }
@@ -129,6 +146,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [isPlatformAdmin, memberships]);
 
   useEffect(() => {
+    let cancelled = false;
     markClientHydrated();
 
     // Immediately hydrate cached auth snapshot on client mount (~0ms) before Firebase Auth finishes round-trip
@@ -141,12 +159,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setIsPlatformAdmin(initialSnapshot.isPlatformAdmin);
       setMemberships(initialSnapshot.memberships || []);
       setActiveBusinessIdState(storedBizId || initialSnapshot.activeBusinessId || '');
+      if (initialSnapshot.isAdmin) {
+        document.cookie = 'cf_admin_session=true; path=/; SameSite=Lax';
+      }
+      if (initialSnapshot.isPlatformAdmin) {
+        document.cookie = 'cf_platform_admin=true; path=/; SameSite=Lax';
+      }
       setLoading(false);
     } else if (storedBizId) {
       setActiveBusinessIdState(storedBizId);
     }
 
     const unsubscribeAuth = onAuthStateChanged(auth, async (firebaseUser) => {
+      if (cancelled) return;
       // 1. Unsubscribe any existing membership listeners before switching auth state
       if (memberUnsubscribeRef.current) {
         memberUnsubscribeRef.current();
@@ -193,8 +218,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               await setDoc(userDocRef, { isPlatformAdmin: true }, { merge: true }).catch(console.error);
             }
 
-            setUserProfile(profile);
-            setIsPlatformAdmin(effectiveIsPlatformAdmin);
+            if (!cancelled) {
+              setUserProfile(profile);
+              setIsPlatformAdmin(effectiveIsPlatformAdmin);
+            }
 
             // Sync localStorage for legacy portal widgets if user already has phone
             if (typeof window !== 'undefined' && profile.phone) {
@@ -227,6 +254,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           const unsubscribeMemberships = onSnapshot(
             memQuery,
             async (snap) => {
+              if (cancelled) return;
               const memList: BusinessMember[] = [];
               snap.forEach((d) => {
                 memList.push({ id: d.id, ...d.data() } as BusinessMember);
@@ -235,7 +263,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               setMemberships(memList);
 
               const profile = await profilePromise;
-              if (auth.currentUser?.uid !== firebaseUser.uid) return;
+              if (cancelled || auth.currentUser?.uid !== firebaseUser.uid) return;
 
               const superAdminByEmail = isSuperAdminEmail(firebaseUser.email);
               const effectiveIsPlatformAdmin = profile.isPlatformAdmin === true || superAdminByEmail;
@@ -247,6 +275,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
               let resolvedIsAdmin = false;
               let resolvedBusinessId = '';
+              const currentActive =
+                activeBusinessIdRef.current ||
+                (typeof window !== 'undefined' ? localStorage.getItem(ACTIVE_BUSINESS_STORAGE_KEY) || '' : '');
 
               if (staffMemberships.length > 0) {
                 resolvedIsAdmin = true;
@@ -256,26 +287,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                   document.cookie = 'cf_platform_admin=true; path=/; SameSite=Lax';
                 }
 
-                // Determine active business ID strictly scoped to user's assigned businesses
-                setActiveBusinessIdState((prevActive) => {
-                  let selected = '';
-                  if (prevActive && staffMemberships.some((m) => m.businessId === prevActive)) {
-                    selected = prevActive;
-                  } else if (
-                    profile.lastActiveBusinessId &&
-                    staffMemberships.some((m) => m.businessId === profile.lastActiveBusinessId)
-                  ) {
-                    selected = profile.lastActiveBusinessId;
-                  } else {
-                    selected = staffMemberships[0].businessId;
-                  }
-
-                  resolvedBusinessId = selected;
-                  if (typeof window !== 'undefined' && selected) {
-                    localStorage.setItem(ACTIVE_BUSINESS_STORAGE_KEY, selected);
-                  }
-                  return selected;
-                });
+                if (currentActive && staffMemberships.some((m) => m.businessId === currentActive)) {
+                  resolvedBusinessId = currentActive;
+                } else if (
+                  profile.lastActiveBusinessId &&
+                  staffMemberships.some((m) => m.businessId === profile.lastActiveBusinessId)
+                ) {
+                  resolvedBusinessId = profile.lastActiveBusinessId;
+                } else {
+                  resolvedBusinessId = staffMemberships[0].businessId;
+                }
+                setActiveBusinessIdState(resolvedBusinessId);
+                if (typeof window !== 'undefined' && resolvedBusinessId) {
+                  localStorage.setItem(ACTIVE_BUSINESS_STORAGE_KEY, resolvedBusinessId);
+                }
               } else if (effectiveIsPlatformAdmin) {
                 // Platform admin with no direct membership defaults to selected or first business
                 resolvedIsAdmin = true;
@@ -283,24 +308,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 document.cookie = 'cf_admin_session=true; path=/; SameSite=Lax';
                 document.cookie = 'cf_platform_admin=true; path=/; SameSite=Lax';
 
-                setActiveBusinessIdState((prevActive) => {
-                  const selected = prevActive || profile.lastActiveBusinessId || 'swift-pedals';
-                  resolvedBusinessId = selected;
-                  if (typeof window !== 'undefined') {
-                    localStorage.setItem(ACTIVE_BUSINESS_STORAGE_KEY, selected);
-                  }
-                  return selected;
-                });
+                resolvedBusinessId = currentActive || profile.lastActiveBusinessId || 'swift-pedals';
+                setActiveBusinessIdState(resolvedBusinessId);
+                if (typeof window !== 'undefined') {
+                  localStorage.setItem(ACTIVE_BUSINESS_STORAGE_KEY, resolvedBusinessId);
+                }
               } else {
                 // Regular customer or rider
                 resolvedIsAdmin = false;
                 setIsAdmin(false);
                 document.cookie = 'cf_admin_session=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax';
-                setActiveBusinessIdState((prevActive) => {
-                  const selected = prevActive || memList[0]?.businessId || profile.lastActiveBusinessId || '';
-                  resolvedBusinessId = selected;
-                  return selected;
-                });
+                resolvedBusinessId = currentActive || memList[0]?.businessId || profile.lastActiveBusinessId || '';
+                setActiveBusinessIdState(resolvedBusinessId);
               }
 
               writeCachedAuthSnapshot({
@@ -319,13 +338,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                     : ''),
               });
 
+              setMembershipsLoaded(true);
               setLoading(false);
             },
             (error) => {
+              if (cancelled) return;
               // Only log if user is still authenticated (avoids false-positive logs during logout teardown)
               if (auth.currentUser) {
                 console.error('Error fetching memberships:', error);
               }
+              setMembershipsLoaded(true);
               setLoading(false);
             }
           );
@@ -333,17 +355,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           memberUnsubscribeRef.current = unsubscribeMemberships;
           await profilePromise;
         } catch (error) {
-          console.error('Error initializing user session:', error);
-          setLoading(false);
+          if (!cancelled) {
+            console.error('Error initializing user session:', error);
+            setMembershipsLoaded(true);
+            setLoading(false);
+          }
         }
       } else {
+        if (cancelled) return;
         clearCachedAuthSnapshot();
         clearFastIdToken();
+        if (typeof document !== 'undefined') {
+          document.cookie = 'cf_admin_session=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax';
+          document.cookie = 'cf_platform_admin=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax';
+        }
         setUser(null);
         setUserProfile(null);
         setIsAdmin(false);
         setIsPlatformAdmin(false);
         setMemberships([]);
+        setMembershipsLoaded(true);
         setActiveBusinessIdState('');
         if (typeof window !== 'undefined') {
           localStorage.removeItem(ACTIVE_BUSINESS_STORAGE_KEY);
@@ -353,6 +384,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     });
 
     return () => {
+      cancelled = true;
       if (memberUnsubscribeRef.current) {
         memberUnsubscribeRef.current();
         memberUnsubscribeRef.current = null;
@@ -492,6 +524,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       isAdmin,
       isPlatformAdmin,
       memberships,
+      membershipsLoaded,
       activeBusinessId,
       setActiveBusinessId,
       loading,
@@ -506,6 +539,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       isAdmin,
       isPlatformAdmin,
       memberships,
+      membershipsLoaded,
       activeBusinessId,
       setActiveBusinessId,
       loading,

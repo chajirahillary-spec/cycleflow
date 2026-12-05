@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { getFeaturedFleetBikes } from '@/lib/cms/featuredFleetService';
-import { fetchCmsContent } from '@/lib/cms/egertonCmsService';
+import { fetchServerCmsContent } from '@/lib/cms/serverCmsService';
+import { normalizeCmsOrgId } from '@/lib/cms/cmsUtils';
 import { FeaturedFleetConfig } from '@/lib/cms/types';
 
 type RouteContext = { params: Promise<{ slug: string }> };
@@ -18,7 +19,7 @@ export async function GET(req: NextRequest, ctx: RouteContext) {
 
     // Resolve business ID
     let businessId = slug;
-    let bizDoc = await adminDb.collection('businesses').doc(slug).get();
+    const bizDoc = await adminDb.collection('businesses').doc(slug).get();
     if (!bizDoc.exists) {
       const snap = await adminDb.collection('businesses').where('slug', '==', slug).limit(1).get();
       if (!snap.empty) {
@@ -26,9 +27,11 @@ export async function GET(req: NextRequest, ctx: RouteContext) {
       }
     }
 
-    // Retrieve active CMS configuration for homepage
-    const homeContent = await fetchCmsContent('home', {
-      orgId: businessId,
+    const cmsOrgId = normalizeCmsOrgId(slug === 'egerton' ? 'egerton' : businessId);
+
+    // Retrieve active CMS configuration for homepage via Admin SDK
+    const homeContent = await fetchServerCmsContent('home', {
+      orgId: cmsOrgId,
       preview: isPreview,
     });
 

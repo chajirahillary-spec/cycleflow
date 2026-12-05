@@ -6,7 +6,10 @@ import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
 
 export async function GET(req: NextRequest) {
   try {
-    const { authContext, errorResponse } = await verifyApiAuth(req);
+    const { authContext, errorResponse } = await verifyApiAuth(req, {
+      requiredPermission: 'VIEW_LOYALTY',
+      orgAccessMode: 'READ',
+    });
     if (errorResponse) return errorResponse;
 
     const { businessId } = authContext!;
@@ -25,16 +28,17 @@ export async function PUT(req: NextRequest) {
     if (!rateCheck.success) return createRateLimitResponse(rateCheck.reset);
 
     const { authContext, errorResponse } = await verifyApiAuth(req, {
-      requiredPermission: 'MANAGE_BUSINESS_SETTINGS',
+      requiredPermission: 'MANAGE_LOYALTY_RULES',
     });
     if (errorResponse) return errorResponse;
 
     const { businessId } = authContext!;
     const body = await req.json();
-    const { rules, rewards, penalties } = body as {
+    const { rules, rewards, penalties, conversion } = body as {
       rules?: LoyaltyRule[];
       rewards?: LoyaltyReward[];
       penalties?: LoyaltyPenaltyRule[];
+      conversion?: { kesPerPoint?: number; minPointsToRedeem?: number };
     };
 
     if (!adminDb) {
@@ -92,6 +96,29 @@ export async function PUT(req: NextRequest) {
           enabled: p.enabled !== false,
           description: p.description || '',
         }, { merge: true });
+      }
+    }
+
+    // Update conversion settings on organization document if provided
+    if (conversion && typeof conversion === 'object') {
+      const parsedRate = Number(conversion.kesPerPoint);
+      const parsedMinPts = Number(conversion.minPointsToRedeem);
+      if (Number.isFinite(parsedRate) && parsedRate > 0 && parsedRate <= 100) {
+        const bizRef = adminDb.collection('businesses').doc(businessId);
+        batch.set(
+          bizRef,
+          {
+            settings: {
+              loyalty: {
+                kesPerPoint: Number(parsedRate.toFixed(6)),
+                ...(Number.isFinite(parsedMinPts) && parsedMinPts >= 1
+                  ? { minPointsToRedeem: Math.floor(parsedMinPts) }
+                  : {}),
+              },
+            },
+          },
+          { merge: true }
+        );
       }
     }
 

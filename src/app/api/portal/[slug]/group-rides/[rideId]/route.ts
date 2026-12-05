@@ -3,20 +3,8 @@ import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { calculateDistanceKm, calculateGroupRidePoints, EGERTON_COORDINATES } from '@/lib/groupRides';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
+import { requireApprovedPortalBusiness } from '@/lib/mpesa/business';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
-
-async function getBusinessId(slug: string): Promise<string | null> {
-  if (!adminDb) return null;
-  let doc = await adminDb.collection('businesses').doc(slug).get();
-  if (!doc.exists) {
-    const snap = await adminDb.collection('businesses').where('slug', '==', slug).limit(1).get();
-    if (snap.empty) return null;
-    doc = snap.docs[0];
-  }
-  const data = doc.data()!;
-  if (!data.portalEnabled && !data.settings?.portal?.enabled) return null;
-  return doc.id;
-}
 
 function maskPhone(phone: string, isSelf: boolean): string {
   if (isSelf || !phone) return phone;
@@ -28,8 +16,11 @@ export async function GET(req: Request, ctx: { params: Promise<{ slug: string; r
   const { slug, rideId } = await ctx.params;
   if (!adminDb) return NextResponse.json({ error: 'Server error' }, { status: 500 });
 
-  const businessId = await getBusinessId(slug);
-  if (!businessId) return NextResponse.json({ error: 'Not found or portal disabled' }, { status: 404 });
+  const portalCheck = await requireApprovedPortalBusiness(slug, 'PORTAL_PUBLIC');
+  if (portalCheck.errorResponse || !portalCheck.business) {
+    return portalCheck.errorResponse || NextResponse.json({ error: 'Not found or portal disabled' }, { status: 404 });
+  }
+  const businessId = portalCheck.business.id;
 
   const { searchParams } = new URL(req.url);
   const userPhone = searchParams.get('phone') || '';
@@ -136,7 +127,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ slug: string; r
         difficulty: d.difficulty || 'Easy',
         pace: d.pace || 'Moderate (15-20 km/h)',
         status: d.status || 'PUBLISHED',
-        organizerPhone: d.organizerPhone,
+        ...(userPhone && d.organizerPhone === userPhone ? { organizerPhone: d.organizerPhone } : {}),
         organizerPhoneMasked: maskPhone(d.organizerPhone, userPhone === d.organizerPhone),
         organizerName: d.organizerName,
         requiredGear: d.requiredGear || ['Helmet', 'Water Bottle'],
@@ -152,7 +143,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ slug: string; r
       recentMessages,
       currentUser: {
         isMember: Boolean(userMembership),
-        isOrganizer: userPhone && d.organizerPhone === userPhone,
+        isOrganizer: Boolean(userPhone && d.organizerPhone === userPhone),
         membership: userMembership,
         needsSafetyReacknowledgement: userMembership
           ? userMembership.safetyGuidelineVersion < activeSafetyVersion
@@ -173,8 +164,12 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ slug: str
   const rateCheck = rateLimit(req, { limit: 20, windowMs: 60000, keyPrefix: 'group-ride-patch' });
   if (!rateCheck.success) return createRateLimitResponse(rateCheck.reset);
 
-  const businessId = await getBusinessId(slug);
-  if (!businessId) return NextResponse.json({ error: 'Not found or portal disabled' }, { status: 404 });
+  const { requireApprovedPortalBusiness } = await import('@/lib/mpesa/business');
+  const portalCheck = await requireApprovedPortalBusiness(slug, 'PORTAL_OPERATION');
+  if (portalCheck.errorResponse || !portalCheck.business) {
+    return portalCheck.errorResponse || NextResponse.json({ error: 'Not found or portal disabled' }, { status: 404 });
+  }
+  const businessId = portalCheck.business.id;
 
   try {
     const body = await req.json();
@@ -189,9 +184,19 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ slug: str
 
     const rideData = rideSnap.data()!;
 
-    // Security Gate: Verify server staff session OR organizer phone match
-    const staffAuth = await verifyApiAuth(req, { requiredBusinessId: businessId }).catch(() => null);
-    const isStaff = Boolean(staffAuth && !staffAuth.errorResponse);
+    // Security Gate: Verify server staff session (matching tenant + permission) OR organizer phone match
+    const { hasAuthPermission } = await import('@/lib/groupCheckoutAuth');
+    const staffAuth = req.headers.get('Authorization')?.startsWith('Bearer ')
+      ? await verifyApiAuth(req).catch(() => null)
+      : null;
+    const isStaff = Boolean(
+      staffAuth &&
+        !staffAuth.errorResponse &&
+        staffAuth.authContext &&
+        (staffAuth.authContext.isPlatformAdmin ||
+          (staffAuth.authContext.businessId === businessId &&
+            hasAuthPermission(staffAuth.authContext, 'MANAGE_GROUP_RIDES')))
+    );
 
     if (!isStaff) {
       if (!callerPhone || rideData.organizerPhone !== callerPhone) {
@@ -415,13 +420,11 @@ export async function DELETE(req: NextRequest, ctx: { params: Promise<{ slug: st
 
   try {
     // Verify business
-    let bizDoc = await adminDb.collection('businesses').doc(slug).get();
-    if (!bizDoc.exists) {
-      const snap = await adminDb.collection('businesses').where('slug', '==', slug).limit(1).get();
-      if (!snap.empty) bizDoc = snap.docs[0];
+    const portalCheck = await requireApprovedPortalBusiness(slug, 'PORTAL_OPERATION');
+    if (portalCheck.errorResponse || !portalCheck.business) {
+      return portalCheck.errorResponse || NextResponse.json({ error: 'Business not found' }, { status: 404 });
     }
-    if (!bizDoc.exists) return NextResponse.json({ error: 'Business not found' }, { status: 404 });
-    const businessId = bizDoc.id;
+    const businessId = portalCheck.business.id;
 
     const rideRef = adminDb.collection('groupRides').doc(rideId);
     const rideDoc = await rideRef.get();
@@ -430,8 +433,18 @@ export async function DELETE(req: NextRequest, ctx: { params: Promise<{ slug: st
     }
 
     // Security Gate: Staff or Organizer only
-    const staffAuth = await verifyApiAuth(req, { requiredBusinessId: businessId }).catch(() => null);
-    const isStaff = Boolean(staffAuth && !staffAuth.errorResponse);
+    const { hasAuthPermission } = await import('@/lib/groupCheckoutAuth');
+    const staffAuth = req.headers.get('Authorization')?.startsWith('Bearer ')
+      ? await verifyApiAuth(req).catch(() => null)
+      : null;
+    const isStaff = Boolean(
+      staffAuth &&
+        !staffAuth.errorResponse &&
+        staffAuth.authContext &&
+        (staffAuth.authContext.isPlatformAdmin ||
+          (staffAuth.authContext.businessId === businessId &&
+            hasAuthPermission(staffAuth.authContext, 'MANAGE_GROUP_RIDES')))
+    );
 
     const url = new URL(req.url);
     const callerPhone = url.searchParams.get('phone');

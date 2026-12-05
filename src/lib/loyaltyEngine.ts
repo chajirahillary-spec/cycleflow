@@ -2,6 +2,9 @@ import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import {
   computeRidePoints,
+  DEFAULT_KES_PER_POINT,
+  DEFAULT_MIN_POINTS_TO_REDEEM,
+  resolveEffectiveKesPerPoint,
   MAX_RIDE_POINTS,
   DAILY_RIDE_POINTS,
   HOURLY_POINTS_RATE,
@@ -162,6 +165,11 @@ export function calculateTier(lifetimePoints: number): 'Bronze' | 'Silver' | 'Go
   return 'Bronze';
 }
 
+export interface LoyaltyConversionSettings {
+  kesPerPoint: number;
+  minPointsToRedeem: number;
+}
+
 const LOYALTY_CONFIG_TTL_MS = 5 * 60 * 1000; // 5-minute TTL
 
 interface CachedLoyaltyConfig {
@@ -169,6 +177,7 @@ interface CachedLoyaltyConfig {
     rules: LoyaltyRule[];
     rewards: LoyaltyReward[];
     penalties: LoyaltyPenaltyRule[];
+    conversion: LoyaltyConversionSettings;
   };
   expiresAt: number;
 }
@@ -197,6 +206,7 @@ export async function getLoyaltyConfig(
   rules: LoyaltyRule[];
   rewards: LoyaltyReward[];
   penalties: LoyaltyPenaltyRule[];
+  conversion: LoyaltyConversionSettings;
 }> {
   if (!adminDb) throw new Error('Database not initialized');
 
@@ -208,11 +218,16 @@ export async function getLoyaltyConfig(
     }
   }
 
-  const [rulesSnap, rewardsSnap, penaltiesSnap] = await Promise.all([
+  const [bizSnap, rulesSnap, rewardsSnap, penaltiesSnap] = await Promise.all([
+    adminDb.collection('businesses').doc(businessId).get(),
     adminDb.collection('businesses').doc(businessId).collection('loyaltyRules').get(),
     adminDb.collection('businesses').doc(businessId).collection('loyaltyRewards').get(),
     adminDb.collection('businesses').doc(businessId).collection('loyaltyPenalties').get(),
   ]);
+
+  const bizSettingsLoyalty = bizSnap.exists
+    ? (bizSnap.data()?.settings?.loyalty as { kesPerPoint?: number; minPointsToRedeem?: number } | undefined)
+    : undefined;
 
   let rules: LoyaltyRule[] = rulesSnap.docs.map((doc) => ({ id: doc.id, ...doc.data() } as LoyaltyRule));
   let rewards: LoyaltyReward[] = rewardsSnap.docs.map((doc) => ({ id: doc.id, ...doc.data() } as LoyaltyReward));
@@ -252,10 +267,25 @@ export async function getLoyaltyConfig(
     await batch.commit().catch(() => {});
   }
 
+  const effectiveRate = resolveEffectiveKesPerPoint(
+    bizSettingsLoyalty?.kesPerPoint ?? DEFAULT_KES_PER_POINT
+  );
+  const conversion: LoyaltyConversionSettings = {
+    kesPerPoint: effectiveRate,
+    minPointsToRedeem:
+      bizSettingsLoyalty?.minPointsToRedeem && Number(bizSettingsLoyalty.minPointsToRedeem) >= 1
+        ? Math.floor(Number(bizSettingsLoyalty.minPointsToRedeem))
+        : Math.max(
+            DEFAULT_MIN_POINTS_TO_REDEEM,
+            Math.ceil(1 / effectiveRate - 1e-9)
+          ),
+  };
+
   const data = {
     rules: rules.filter((r) => r.enabled !== false),
     rewards: rewards.filter((r) => r.enabled !== false),
     penalties: penalties.filter((p) => p.enabled !== false),
+    conversion,
   };
 
   loyaltyConfigCache.set(businessId, {

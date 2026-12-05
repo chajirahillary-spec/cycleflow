@@ -52,7 +52,7 @@ async function fetchAccessToken(cfg: MpesaConfig, cacheKey: string): Promise<str
 
   if (!res.ok || !data.access_token) {
     throw new DarajaError(
-      `Daraja OAuth failed (${res.status}). Check consumer key/secret and environment. ${(data.errorMessage as string) || text.slice(0, 200)}`,
+      `Daraja OAuth authentication failed (HTTP ${res.status}). Verify consumer key, secret, and environment.`,
       data.errorCode as string | undefined,
       res.status
     );
@@ -116,9 +116,15 @@ async function darajaPostRaw<T>(cfg: MpesaConfig, pathOrUrl: string, body: Recor
   if (!res.ok) {
     // Token revoked/expired early — drop it so the next call re-authenticates.
     if (res.status === 401) tokenCache.delete(`${cfg.environment}:${cfg.consumerKey}`);
+    const errMsgLower = String(data.errorMessage || data.ResponseDescription || '').toLowerCase();
+    const pendingHint = errMsgLower.includes('being processed')
+      ? 'Transaction is still being processed'
+      : errMsgLower.includes('spike arrest')
+        ? 'Spike arrest policy triggered; retry shortly'
+        : undefined;
     throw new DarajaError(
-      (data.errorMessage as string) || (data.ResponseDescription as string) || `Daraja request failed (${res.status})`,
-      data.errorCode as string | undefined,
+      pendingHint || `Daraja gateway request failed (HTTP ${res.status}).`,
+      (data.errorCode as string | undefined) || (data.ResponseCode as string | undefined),
       res.status
     );
   }

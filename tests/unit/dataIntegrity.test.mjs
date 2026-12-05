@@ -17,6 +17,8 @@ import {
 
 import {
   formatReceiptNumber,
+  formatWalletReceiptNumber,
+  isWalletReceiptRef,
   getEatYearMonth,
 } from '../../src/lib/receipts/format.ts';
 
@@ -110,6 +112,9 @@ describe('Canonical Receipt Numbering (`RCP-{PREFIX}-{YYYYMM}-{SEQ:06d}`)', () =
   it('formats sequential receipts deterministically in EAT timezone', () => {
     assert.equal(formatReceiptNumber('sp', '202611', 1), 'RCP-SP-202611-000001');
     assert.equal(formatReceiptNumber(' cc-ke ', '2026-11', 428), 'RCP-CCKE-202611-000428');
+    assert.equal(formatWalletReceiptNumber('sp', '202611', 1), 'WLT-SP-202611-000001');
+    assert.equal(isWalletReceiptRef('WLT-SP-202611-000001'), true);
+    assert.equal(isWalletReceiptRef('RCP-SP-202611-000001'), false);
     // 2026-11-30 22:00 UTC is 2026-12-01 01:00 EAT
     assert.equal(getEatYearMonth(new Date('2026-11-30T22:00:00Z')), '202612');
   });

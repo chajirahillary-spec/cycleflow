@@ -4,21 +4,16 @@ import { FieldValue } from 'firebase-admin/firestore';
 import { getLoyaltyConfig, applyVerifiedPenalty } from '@/lib/loyaltyEngine';
 import { generatePhoneLookupKeys, normalizeKenyanPhone } from '@/lib/phoneUtils';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
+import { requireApprovedPortalBusiness } from '@/lib/mpesa/business';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
 
 type RouteContext = { params: Promise<{ slug: string }> };
 
-async function getBizAndCustomer(slug: string, phone: string) {
+async function getBizAndCustomer(slug: string, phone: string, mode: 'PORTAL_PUBLIC' | 'PORTAL_OPERATION' = 'PORTAL_PUBLIC') {
   if (!adminDb) return null;
-  let bizDoc = await adminDb.collection('businesses').doc(slug).get();
-  if (!bizDoc.exists) {
-    const snap = await adminDb.collection('businesses').where('slug', '==', slug).limit(1).get();
-    if (snap.empty) return null;
-    bizDoc = snap.docs[0];
-  }
-  const bizData = bizDoc.data()!;
-  if (!bizData.portalEnabled && !bizData.settings?.portal?.enabled) return null;
-  const businessId = bizDoc.id;
+  const portalCheck = await requireApprovedPortalBusiness(slug, mode);
+  if (portalCheck.errorResponse || !portalCheck.business) return null;
+  const businessId = portalCheck.business.id;
 
   const phoneKeys = generatePhoneLookupKeys(phone).slice(0, 30);
   const custSnap = await adminDb
@@ -193,11 +188,20 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
 
     // Action 1: Apply Verified Penalty (Staff only)
     if (action === 'apply_penalty' || penaltyType) {
+      const { hasAuthPermission } = await import('@/lib/groupCheckoutAuth');
       const staffAuth = await verifyApiAuth(req, {
-        requiredBusinessId: businessId,
         requiredPermission: 'MANAGE_CUSTOMERS',
       });
       if (staffAuth.errorResponse) return staffAuth.errorResponse;
+      if (
+        !staffAuth.authContext!.isPlatformAdmin &&
+        staffAuth.authContext!.businessId !== businessId
+      ) {
+        return NextResponse.json({ error: 'Forbidden: Cross-organization penalty denied.' }, { status: 403 });
+      }
+      if (!hasAuthPermission(staffAuth.authContext!, 'MANAGE_LOYALTY_POINTS') && !hasAuthPermission(staffAuth.authContext!, 'MANAGE_CUSTOMERS')) {
+        return NextResponse.json({ error: 'Forbidden: Insufficient permissions.' }, { status: 403 });
+      }
 
       const penaltyResult = await applyVerifiedPenalty({
         businessId,
@@ -217,8 +221,19 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
 
     // Action 2: Redeem Reward (Firestore-driven from loyaltyRewards)
     // Security Gate: Ensure caller is authenticated customer owning this phone or staff
-    const staffAuthCheck = await verifyApiAuth(req, { requiredBusinessId: businessId }).catch(() => null);
-    const isStaff = Boolean(staffAuthCheck && !staffAuthCheck.errorResponse);
+    const { hasAuthPermission } = await import('@/lib/groupCheckoutAuth');
+    const callerCheck = req.headers.get('Authorization')?.startsWith('Bearer ')
+      ? await verifyApiAuth(req, { skipBusinessCheck: true }).catch(() => null)
+      : null;
+    const isStaff = Boolean(
+      callerCheck &&
+        !callerCheck.errorResponse &&
+        callerCheck.authContext &&
+        (callerCheck.authContext.isPlatformAdmin ||
+          (callerCheck.authContext.businessId === businessId &&
+            (hasAuthPermission(callerCheck.authContext, 'MANAGE_LOYALTY_POINTS') ||
+              hasAuthPermission(callerCheck.authContext, 'RECORD_PAYMENT'))))
+    );
 
     if (!isStaff) {
       const userAuth = await verifyApiAuth(req, { skipBusinessCheck: true }).catch(() => null);

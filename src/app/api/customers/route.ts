@@ -9,6 +9,7 @@ export async function GET(req: NextRequest) {
   try {
     const { authContext, errorResponse } = await verifyApiAuth(req, {
       requiredPermission: 'VIEW_CUSTOMERS',
+      orgAccessMode: 'READ',
     });
     if (errorResponse) return errorResponse;
 
@@ -150,7 +151,7 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const { authContext, errorResponse } = await verifyApiAuth(req, {
-      requiredPermission: 'MANAGE_CUSTOMERS',
+      requiredPermission: 'REGISTER_CUSTOMER',
     });
     if (errorResponse) return errorResponse;
 
@@ -196,7 +197,7 @@ export async function POST(req: NextRequest) {
 export async function DELETE(req: NextRequest) {
   try {
     const { authContext, errorResponse } = await verifyApiAuth(req, {
-      requiredPermission: 'MANAGE_CUSTOMERS',
+      requiredPermission: 'DELETE_CUSTOMER',
     });
     if (errorResponse) return errorResponse;
 

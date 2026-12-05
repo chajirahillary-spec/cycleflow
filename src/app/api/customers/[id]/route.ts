@@ -3,6 +3,7 @@ import { FieldValue } from 'firebase-admin/firestore';
 import { adminDb } from '@/lib/firebase/admin';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
+import { buildCustomerSearchFields } from '@/lib/customers/searchPure';
 
 type RouteContext = { params: Promise<{ id: string }> };
 
@@ -67,6 +68,13 @@ export async function PATCH(req: NextRequest, ctx: RouteContext) {
       updatePayload.notes = typeof body.notes === 'string' ? body.notes.trim() : '';
     }
 
+    // Recompute canonical search index fields from merged profile
+    const mergedProfile = { ...cust, ...updatePayload };
+    const searchFields = buildCustomerSearchFields(mergedProfile);
+    updatePayload.nameLower = searchFields.nameLower;
+    updatePayload.searchTokens = searchFields.searchTokens;
+    updatePayload.searchSchemaVersion = searchFields.searchSchemaVersion;
+
     const batch = adminDb.batch();
     batch.update(custRef, updatePayload);
 
@@ -105,7 +113,7 @@ export async function DELETE(req: NextRequest, ctx: RouteContext) {
 
     const { id: customerId } = await ctx.params;
     const { authContext, errorResponse } = await verifyApiAuth(req, {
-      requiredPermission: 'MANAGE_CUSTOMERS',
+      requiredPermission: 'DELETE_CUSTOMER',
     });
     if (errorResponse) return errorResponse;
 

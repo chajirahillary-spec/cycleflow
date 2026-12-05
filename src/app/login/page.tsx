@@ -2,6 +2,8 @@
 
 import { useState, useEffect, useRef, Suspense } from 'react';
 import { useAuth } from '@/context/AuthContext';
+import { useTenant } from '@/context/TenantContext';
+import { resolveDefaultOperatorRoute } from '@/lib/permissions';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { 
@@ -61,18 +63,21 @@ function LoginFormContent() {
     userProfile, 
     isAdmin, 
     isPlatformAdmin, 
-    memberships, 
+    memberships,
+    membershipsLoaded,
     activeBusinessId, 
     setActiveBusinessId, 
     signInWithGoogle, 
     linkPhoneToProfile,
     loading 
   } = useAuth();
+  const { hasPerm, currentBusiness, loadingBusiness } = useTenant();
 
   const router = useRouter();
   const searchParams = useSearchParams();
 
   const explicitTenant = searchParams.get('tenant');
+  const reasonParam = searchParams.get('reason');
   const tenantSlug = explicitTenant || '';
   const redirectTarget = searchParams.get('redirect');
   const [tenantName, setTenantName] = useState<string | null>(null);
@@ -123,12 +128,17 @@ function LoginFormContent() {
   useEffect(() => {
     if (!loading && user) {
       if (isAdmin && activeBusinessId) {
-        // Business owner or staff
         if (explicitTenant && (memberships.some((m) => m.businessId === explicitTenant) || isPlatformAdmin)) {
           setActiveBusinessId(explicitTenant);
         }
-        router.replace(redirectTarget || '/dashboard');
+        if (loadingBusiness) return;
+        const fallbackRoute = resolveDefaultOperatorRoute(hasPerm, currentBusiness, isPlatformAdmin);
+        router.replace(redirectTarget || fallbackRoute);
       } else if (!isAdmin && !isPlatformAdmin) {
+        if (reasonParam === 'no-access' || reasonParam === 'unauthorized') {
+          setError('Your account does not currently have active staff access to this portal. Ask your station administrator for an invite link or sign in with a staff account.');
+          return;
+        }
         const tenant = explicitTenant || activeBusinessId || userProfile?.lastActiveBusinessId;
         if (tenant) {
           // Customer / Rider arriving from a specific station portal or with prior business activity
@@ -146,13 +156,12 @@ function LoginFormContent() {
             }
             router.replace(target);
           }
-        } else {
-          // Operator or new user arriving at main Cycleflow login
-          router.replace(redirectTarget || '/dashboard');
+        } else if (membershipsLoaded) {
+          setError('No organization portal membership was found for this account. Request an invite link from your station owner or register a new station.');
         }
       }
     }
-  }, [user, userProfile, isAdmin, isPlatformAdmin, memberships, activeBusinessId, loading, router, explicitTenant, redirectTarget, setActiveBusinessId]);
+  }, [user, userProfile, isAdmin, isPlatformAdmin, memberships, membershipsLoaded, activeBusinessId, loading, loadingBusiness, router, explicitTenant, redirectTarget, reasonParam, setActiveBusinessId, hasPerm, currentBusiness]);
 
   // Handle Google Sign In
   const handleGoogleSignIn = async () => {

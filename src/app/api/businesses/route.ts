@@ -1,7 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { adminDb, adminStorage } from '@/lib/firebase/admin';
+import { adminDb } from '@/lib/firebase/admin';
 import { AggregateField, FieldValue } from 'firebase-admin/firestore';
-import { verifyApiAuth } from '@/lib/firebase/authServer';
+import { verifyApiAuth, invalidateAuthCache } from '@/lib/firebase/authServer';
+import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
+import { normalizeBusinessStatus, normalizeWalletEntitlement } from '@/lib/governancePure';
+import { isBusinessAllowedByEnv, invalidateCallbackTokenCache } from '@/lib/mpesa/config';
+import { isSafeDocId } from '@/lib/customers/searchPure';
+import { hasCompleteTenantMpesaCredentials, type TenantMpesaStoredDoc } from '@/lib/mpesa/tenantConfigPure';
+import { checkMemberPermission } from '@/lib/permissions';
 
 export async function GET(req: NextRequest) {
   try {
@@ -88,6 +94,9 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    const rl = rateLimit(req, { limit: 10, windowMs: 3600_000, keyPrefix: 'register-business' });
+    if (!rl.success) return createRateLimitResponse(rl.reset);
+
     const { authContext, errorResponse } = await verifyApiAuth(req, { skipBusinessCheck: true });
     if (errorResponse) return errorResponse;
 
@@ -95,16 +104,23 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const { name, slug: rawSlug, codePrefix: rawPrefix, phone, location, currency, timezone, settings } = body;
 
-    if (!name) {
-      return NextResponse.json({ error: 'Missing organization name' }, { status: 400 });
+    if (!name || String(name).trim().length < 2) {
+      return NextResponse.json({ error: 'Missing or invalid organization name' }, { status: 400 });
     }
 
-    const slug = (rawSlug || name.toLowerCase().replace(/[^a-z0-9]/g, '-'))
+    const slug = (rawSlug || String(name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, ''))
       .trim()
       .toLowerCase();
-    const codePrefix = (rawPrefix || name.slice(0, 2))
+    if (!/^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$/.test(slug)) {
+      return NextResponse.json(
+        { error: 'Organization slug must be 3–48 lowercase letters, numbers, or hyphens.' },
+        { status: 400 }
+      );
+    }
+    const codePrefix = (rawPrefix || String(name).replace(/[^a-zA-Z0-9]/g, '').slice(0, 2) || 'CF')
       .trim()
-      .toUpperCase();
+      .toUpperCase()
+      .slice(0, 4);
 
     const businessId = slug;
 
@@ -119,7 +135,7 @@ export async function POST(req: NextRequest) {
 
     const newBusiness = {
       id: businessId,
-      name: name.trim(),
+      name: String(name).trim(),
       slug,
       codePrefix,
       phone: phone || '',
@@ -127,14 +143,23 @@ export async function POST(req: NextRequest) {
       location: location || 'Main Station',
       currency: currency || 'KES',
       timezone: timezone || 'Africa/Nairobi',
-      status: 'active',
+      status: 'PENDING_APPROVAL',
       subscriptionPlan: 'starter',
+      portalEnabled: false,
+      cmsApproved: false,
       mpesaEnabled: false,
       groupCheckoutEnabled: false,
+      walletEnabled: false,
+      walletEntitlement: {
+        status: 'NOT_REQUESTED',
+        lastUpdatedAt: new Date().toISOString(),
+        lastUpdatedByUid: uid,
+        lastUpdatedByEmail: email,
+      },
       settings: {
         pricing: {
-          hourlyRate: settings?.pricing?.hourlyRate || 60,
-          dailyRate: settings?.pricing?.dailyRate || 300,
+          hourlyRate: Number(settings?.pricing?.hourlyRate) || 60,
+          dailyRate: Number(settings?.pricing?.dailyRate) || 300,
           billingModel: settings?.pricing?.billingModel || 'exact',
           billingIntervalMinutes: 1,
           minimumRentalMinutes: 1,
@@ -150,6 +175,16 @@ export async function POST(req: NextRequest) {
           primaryColor: '#087F5B',
           secondaryColor: '#174A3A',
         },
+        portal: {
+          enabled: false,
+        },
+        modules: {
+          bikeRentals: true,
+          websiteCms: false,
+          mpesaStkPush: false,
+          groupCheckout: false,
+          digitalWallet: false,
+        },
         notifications: {
           bookingNotifications: true,
           paymentNotifications: true,
@@ -157,12 +192,13 @@ export async function POST(req: NextRequest) {
           maintenanceAlerts: true,
         },
       },
+      registeredByUid: uid,
+      registeredByEmail: email,
       createdAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
     };
 
     await adminDb!.runTransaction(async (transaction) => {
-      // Create business doc
       const businessDocRef = adminDb!.collection('businesses').doc(businessId);
       transaction.set(businessDocRef, newBusiness);
 
@@ -175,23 +211,58 @@ export async function POST(req: NextRequest) {
         userEmail: email,
         userName: email.split('@')[0],
         businessId,
-        businessName: name,
+        businessName: String(name).trim(),
         role: 'owner',
+        roles: ['owner'],
+        permissionsVersion: 1,
         status: 'active',
         createdAt: FieldValue.serverTimestamp(),
         updatedAt: FieldValue.serverTimestamp(),
       });
 
       // Initialize counter
-      const counterRef = adminDb!.collection('businesses').doc(businessId).collection('settings').doc('counters');
+      const counterRef = businessDocRef.collection('settings').doc('counters');
       transaction.set(counterRef, {
         bikes: 0,
         bookings: 1000,
         updatedAt: FieldValue.serverTimestamp(),
       });
+
+      const histRef = businessDocRef.collection('governanceHistory').doc();
+      transaction.set(histRef, {
+        id: histRef.id,
+        businessId,
+        scope: 'ORGANIZATION',
+        action: 'ORG_REGISTERED',
+        previousState: null,
+        newState: { status: 'PENDING_APPROVAL' },
+        reason: 'New organization registered; awaiting Super-Admin review.',
+        actorUid: uid,
+        actorEmail: email,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+
+      const auditRef = adminDb!.collection('auditLogs').doc();
+      transaction.set(auditRef, {
+        id: auditRef.id,
+        businessId,
+        action: 'ORG_REGISTERED',
+        performedByUid: uid,
+        performedByEmail: email,
+        entityId: businessId,
+        details: { name: String(name).trim(), slug, status: 'PENDING_APPROVAL' },
+        timestamp: FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
+      });
     });
 
-    return NextResponse.json({ success: true, businessId, business: newBusiness });
+    invalidateAuthCache(uid);
+    return NextResponse.json({
+      success: true,
+      businessId,
+      business: newBusiness,
+      pendingApproval: true,
+    });
   } catch (error: any) {
     console.error('Create organization error:', error);
     return NextResponse.json({ error: error.message || 'Failed to create organization' }, { status: 500 });
@@ -201,35 +272,59 @@ export async function POST(req: NextRequest) {
 export async function PATCH(req: NextRequest) {
   try {
     const { authContext, errorResponse } = await verifyApiAuth(req, {
-      requiredRole: 'owner',
+      orgAccessMode: 'ONBOARDING_PROFILE',
     });
     if (errorResponse) return errorResponse;
 
-    const { businessId, isPlatformAdmin } = authContext!;
+    const { businessId, isPlatformAdmin, uid, email: actorEmail, role, roles, customPermissions, useCustomPermissions, orgRoleOverrides } = authContext!;
     const body = await req.json();
-    const targetBusinessId = (isPlatformAdmin && body.businessId) ? body.businessId : businessId;
+    const targetBusinessId = (isPlatformAdmin && body.businessId) ? String(body.businessId).trim() : businessId;
+    if (!isSafeDocId(targetBusinessId)) {
+      return NextResponse.json({ error: 'Invalid business identifier.' }, { status: 400 });
+    }
 
-    const { name, phone, email, location, currency, timezone, status, subscriptionPlan, settings, codePrefix, portalEnabled, cmsApproved, mpesaEnabled, groupCheckoutEnabled, logoUrl } = body;
+    const hasSettingsPerm =
+      isPlatformAdmin ||
+      checkMemberPermission({ role, roles, customPermissions, useCustomPermissions }, 'MANAGE_BUSINESS_SETTINGS', orgRoleOverrides);
+    const hasPricingPerm =
+      isPlatformAdmin ||
+      checkMemberPermission({ role, roles, customPermissions, useCustomPermissions }, 'MANAGE_PRICING', orgRoleOverrides);
 
-    const updatePayload: Record<string, any> = {
+    if (!hasSettingsPerm && !(body.settings?.pricing && hasPricingPerm)) {
+      return NextResponse.json(
+        { error: 'Forbidden: Missing MANAGE_BUSINESS_SETTINGS or MANAGE_PRICING permission.' },
+        { status: 403 }
+      );
+    }
+
+    const { name, phone, email, location, currency, timezone, status, subscriptionPlan, settings, codePrefix, portalEnabled, cmsApproved, mpesaEnabled, groupCheckoutEnabled, walletEnabled, logoUrl } = body;
+
+    const existingSnap = await adminDb!.collection('businesses').doc(targetBusinessId).get();
+    if (!existingSnap.exists) {
+      return NextResponse.json({ error: 'Organization not found' }, { status: 404 });
+    }
+    const existingData = existingSnap.data()!;
+    const prevNormalizedStatus = normalizeBusinessStatus(existingData.status);
+
+    const updatePayload: Record<string, unknown> = {
       updatedAt: FieldValue.serverTimestamp(),
     };
 
-    if (name) updatePayload.name = name;
-    if (phone !== undefined) updatePayload.phone = phone;
-    if (email !== undefined) updatePayload.email = email;
-    if (location !== undefined) updatePayload.location = location;
-    if (currency !== undefined) updatePayload.currency = currency;
-    if (timezone !== undefined) updatePayload.timezone = timezone;
-    if (codePrefix !== undefined) updatePayload.codePrefix = codePrefix.toUpperCase();
-    if (logoUrl !== undefined) {
-      updatePayload.logoUrl = logoUrl;
-      // Note: settings.branding.logoUrl is set via the settings.branding block below
-      // to avoid Firestore duplicate field error when both are present simultaneously
+    if (hasSettingsPerm) {
+      if (name) updatePayload.name = name;
+      if (phone !== undefined) updatePayload.phone = phone;
+      if (email !== undefined) updatePayload.email = email;
+      if (location !== undefined) updatePayload.location = location;
+      if (currency !== undefined) updatePayload.currency = currency;
+      if (timezone !== undefined) updatePayload.timezone = timezone;
+      if (codePrefix !== undefined) updatePayload.codePrefix = String(codePrefix).toUpperCase().slice(0, 4);
+      if (logoUrl !== undefined) updatePayload.logoUrl = logoUrl;
     }
 
     if (isPlatformAdmin) {
-      if (status !== undefined) updatePayload.status = status;
+      if (status !== undefined) {
+        updatePayload.status = normalizeBusinessStatus(status);
+      }
       if (subscriptionPlan !== undefined) updatePayload.subscriptionPlan = subscriptionPlan;
       if (portalEnabled !== undefined) {
         updatePayload.portalEnabled = Boolean(portalEnabled);
@@ -240,48 +335,146 @@ export async function PATCH(req: NextRequest) {
         updatePayload['settings.modules.websiteCms'] = Boolean(cmsApproved);
       }
       if (mpesaEnabled !== undefined) {
-        updatePayload.mpesaEnabled = Boolean(mpesaEnabled);
-        updatePayload['settings.modules.mpesaStkPush'] = Boolean(mpesaEnabled);
+        const nextMpesaBool = Boolean(mpesaEnabled);
+        const gwRef = adminDb!.collection('paymentGatewayConfigs').doc(targetBusinessId);
+        const gwSnap = await gwRef.get();
+        const gwMpesa = gwSnap.exists
+          ? ((gwSnap.data()?.mpesa as TenantMpesaStoredDoc) || null)
+          : null;
+        const hasTenantCreds = hasCompleteTenantMpesaCredentials(gwMpesa);
+        const envCovered = isBusinessAllowedByEnv(
+          targetBusinessId,
+          String(existingData.slug || targetBusinessId)
+        );
+
+        if (nextMpesaBool && !hasTenantCreds && !envCovered) {
+          return NextResponse.json(
+            {
+              error:
+                'Daraja API credentials have not been configured for this organization yet. Paste and save its Consumer Key, Consumer Secret, Passkey, and Shortcode/Till first.',
+              code: 'MPESA_CREDENTIALS_REQUIRED',
+            },
+            { status: 409 }
+          );
+        }
+
+        updatePayload.mpesaEnabled = nextMpesaBool;
+        updatePayload['settings.modules.mpesaStkPush'] = nextMpesaBool;
       }
       if (groupCheckoutEnabled !== undefined) {
         updatePayload.groupCheckoutEnabled = Boolean(groupCheckoutEnabled);
         updatePayload['settings.modules.groupCheckout'] = Boolean(groupCheckoutEnabled);
       }
+      if (walletEnabled !== undefined) {
+        if (Boolean(walletEnabled) && prevNormalizedStatus !== 'APPROVED' && normalizeBusinessStatus(updatePayload.status ?? existingData.status) !== 'APPROVED') {
+          return NextResponse.json(
+            { error: 'Cannot enable Digital Wallet for an unapproved or suspended organization.' },
+            { status: 409 }
+          );
+        }
+        const prevEnt = normalizeWalletEntitlement(existingData as Record<string, unknown>);
+        const nextBool = Boolean(walletEnabled);
+        const nowIso = new Date().toISOString();
+        updatePayload.walletEnabled = nextBool;
+        updatePayload['settings.modules.digitalWallet'] = nextBool;
+        updatePayload.walletEntitlement = {
+          ...prevEnt,
+          status: nextBool ? 'APPROVED' : 'DISABLED',
+          ...(nextBool
+            ? {
+                approvedAt: prevEnt.approvedAt || nowIso,
+                approvedByUid: prevEnt.approvedByUid || uid,
+                approvedByEmail: prevEnt.approvedByEmail || actorEmail,
+                enabledAt: nowIso,
+              }
+            : { disabledAt: nowIso }),
+          lastUpdatedAt: nowIso,
+          lastUpdatedByUid: uid,
+          lastUpdatedByEmail: actorEmail,
+        };
+      }
     }
 
     if (settings) {
-      // Owner-tunable Group Check-Out limits (the feature itself is switched on/off by the Super-Admin only)
-      if (settings.groupCheckout && typeof settings.groupCheckout === 'object') {
-        const clamp = (v: any, lo: number, hi: number, fallback: number) => {
-          const n = Math.floor(Number(v));
-          return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback;
-        };
-        updatePayload['settings.groupCheckout'] = {
-          maxBikes: clamp(settings.groupCheckout.maxBikes, 2, 30, 10),
-          minCollateralItems: clamp(settings.groupCheckout.minCollateralItems, 1, 5, 1),
-        };
-      }
-      if (settings.pricing) updatePayload['settings.pricing'] = settings.pricing;
-      if (settings.rental) updatePayload['settings.rental'] = settings.rental;
-      if (settings.branding) {
-        // Include logoUrl in the branding block if it was also passed at top level
-        const brandingUpdate = { ...settings.branding };
-        if (logoUrl !== undefined && !brandingUpdate.logoUrl) {
-          brandingUpdate.logoUrl = logoUrl;
+      if (settings.pricing) {
+        if (!hasPricingPerm) {
+          return NextResponse.json(
+            { error: 'Forbidden: Missing MANAGE_PRICING permission to modify rental rates.' },
+            { status: 403 }
+          );
         }
-        updatePayload['settings.branding'] = brandingUpdate;
-      } else if (logoUrl !== undefined) {
-        // No full branding object — safe to use dotted path for just the logo
-        updatePayload['settings.branding.logoUrl'] = logoUrl;
+        updatePayload['settings.pricing'] = settings.pricing;
       }
-      if (settings.notifications) updatePayload['settings.notifications'] = settings.notifications;
-      if (settings.portal) updatePayload['settings.portal'] = settings.portal;
-      if (settings.branding?.logoUrl) {
-        updatePayload.logoUrl = settings.branding.logoUrl;
+
+      if (hasSettingsPerm) {
+        if (settings.groupCheckout && typeof settings.groupCheckout === 'object') {
+          const clamp = (v: unknown, lo: number, hi: number, fallback: number) => {
+            const n = Math.floor(Number(v));
+            return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback;
+          };
+          updatePayload['settings.groupCheckout'] = {
+            maxBikes: clamp(settings.groupCheckout.maxBikes, 2, 30, 10),
+            minCollateralItems: clamp(settings.groupCheckout.minCollateralItems, 1, 5, 1),
+          };
+        }
+        if (settings.rental) updatePayload['settings.rental'] = settings.rental;
+        if (settings.branding) {
+          const brandingUpdate = { ...settings.branding };
+          if (logoUrl !== undefined && !brandingUpdate.logoUrl) {
+            brandingUpdate.logoUrl = logoUrl;
+          }
+          updatePayload['settings.branding'] = brandingUpdate;
+        } else if (logoUrl !== undefined) {
+          updatePayload['settings.branding.logoUrl'] = logoUrl;
+        }
+        if (settings.notifications) updatePayload['settings.notifications'] = settings.notifications;
+        // CRITICAL SECURITY FIX (S3): Owners cannot overwrite settings.portal.enabled — preserve server portalEnabled
+        if (settings.portal && typeof settings.portal === 'object') {
+          const effectivePortalEnabled = isPlatformAdmin && portalEnabled !== undefined
+            ? Boolean(portalEnabled)
+            : Boolean(existingData.portalEnabled);
+          updatePayload['settings.portal'] = {
+            ...settings.portal,
+            enabled: effectivePortalEnabled,
+          };
+        }
+        if (settings.branding?.logoUrl) {
+          updatePayload.logoUrl = settings.branding.logoUrl;
+        }
       }
     }
 
-    await adminDb!.collection('businesses').doc(targetBusinessId).update(updatePayload);
+    const batch = adminDb!.batch();
+    let gwUpdated = false;
+    if (isPlatformAdmin && mpesaEnabled !== undefined) {
+      const nextMpesaBool = Boolean(mpesaEnabled);
+      const gwRef = adminDb!.collection('paymentGatewayConfigs').doc(targetBusinessId);
+      const gwSnap = await gwRef.get();
+      if (gwSnap.exists) {
+        const gwMpesa = (gwSnap.data()?.mpesa as TenantMpesaStoredDoc) || null;
+        batch.set(
+          gwRef,
+          {
+            mpesa: {
+              ...(gwMpesa || {}),
+              enabled: nextMpesaBool,
+              updatedAt: FieldValue.serverTimestamp(),
+              updatedByUid: uid,
+              updatedByEmail: actorEmail,
+            },
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+        gwUpdated = true;
+      }
+    }
+    batch.update(adminDb!.collection('businesses').doc(targetBusinessId), updatePayload);
+    await batch.commit();
+    if (gwUpdated) {
+      invalidateCallbackTokenCache();
+    }
+    invalidateAuthCache();
 
     return NextResponse.json({ success: true });
   } catch (error: any) {
@@ -312,6 +505,21 @@ export async function DELETE(req: NextRequest) {
     const busSnap = await businessRef.get();
     if (!busSnap.exists) {
       return NextResponse.json({ error: 'Organization not found' }, { status: 404 });
+    }
+
+    // Protect prepaid financial liability & immutable wallet ledger records from destructive deletion
+    const [walletLedgersSnap, positiveWalletsSnap] = await Promise.all([
+      businessRef.collection('walletLedger').limit(1).get(),
+      businessRef.collection('wallets').where('availableBalanceMinor', '>', 0).limit(1).get(),
+    ]);
+    if (!walletLedgersSnap.empty || !positiveWalletsSnap.empty) {
+      return NextResponse.json(
+        {
+          error:
+            'Forbidden: Cannot delete an organization with wallet ledger history or outstanding prepaid customer credit. Suspend the organization and complete offboarding settlement first.',
+        },
+        { status: 409 }
+      );
     }
 
     // Helper to delete all documents in a collection matching businessId in chunks of 400

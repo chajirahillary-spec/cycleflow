@@ -50,11 +50,24 @@ import {
   Copy,
   FileText,
   CheckCircle2,
+  KeyRound,
+  Scale,
+  LayoutDashboard,
 } from 'lucide-react';
-import { collection, getDocs, doc, updateDoc, serverTimestamp } from 'firebase/firestore';
+import { collection, getDocs } from 'firebase/firestore';
 import { ref as storageRef, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { db, storage } from '@/lib/firebase/client';
 import { DEFAULT_PLATFORM_SEO, PlatformSeoConfig, SeoFaqItem, RouteSeoOverride } from '@/types/seo';
+import { normalizeBusinessStatus } from '@/lib/governancePure';
+import PageHeader from '@/components/ui/PageHeader';
+import StatCard from '@/components/ui/StatCard';
+import StatusBadge from '@/components/ui/StatusBadge';
+import FilterToolbar from '@/components/ui/FilterToolbar';
+import PlatformWalletTab from '@/components/platform/PlatformWalletTab';
+import PlatformGovernancePanel from '@/components/platform/PlatformGovernancePanel';
+import PlatformReconciliationTab from '@/components/platform/PlatformReconciliationTab';
+import MpesaGatewayConfigModal from '@/components/platform/MpesaGatewayConfigModal';
+import type { SafeTenantGatewaySummary } from '@/lib/mpesa/tenantConfigPure';
 
 interface PlatformBusiness extends Business {
   bikeCount?: number;
@@ -79,14 +92,18 @@ export default function PlatformAdminPage() {
   const { showSuccess, showError, showInfo } = useToast();
   const router = useRouter();
 
-  const [activeTab, setActiveTab] = useState('organizations');
+  const [activeTab, setActiveTab] = useState('overview');
 
   // Allow deep links such as /platform?tab=mpesa (used by the diagnostics page sidebar).
   useEffect(() => {
     const tab = new URLSearchParams(window.location.search).get('tab');
-    if (tab) setActiveTab(tab);
+    if (!tab) return;
+    const t = setTimeout(() => setActiveTab(tab), 0);
+    return () => clearTimeout(t);
   }, []);
   const [businesses, setBusinesses] = useState<PlatformBusiness[]>([]);
+  const [gatewaysByBiz, setGatewaysByBiz] = useState<Record<string, SafeTenantGatewaySummary>>({});
+  const [configuringMpesaBiz, setConfiguringMpesaBiz] = useState<PlatformBusiness | null>(null);
   const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
   const [loading, setLoading] = useState(true);
   const [usersLoading, setUsersLoading] = useState(false);
@@ -138,10 +155,9 @@ export default function PlatformAdminPage() {
 
     setUploadingFavicon(true);
     try {
-      const ext = file.name.split('.').pop() || 'png';
-      const fileRef = storageRef(storage, `platform/branding/favicon-${Date.now()}.${ext}`);
-      await uploadBytes(fileRef, file, { contentType: file.type });
-      const downloadUrl = await getDownloadURL(fileRef);
+      const { uploadCmsImage } = await import('@/lib/cms/egertonCmsService');
+      const uploaded = await uploadCmsImage(file, 'favicon', undefined, 'platform');
+      const downloadUrl = uploaded.downloadUrl;
 
       const token = await user?.getIdToken();
       const res = await fetch('/api/platform/branding', {
@@ -156,8 +172,8 @@ export default function PlatformAdminPage() {
       if (!res.ok) throw new Error('Failed to save favicon and platform logo');
       setFaviconUrl(downloadUrl);
       showSuccess('Platform logo & favicon updated successfully across the entire platform!');
-    } catch (err: any) {
-      showError(err.message || 'Error uploading favicon');
+    } catch (err: unknown) {
+      showError(err instanceof Error ? err.message : 'Error uploading favicon');
     } finally {
       setUploadingFavicon(false);
     }
@@ -218,8 +234,8 @@ export default function PlatformAdminPage() {
       if (!res.ok) throw new Error('Failed to save SEO config');
       setSeoConfig(toSave);
       showSuccess('SEO & AI Search (GEO) configuration saved successfully!');
-    } catch (err: any) {
-      showError(err.message || 'Error saving SEO configuration');
+    } catch (err: unknown) {
+      showError(err instanceof Error ? err.message : 'Error saving SEO configuration');
     } finally {
       setSeoSaving(false);
     }
@@ -460,14 +476,28 @@ export default function PlatformAdminPage() {
     setLoading(true);
     try {
       const token = await user.getIdToken();
-      const res = await fetch('/api/businesses', {
-        headers: {
-          'Authorization': `Bearer ${token}`,
-        },
-      });
+      const [res, gwRes] = await Promise.all([
+        fetch('/api/businesses', {
+          headers: {
+            'Authorization': `Bearer ${token}`,
+          },
+        }),
+        fetch('/api/platform/mpesa', {
+          headers: {
+            'Authorization': `Bearer ${token}`,
+          },
+          cache: 'no-store',
+        }).catch(() => null),
+      ]);
       if (res.ok) {
         const data = await res.json();
         setBusinesses(data.businesses || []);
+      }
+      if (gwRes?.ok) {
+        const gwData = await gwRes.json().catch(() => null);
+        if (gwData?.gateways) {
+          setGatewaysByBiz(gwData.gateways);
+        }
       }
     } catch (err) {
       console.error('Failed to fetch businesses:', err);
@@ -477,14 +507,20 @@ export default function PlatformAdminPage() {
   };
 
   const fetchUsers = async () => {
+    if (!user) return;
     setUsersLoading(true);
     try {
-      const snap = await getDocs(collection(db, 'users'));
-      const list: UserProfile[] = [];
-      snap.forEach((d) => {
-        list.push({ uid: d.id, ...d.data() } as UserProfile);
+      const token = await user.getIdToken();
+      const res = await fetch('/api/platform/users', {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
       });
-      setAllUsers(list);
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || 'Failed to fetch platform users');
+      }
+      const data = await res.json();
+      setAllUsers(data.users || []);
     } catch (err) {
       console.error('Failed to fetch users:', err);
     } finally {
@@ -493,18 +529,24 @@ export default function PlatformAdminPage() {
   };
 
   useEffect(() => {
-    fetchBusinesses();
-    fetchBranding();
-    fetchSeo();
+    const t = setTimeout(() => {
+      void fetchBusinesses();
+      void fetchBranding();
+      void fetchSeo();
+    }, 0);
+    return () => clearTimeout(t);
   }, [user]);
 
   useEffect(() => {
-    if (activeTab === 'users') {
-      fetchUsers();
-    }
-    if (activeTab === 'seo') {
-      fetchSeo();
-    }
+    const t = setTimeout(() => {
+      if (activeTab === 'users') {
+        void fetchUsers();
+      }
+      if (activeTab === 'seo') {
+        void fetchSeo();
+      }
+    }, 0);
+    return () => clearTimeout(t);
   }, [activeTab]);
 
   const handleLaunchDashboard = async (businessId: string) => {
@@ -643,7 +685,13 @@ export default function PlatformAdminPage() {
         showSuccess(`M-Pesa STK Push ${nextVal ? 'enabled' : 'disabled'} for ${b.name}`);
         await fetchBusinesses();
       } else {
-        showError('Failed to update M-Pesa STK Push status');
+        const errData = await res.json().catch(() => ({}));
+        if (res.status === 409 && errData.code === 'MPESA_CREDENTIALS_REQUIRED') {
+          showError(`Paste Daraja API credentials for ${b.name} first to activate M-Pesa STK Push.`);
+          setConfiguringMpesaBiz(b);
+        } else {
+          showError(errData.error || 'Failed to update M-Pesa STK Push status');
+        }
       }
     } catch (err) {
       console.error('Failed to update M-Pesa STK Push status:', err);
@@ -685,23 +733,35 @@ export default function PlatformAdminPage() {
   };
 
   const handleToggleSuperAdmin = async (targetUser: UserProfile) => {
+    if (!user) return;
     const nextStatus = !targetUser.isPlatformAdmin;
-    if (targetUser.email === user?.email && !nextStatus) {
-      if (!confirm('Warning: You are revoking Super-Admin access from your own current account. Continue?')) {
-        return;
-      }
+    if (targetUser.uid === user.uid || targetUser.email === user.email) {
+      showError('Self-revocation of Super-Admin privileges is blocked.');
+      return;
     }
     try {
-      const userRef = doc(db, 'users', targetUser.uid);
-      await updateDoc(userRef, {
-        isPlatformAdmin: nextStatus,
-        updatedAt: serverTimestamp(),
+      const token = await user.getIdToken();
+      const res = await fetch('/api/platform/users', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          targetUid: targetUser.uid,
+          isPlatformAdmin: nextStatus,
+        }),
       });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to update admin status');
       setAllUsers((prev) =>
         prev.map((u) => (u.uid === targetUser.uid ? { ...u, isPlatformAdmin: nextStatus } : u))
       );
-    } catch (err: any) {
-      showError('Failed to update admin status. Please try again.');
+      showSuccess(
+        `${targetUser.email} ${nextStatus ? 'promoted to Platform Super-Admin' : 'reverted to Standard User'}.`
+      );
+    } catch (err: unknown) {
+      showError(err instanceof Error ? err.message : 'Failed to update admin status. Please try again.');
     }
   };
 
@@ -737,7 +797,7 @@ export default function PlatformAdminPage() {
         const err = await res.json().catch(() => ({}));
         showError(err.error || 'Failed to update organization. Please try again.');
       }
-    } catch (err: any) {
+    } catch {
       showError('Unable to update organization. Please check your connection.');
     } finally {
       setSavingEdit(false);
@@ -768,7 +828,7 @@ export default function PlatformAdminPage() {
         const err = await res.json().catch(() => ({}));
         showError(err.error || 'Failed to delete organization.');
       }
-    } catch (err: any) {
+    } catch {
       showError('Error deleting organization. Please try again.');
     } finally {
       setDeleting(false);
@@ -788,19 +848,135 @@ export default function PlatformAdminPage() {
     u.uid.toLowerCase().includes(userSearch.toLowerCase())
   );
 
-  // Platform Aggregates
+  // Platform Aggregates (normalized across APPROVED vs legacy 'active')
   const totalOrganizations = businesses.length;
-  const totalActive = businesses.filter((b) => b.status === 'active').length;
-  const totalSuspended = businesses.filter((b) => b.status === 'suspended').length;
+  const totalActive = businesses.filter((b) => normalizeBusinessStatus(b.status) === 'APPROVED').length;
+  const totalPendingApproval = businesses.filter((b) => normalizeBusinessStatus(b.status) === 'PENDING_APPROVAL').length;
+  const totalSuspended = businesses.filter((b) => normalizeBusinessStatus(b.status) === 'SUSPENDED').length;
   const totalBikes = businesses.reduce((sum, b) => sum + (b.bikeCount || 0), 0);
   const totalActiveRentals = businesses.reduce((sum, b) => sum + (b.activeBookingCount || 0), 0);
   const totalCustomers = businesses.reduce((sum, b) => sum + (b.customerCount || 0), 0);
   const totalPlatformRevenue = businesses.reduce((sum, b) => sum + (b.totalRevenue || 0), 0);
+  const totalConfiguredMpesa = businesses.filter(
+    (b) => isBusinessMpesaEnabled(b) && gatewaysByBiz[b.id]?.configured !== false
+  ).length;
 
   return (
     <AdminGuard platformOnly={true}>
       <SuperAdminLayout activeTab={activeTab} onTabChange={setActiveTab}>
         <div className="space-y-8">
+          {/* ========================================================================= */}
+          {/* TAB 0: PLATFORM COMMAND OVERVIEW */}
+          {/* ========================================================================= */}
+          {activeTab === 'overview' && (
+            <div className="space-y-6 animate-in fade-in duration-150">
+              <PageHeader
+                title="Platform Operations Overview"
+                subtitle="Cross-organization command summary across tenants, fleet activity, M-Pesa readiness, and system health."
+                badge={<StatusBadge label="Live HQ" tone="emerald" />}
+                actions={
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={fetchBusinesses}
+                      className="px-3.5 py-2 rounded-xl bg-white border border-[#E2E5E2] hover:bg-stone-50 text-xs font-semibold text-[#17201D] inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                      Refresh
+                    </button>
+                    <Link
+                      href="/platform/diagnostics"
+                      className="px-3.5 py-2 rounded-xl bg-[#0E2E25] hover:bg-[#174A3A] text-white text-xs font-bold inline-flex items-center gap-1.5"
+                    >
+                      <ShieldAlert className="w-3.5 h-3.5 text-emerald-300" />
+                      Open Diagnostics
+                    </Link>
+                  </div>
+                }
+              />
+
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+                <StatCard
+                  label="Organizations"
+                  value={totalOrganizations}
+                  accent="blue"
+                  pillText={`${totalActive} Approved`}
+                  hint={`${totalPendingApproval} pending • ${totalSuspended} suspended`}
+                />
+                <StatCard
+                  label="Fleet & Active Rides"
+                  value={`${totalActiveRentals} / ${totalBikes}`}
+                  accent="amber"
+                  hint={`${totalCustomers.toLocaleString()} total riders registered`}
+                />
+                <StatCard
+                  label="Platform GMV"
+                  value={`KES ${totalPlatformRevenue.toLocaleString()}`}
+                  accent="emerald"
+                  hint="Total settled rental volume"
+                />
+                <StatCard
+                  label="Live M-Pesa Gateways"
+                  value={`${totalConfiguredMpesa} / ${totalOrganizations}`}
+                  accent={totalConfiguredMpesa > 0 ? 'emerald' : 'amber'}
+                  hint="Encrypted Daraja integrations active"
+                />
+              </div>
+
+              {/* Quick Navigation Shortcuts */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('organizations')}
+                  className="text-left p-5 rounded-xl bg-white border border-[#E2E5E2] hover:border-[#087F5B]/50 transition-all shadow-2xs space-y-2 cursor-pointer"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold uppercase tracking-wider text-[#087F5B] flex items-center gap-1.5">
+                      <Building2 className="w-4 h-4" /> Organizations &amp; Governance
+                    </span>
+                    <ArrowUpRight className="w-4 h-4 text-[#68736F]" />
+                  </div>
+                  <p className="text-xs text-[#68736F] leading-relaxed">
+                    Approve new tenant signups, toggle portal &amp; CMS modules, suspend/reactivate accounts, and launch org dashboards.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('mpesa')}
+                  className="text-left p-5 rounded-xl bg-white border border-[#E2E5E2] hover:border-[#087F5B]/50 transition-all shadow-2xs space-y-2 cursor-pointer"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold uppercase tracking-wider text-[#087F5B] flex items-center gap-1.5">
+                      <Smartphone className="w-4 h-4" /> M-Pesa Gateway Vault
+                    </span>
+                    <ArrowUpRight className="w-4 h-4 text-[#68736F]" />
+                  </div>
+                  <p className="text-xs text-[#68736F] leading-relaxed">
+                    Configure per-organization encrypted Daraja credentials, verify OAuth connectivity, and rotate webhook tokens.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('reconciliation')}
+                  className="text-left p-5 rounded-xl bg-white border border-[#E2E5E2] hover:border-[#087F5B]/50 transition-all shadow-2xs space-y-2 cursor-pointer"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold uppercase tracking-wider text-[#087F5B] flex items-center gap-1.5">
+                      <Scale className="w-4 h-4" /> Reconciliation &amp; Integrity
+                    </span>
+                    <ArrowUpRight className="w-4 h-4 text-[#68736F]" />
+                  </div>
+                  <p className="text-xs text-[#68736F] leading-relaxed">
+                    Run dry-run financial ledger audits, inspect customer/wallet data integrity, and apply idempotent repairs.
+                  </p>
+                </button>
+              </div>
+
+              <PlatformGovernancePanel onUpdated={fetchBusinesses} />
+            </div>
+          )}
           
           {/* ========================================================================= */}
           {/* TAB 1: ORGANIZATIONS DIRECTORY */}
@@ -886,6 +1062,9 @@ export default function PlatformAdminPage() {
                   <p className="text-[11px] text-[#68736F] font-mono mt-1">{totalCustomers} total clients</p>
                 </div>
               </div>
+
+              {/* Super-Admin Organization Approval Queue & Lifecycle Governance */}
+              <PlatformGovernancePanel onUpdated={fetchBusinesses} />
 
               {/* M-Pesa Daraja STK Push Per-Organization Quick Toggle Panel */}
               <div className="bg-white border border-[#E2E5E2] rounded-xl shadow-[0_1px_2px_rgba(0,0,0,0.02)] overflow-hidden">
@@ -1067,27 +1246,108 @@ export default function PlatformAdminPage() {
                     No organizations match your query.
                   </div>
                 ) : (
-                  <div className="overflow-x-auto custom-scrollbar">
-                    <table className="min-w-full divide-y divide-[#E2E5E2] text-xs">
-                      <thead className="bg-[#F8F9F8] border-b border-[#E2E5E2]">
-                        <tr>
-                          <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Business & Location</th>
-                          <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Fleet Stats</th>
-                          <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Total Revenue</th>
-                          <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Plan</th>
-                          <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">M-Pesa STK Push</th>
-                          <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Group Check-Out</th>
-                          <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Customer Portal</th>
-                          <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Website CMS</th>
-                          <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Status</th>
-                          <th className="px-4 py-3.5 text-right font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Actions</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[#E2E5E2]/80 bg-white">
-                        {filteredBusinesses.map((b) => {
-                          const isMpesaOn = isBusinessMpesaEnabled(b);
-                          return (
-                          <tr key={b.id} className="hover:bg-[#F8F9F8]/60 transition-colors">
+                  <>
+                    {/* Mobile Cards View */}
+                    <div className="md:hidden divide-y divide-[#E2E5E2]">
+                      {filteredBusinesses.map((b) => {
+                        const isMpesaOn = isBusinessMpesaEnabled(b);
+                        const normSt = normalizeBusinessStatus(b.status);
+                        const isApproved = normSt === 'APPROVED';
+                        return (
+                          <div key={`mob-biz-${b.id}`} className="p-4 space-y-3 bg-white">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="font-mono font-bold text-stone-700 bg-stone-100 px-1.5 py-0.5 rounded border border-stone-200 text-[10px]">
+                                    {b.codePrefix || 'BK'}
+                                  </span>
+                                  <span className="font-bold text-[#17201D] text-sm truncate">{b.name}</span>
+                                </div>
+                                <div className="text-[11px] font-mono text-[#68736F] mt-0.5 truncate">
+                                  {b.id} • {b.location || 'Main Station'}
+                                </div>
+                              </div>
+                              <StatusBadge
+                                label={normSt}
+                                tone={isApproved ? 'emerald' : normSt === 'PENDING_APPROVAL' ? 'amber' : 'red'}
+                              />
+                            </div>
+
+                            <div className="grid grid-cols-3 gap-2 text-[11px] font-mono bg-[#FDFBF7] border border-[#E2E5E2] rounded-lg p-2.5">
+                              <div>
+                                <span className="text-[#68736F] text-[9px] uppercase block">Bikes / Active</span>
+                                <span className="font-bold text-[#17201D]">{b.bikeCount ?? 0} / {b.activeBookingCount ?? 0}</span>
+                              </div>
+                              <div>
+                                <span className="text-[#68736F] text-[9px] uppercase block">Revenue</span>
+                                <span className="font-bold text-[#087F5B]">KES {(b.totalRevenue ?? 0).toLocaleString()}</span>
+                              </div>
+                              <div>
+                                <span className="text-[#68736F] text-[9px] uppercase block">Plan</span>
+                                <span className="font-bold uppercase text-[#17201D]">{b.subscriptionPlan || 'starter'}</span>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setConfiguringMpesaBiz(b)}
+                                className="px-2.5 py-1.5 rounded-lg border border-[#E2E5E2] bg-white text-[11px] font-semibold text-[#17201D] inline-flex items-center gap-1"
+                              >
+                                <Smartphone className="w-3 h-3 text-[#087F5B]" />
+                                {isMpesaOn ? 'M-Pesa ON' : 'M-Pesa OFF'}
+                              </button>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleLaunchDashboard(b.id)}
+                                  className="px-3 py-1.5 bg-[#087F5B] text-white font-semibold rounded-lg text-xs inline-flex items-center gap-1"
+                                >
+                                  <Zap className="w-3 h-3 text-amber-300" /> Enter
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={updatingId === b.id}
+                                  onClick={() => handleUpdateStatus(b.id, isApproved ? 'suspended' : 'active')}
+                                  className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border ${
+                                    isApproved
+                                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                      : 'bg-[#EAF7F2] text-[#087F5B] border-[#087F5B]/30'
+                                  }`}
+                                >
+                                  {isApproved ? 'Suspend' : 'Activate'}
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Desktop Table View */}
+                    <div className="hidden md:block overflow-x-auto custom-scrollbar">
+                      <table className="min-w-full divide-y divide-[#E2E5E2] text-xs">
+                        <thead className="bg-[#F8F9F8] border-b border-[#E2E5E2]">
+                          <tr>
+                            <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Business & Location</th>
+                            <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Fleet Stats</th>
+                            <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Total Revenue</th>
+                            <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Plan</th>
+                            <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">M-Pesa STK Push</th>
+                            <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Group Check-Out</th>
+                            <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Customer Portal</th>
+                            <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Website CMS</th>
+                            <th className="px-4 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Status</th>
+                            <th className="px-4 py-3.5 text-right font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#E2E5E2]/80 bg-white">
+                          {filteredBusinesses.map((b) => {
+                            const isMpesaOn = isBusinessMpesaEnabled(b);
+                            const normSt = normalizeBusinessStatus(b.status);
+                            const isApproved = normSt === 'APPROVED';
+                            return (
+                            <tr key={b.id} className="hover:bg-[#F8F9F8]/60 transition-colors">
                             <td className="px-4 py-4">
                               <div className="flex items-center gap-2 flex-wrap">
                                 <span className="font-mono font-bold text-stone-700 bg-stone-100 px-2 py-0.5 rounded border border-stone-200 text-[11px]">
@@ -1136,7 +1396,7 @@ export default function PlatformAdminPage() {
                               <select
                                 value={b.subscriptionPlan || 'starter'}
                                 disabled={updatingId === b.id}
-                                onChange={(e) => handleUpdatePlan(b.id, e.target.value as any)}
+                                onChange={(e) => handleUpdatePlan(b.id, e.target.value as 'starter' | 'pro' | 'enterprise')}
                                 className="px-2.5 py-1.5 bg-[#F8F9F8] border border-[#E2E5E2] rounded-xl font-semibold text-xs text-[#17201D] focus:border-[#087F5B] focus:bg-white cursor-pointer"
                               >
                                 <option value="starter">Starter (15 bikes)</option>
@@ -1246,14 +1506,10 @@ export default function PlatformAdminPage() {
                             </td>
 
                             <td className="px-4 py-4">
-                              <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider ${
-                                b.status === 'active'
-                                  ? 'bg-[#EAF7F2] text-[#087F5B] border border-[#087F5B]/20'
-                                  : 'bg-red-50 text-red-700 border border-red-200'
-                              }`}>
-                                <span className={`w-1.5 h-1.5 rounded-full ${b.status === 'active' ? 'bg-emerald-500' : 'bg-red-500'}`}></span>
-                                {b.status}
-                              </span>
+                              <StatusBadge
+                                label={normSt}
+                                tone={isApproved ? 'emerald' : normSt === 'PENDING_APPROVAL' ? 'amber' : 'red'}
+                              />
                             </td>
 
                             <td className="px-4 py-4 text-right">
@@ -1285,14 +1541,14 @@ export default function PlatformAdminPage() {
                                 </button>
                                 <button
                                   disabled={updatingId === b.id}
-                                  onClick={() => handleUpdateStatus(b.id, b.status === 'active' ? 'suspended' : 'active')}
+                                  onClick={() => handleUpdateStatus(b.id, isApproved ? 'suspended' : 'active')}
                                   className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer border transition-colors ${
-                                    b.status === 'active'
+                                    isApproved
                                       ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200'
                                       : 'bg-[#EAF7F2] hover:bg-[#EAF7F2]/80 text-[#087F5B] border-[#087F5B]/30'
                                   }`}
                                 >
-                                  {b.status === 'active' ? 'Suspend' : 'Activate'}
+                                  {isApproved ? 'Suspend' : 'Activate'}
                                 </button>
 
                                 {b.id !== 'swift-pedals' && (
@@ -1315,6 +1571,7 @@ export default function PlatformAdminPage() {
                       </tbody>
                     </table>
                   </div>
+                  </>
                 )}
               </div>
             </div>
@@ -1365,21 +1622,23 @@ export default function PlatformAdminPage() {
                 </div>
 
                 <div className="bg-white p-5 border border-[#E2E5E2] rounded-xl shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
-                  <span className="text-[10px] font-mono uppercase text-[#68736F] font-bold block">Enabled Organizations</span>
+                  <span className="text-[10px] font-mono uppercase text-[#68736F] font-bold block">Active Gateways</span>
                   <p className="text-2xl font-bold font-mono text-[#17201D] mt-2">
-                    {businesses.filter((b) => isBusinessMpesaEnabled(b)).length} / {businesses.length}
+                    {businesses.filter((b) => isBusinessMpesaEnabled(b) && gatewaysByBiz[b.id]?.configured !== false).length} / {businesses.length}
                   </p>
-                  <p className="text-[11px] text-[#68736F] font-mono mt-1">Strict multi-tenant payment isolation</p>
+                  <p className="text-[11px] text-[#68736F] font-mono mt-1">
+                    {businesses.filter((b) => !gatewaysByBiz[b.id]?.configured).length} awaiting Daraja credentials
+                  </p>
                 </div>
               </div>
 
-              {/* Per-Organization M-Pesa Toggle List */}
+              {/* Per-Organization M-Pesa Toggle & Credentials List */}
               <div className="bg-white border border-[#E2E5E2] rounded-xl overflow-hidden shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
                 <div className="px-6 py-4 border-b border-[#E2E5E2] bg-[#F8F9F8] flex items-center justify-between">
                   <div>
-                    <h3 className="text-sm font-bold text-[#17201D]">Organization M-Pesa STK Push Access Control</h3>
+                    <h3 className="text-sm font-bold text-[#17201D]">Organization M-Pesa Daraja Gateways</h3>
                     <p className="text-xs text-[#68736F] font-mono mt-0.5">
-                      Toggle the switch on any organization below to enable or disable M-Pesa STK Push payments.
+                      Paste per-organization Safaricom Daraja API credentials, test OAuth, and activate isolated STK Push.
                     </p>
                   </div>
                 </div>
@@ -1387,39 +1646,77 @@ export default function PlatformAdminPage() {
                 <div className="divide-y divide-[#E2E5E2]/80">
                   {businesses.map((b) => {
                     const isMpesaOn = isBusinessMpesaEnabled(b);
+                    const gw = gatewaysByBiz[b.id];
+                    const isConfigured = Boolean(gw?.configured);
                     const isUpdating = updatingId === b.id;
                     return (
                       <div
                         key={`mpesa-tab-${b.id}`}
                         className="px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-[#F8F9F8]/60 transition-colors"
                       >
-                        <div className="space-y-1">
+                        <div className="space-y-1.5">
                           <div className="flex items-center gap-2.5 flex-wrap">
                             <span className="font-mono font-bold text-stone-700 bg-stone-100 px-2 py-0.5 rounded border border-stone-200 text-xs">
                               {b.codePrefix || 'BK'}
                             </span>
                             <span className="font-bold text-[#17201D] text-base">{b.name}</span>
-                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase ${
-                              isMpesaOn
-                                ? 'bg-[#EAF7F2] text-[#087F5B] border border-[#087F5B]/30'
-                                : 'bg-stone-100 text-[#68736F] border border-stone-200'
-                            }`}>
-                              {isMpesaOn ? 'M-Pesa STK Enabled' : 'Disabled'}
-                            </span>
+                            {isConfigured && isMpesaOn ? (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase bg-[#EAF7F2] text-[#087F5B] border border-[#087F5B]/30">
+                                Ready · Live
+                              </span>
+                            ) : isConfigured ? (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase bg-blue-50 text-blue-800 border border-blue-200">
+                                Credentials Saved (Off)
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase bg-amber-50 text-amber-800 border border-amber-200">
+                                Credentials Required
+                              </span>
+                            )}
                           </div>
                           <div className="text-xs text-[#68736F] font-mono flex items-center gap-3 flex-wrap">
                             <span>Org ID: <code className="text-[#17201D]">{b.id}</code></span>
                             <span>•</span>
                             <span>Slug: <code className="text-[#17201D]">{b.slug}</code></span>
-                            <span>•</span>
-                            <span>Location: {b.location || 'Main Station'}</span>
+                            {gw?.configured ? (
+                              <>
+                                <span>•</span>
+                                <span>
+                                  {gw.transactionType === 'CustomerPayBillOnline' ? 'Paybill' : 'Till/BuyGoods'}:{' '}
+                                  <code className="text-[#17201D] font-bold">{gw.partyB || gw.shortCode}</code>
+                                </span>
+                                <span>•</span>
+                                <span className="uppercase">{gw.environment}</span>
+                                {gw.lastTestOk === true && (
+                                  <span className="text-emerald-700 font-semibold">• OAuth Verified</span>
+                                )}
+                              </>
+                            ) : (
+                              <>
+                                <span>•</span>
+                                <span className="text-amber-700">No Daraja keys pasted yet</span>
+                              </>
+                            )}
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-4 self-end sm:self-auto">
-                          <div className="flex items-center gap-3 bg-[#F8F9F8] px-4 py-2 rounded-xl border border-[#E2E5E2]">
+                        <div className="flex items-center gap-2.5 flex-wrap self-end sm:self-auto">
+                          <button
+                            type="button"
+                            onClick={() => setConfiguringMpesaBiz(b)}
+                            className={`px-3 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs border ${
+                              isConfigured
+                                ? 'bg-white hover:bg-stone-50 text-[#17201D] border-[#E2E5E2]'
+                                : 'bg-[#087F5B] hover:bg-[#075E4A] text-white border-[#087F5B]'
+                            }`}
+                          >
+                            <KeyRound className="w-3.5 h-3.5" />
+                            <span>{isConfigured ? 'Edit Credentials' : 'Paste API Credentials'}</span>
+                          </button>
+
+                          <div className="flex items-center gap-2.5 bg-[#F8F9F8] px-3 py-1.5 rounded-xl border border-[#E2E5E2]">
                             <span className="text-xs font-mono text-[#17201D] font-semibold">
-                              {isMpesaOn ? 'Enabled' : 'Disabled'}
+                              {isMpesaOn ? 'On' : 'Off'}
                             </span>
                             <button
                               type="button"
@@ -1455,6 +1752,20 @@ export default function PlatformAdminPage() {
                 </div>
               </div>
             </div>
+          )}
+
+          {/* ========================================================================= */}
+          {/* TAB: DIGITAL WALLET OVERSIGHT */}
+          {/* ========================================================================= */}
+          {activeTab === 'wallet' && <PlatformWalletTab />}
+
+          {/* ========================================================================= */}
+          {/* TAB: RECONCILIATION & DATA INTEGRITY */}
+          {/* ========================================================================= */}
+          {activeTab === 'reconciliation' && (
+            <PlatformReconciliationTab
+              businesses={businesses.map((b) => ({ id: b.id, name: b.name }))}
+            />
           )}
 
           {/* ========================================================================= */}
@@ -1637,54 +1948,91 @@ export default function PlatformAdminPage() {
                     No users found matching query.
                   </div>
                 ) : (
-                  <div className="overflow-x-auto custom-scrollbar">
-                    <table className="min-w-full divide-y divide-[#E2E5E2] text-xs">
-                      <thead className="bg-[#F8F9F8]">
-                        <tr>
-                          <th className="px-6 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">User Profile</th>
-                          <th className="px-6 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">UID</th>
-                          <th className="px-6 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Super-Admin Role</th>
-                          <th className="px-6 py-3.5 text-right font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Toggle Authority</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[#E2E5E2]/80 bg-white">
-                        {filteredUsers.map((u) => (
-                          <tr key={u.uid} className="hover:bg-[#F8F9F8]/60 transition-colors">
-                            <td className="px-6 py-4">
-                              <div className="font-bold text-[#17201D]">{u.displayName || u.email?.split('@')[0]}</div>
-                              <div className="text-[#68736F] font-mono text-[11px] mt-0.5">{u.email}</div>
-                            </td>
-                            <td className="px-6 py-4 font-mono text-[#68736F] text-[11px]">
-                              {u.uid}
-                            </td>
-                            <td className="px-6 py-4">
-                              {u.isPlatformAdmin ? (
-                                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-purple-50 text-purple-700 border border-purple-200">
-                                  <Shield className="w-3 h-3 text-purple-600" /> Platform Super-Admin
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center px-2.5 py-1 rounded-full text-[10px] font-semibold text-[#68736F] bg-stone-100 border border-stone-200">
-                                  Standard User / Staff
-                                </span>
-                              )}
-                            </td>
-                            <td className="px-6 py-4 text-right">
-                              <button
-                                onClick={() => handleToggleSuperAdmin(u)}
-                                className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer border transition-colors ${
-                                  u.isPlatformAdmin
-                                    ? 'bg-red-50 hover:bg-red-100 text-red-700 border-red-200'
-                                    : 'bg-[#EAF7F2] hover:bg-[#EAF7F2]/80 text-[#087F5B] border-[#087F5B]/30'
-                                }`}
-                              >
-                                {u.isPlatformAdmin ? 'Revoke Super-Admin' : 'Make Super-Admin'}
-                              </button>
-                            </td>
+                  <>
+                    {/* Mobile Users Cards */}
+                    <div className="md:hidden divide-y divide-[#E2E5E2]">
+                      {filteredUsers.map((u) => (
+                        <div key={`mob-u-${u.uid}`} className="p-4 space-y-2.5 bg-white">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="font-bold text-sm text-[#17201D] truncate">
+                                {u.displayName || u.email?.split('@')[0]}
+                              </div>
+                              <div className="text-xs font-mono text-[#68736F] truncate">{u.email}</div>
+                            </div>
+                            <StatusBadge
+                              label={u.isPlatformAdmin ? 'Super-Admin' : 'Standard'}
+                              tone={u.isPlatformAdmin ? 'blue' : 'slate'}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between gap-2 pt-1">
+                            <span className="text-[10px] font-mono text-[#68736F] truncate">UID: {u.uid}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleSuperAdmin(u)}
+                              className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer border transition-colors shrink-0 ${
+                                u.isPlatformAdmin
+                                  ? 'bg-red-50 hover:bg-red-100 text-red-700 border-red-200'
+                                  : 'bg-[#EAF7F2] hover:bg-[#EAF7F2]/80 text-[#087F5B] border-[#087F5B]/30'
+                              }`}
+                            >
+                              {u.isPlatformAdmin ? 'Revoke Super-Admin' : 'Make Super-Admin'}
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Desktop Users Table */}
+                    <div className="hidden md:block overflow-x-auto custom-scrollbar">
+                      <table className="min-w-full divide-y divide-[#E2E5E2] text-xs">
+                        <thead className="bg-[#F8F9F8]">
+                          <tr>
+                            <th className="px-6 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">User Profile</th>
+                            <th className="px-6 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">UID</th>
+                            <th className="px-6 py-3.5 text-left font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Super-Admin Role</th>
+                            <th className="px-6 py-3.5 text-right font-semibold text-[#68736F] uppercase tracking-wider font-mono text-[10px]">Toggle Authority</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                        </thead>
+                        <tbody className="divide-y divide-[#E2E5E2]/80 bg-white">
+                          {filteredUsers.map((u) => (
+                            <tr key={u.uid} className="hover:bg-[#F8F9F8]/60 transition-colors">
+                              <td className="px-6 py-4">
+                                <div className="font-bold text-[#17201D]">{u.displayName || u.email?.split('@')[0]}</div>
+                                <div className="text-[#68736F] font-mono text-[11px] mt-0.5">{u.email}</div>
+                              </td>
+                              <td className="px-6 py-4 font-mono text-[#68736F] text-[11px]">
+                                {u.uid}
+                              </td>
+                              <td className="px-6 py-4">
+                                {u.isPlatformAdmin ? (
+                                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-purple-50 text-purple-700 border border-purple-200">
+                                    <Shield className="w-3 h-3 text-purple-600" /> Platform Super-Admin
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center px-2.5 py-1 rounded-full text-[10px] font-semibold text-[#68736F] bg-stone-100 border border-stone-200">
+                                    Standard User / Staff
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-6 py-4 text-right">
+                                <button
+                                  onClick={() => handleToggleSuperAdmin(u)}
+                                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer border transition-colors ${
+                                    u.isPlatformAdmin
+                                      ? 'bg-red-50 hover:bg-red-100 text-red-700 border-red-200'
+                                      : 'bg-[#EAF7F2] hover:bg-[#EAF7F2]/80 text-[#087F5B] border-[#087F5B]/30'
+                                  }`}
+                                >
+                                  {u.isPlatformAdmin ? 'Revoke Super-Admin' : 'Make Super-Admin'}
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
                 )}
               </div>
             </div>
@@ -1762,99 +2110,37 @@ export default function PlatformAdminPage() {
                 </div>
               </div>
 
-              {/* Platform Branding & Favicon Management */}
-              <div className="bg-white p-6 border border-[#E2E5E2] rounded-xl shadow-[0_1px_2px_rgba(0,0,0,0.02)] space-y-5">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-[#E2E5E2]">
-                  <div>
-                    <h3 className="text-base font-bold text-[#17201D] flex items-center gap-2">
-                      <Sparkles className="w-4 h-4 text-[#087F5B]" />
-                      <span>Platform Favicon &amp; Browser Branding</span>
-                    </h3>
-                    <p className="text-xs text-[#68736F] font-mono mt-0.5">
-                      Upload the authoritative favicon for CycleFlow. Displays on browser tabs, PWA bookmarks, and home screen passes.
-                    </p>
-                  </div>
-                  {faviconUrl && (
-                    <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-[#EAF7F2] text-[#087F5B] border border-[#087F5B]/30 font-mono flex items-center gap-1 self-start sm:self-auto">
-                      <Check className="w-3 h-3 text-[#087F5B]" /> CUSTOM FAVICON ACTIVE
-                    </span>
-                  )}
+              {/* System Operations Quick Links (Favicon/Logo live in Platform Branding tab) */}
+              <div className="bg-white p-6 border border-[#E2E5E2] rounded-xl shadow-[0_1px_2px_rgba(0,0,0,0.02)] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div>
+                  <h3 className="text-sm font-bold text-[#17201D]">
+                    Diagnostics, Ledger Reconciliation &amp; Platform Security
+                  </h3>
+                  <p className="text-xs text-[#68736F] font-mono mt-0.5">
+                    Inspect real-time API errors, reconcile payment ledgers, or manage encrypted M-Pesa gateway secrets.
+                  </p>
                 </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-center">
-                  {/* Left: Tab Mockup Preview */}
-                  <div className="p-4 rounded-xl bg-[#F8F9F8] border border-[#E2E5E2] space-y-3">
-                    <span className="text-[10px] font-mono uppercase text-[#68736F] font-bold block">
-                      Browser Tab Preview
-                    </span>
-                    <div className="bg-white rounded-lg p-2.5 flex items-center gap-2.5 border border-[#E2E5E2] max-w-xs shadow-xs">
-                      {faviconUrl ? (
-                        <img
-                          src={faviconUrl}
-                          alt="Platform Favicon"
-                          className="w-4 h-4 rounded-xs object-contain"
-                        />
-                      ) : (
-                        <div className="w-4 h-4 rounded-xs bg-[#087F5B] flex items-center justify-center text-[9px] text-white font-bold font-mono">
-                          CF
-                        </div>
-                      )}
-                      <span className="text-xs text-[#17201D] font-medium truncate">
-                        Cycleflow — Bike Rental Management...
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-[#68736F]">
-                      Recommended: 64x64 or 192x192 PNG, ICO, or SVG format with transparent background. Max 2MB.
-                    </p>
-                  </div>
-
-                  {/* Right: Upload Controls */}
-                  <div className="space-y-3">
-                    <label className="block text-xs font-bold text-stone-700 uppercase tracking-wide">
-                      Upload New Favicon
-                    </label>
-                    <div className="flex items-center gap-3">
-                      <label className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 shadow-xs cursor-pointer ${
-                        uploadingFavicon
-                          ? 'bg-stone-200 text-stone-500 cursor-not-allowed'
-                          : 'bg-[#087F5B] hover:bg-[#075E4A] text-white'
-                      }`}>
-                        {uploadingFavicon ? (
-                          <>
-                            <RefreshCw className="w-4 h-4 animate-spin" />
-                            <span>Uploading Favicon...</span>
-                          </>
-                        ) : (
-                          <>
-                            <Upload className="w-4 h-4" />
-                            <span>Select Favicon File</span>
-                          </>
-                        )}
-                        <input
-                          type="file"
-                          accept=".ico,.png,.svg,.jpg,.webp"
-                          disabled={uploadingFavicon}
-                          onChange={handleFaviconUpload}
-                          className="hidden"
-                        />
-                      </label>
-                      {faviconUrl && (
-                        <a
-                          href={faviconUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-xs text-[#087F5B] hover:text-[#075E4A] underline font-mono flex items-center gap-1 font-semibold"
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" /> View Live
-                        </a>
-                      )}
-                    </div>
-                    {uploadingFavicon && (
-                      <p className="text-xs text-[#68736F] animate-pulse">
-                        Uploading to cloud storage and syncing platform metadata...
-                      </p>
-                    )}
-                  </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <Link
+                    href="/platform/diagnostics"
+                    className="px-3.5 py-2 rounded-xl bg-[#174A3A] hover:bg-[#11382B] text-white text-xs font-bold inline-flex items-center gap-1.5"
+                  >
+                    <ShieldAlert className="w-3.5 h-3.5" /> Error Diagnostics
+                  </Link>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('reconciliation')}
+                    className="px-3.5 py-2 rounded-xl border border-[#E2E5E2] bg-white hover:bg-[#FDFBF7] text-xs font-bold text-[#17201D] inline-flex items-center gap-1.5"
+                  >
+                    <Scale className="w-3.5 h-3.5 text-[#087F5B]" /> Reconciliation
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('branding')}
+                    className="px-3.5 py-2 rounded-xl border border-[#E2E5E2] bg-white hover:bg-[#FDFBF7] text-xs font-bold text-[#17201D] inline-flex items-center gap-1.5"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-[#087F5B]" /> Platform Branding
+                  </button>
                 </div>
               </div>
             </div>
@@ -3241,6 +3527,23 @@ export default function PlatformAdminPage() {
               </div>
             </div>
           </div>
+        )}
+        {configuringMpesaBiz && (
+          <MpesaGatewayConfigModal
+            isOpen={true}
+            business={{
+              id: configuringMpesaBiz.id,
+              name: configuringMpesaBiz.name,
+              slug: configuringMpesaBiz.slug,
+              codePrefix: configuringMpesaBiz.codePrefix,
+            }}
+            initialGateway={gatewaysByBiz[configuringMpesaBiz.id] || null}
+            onClose={() => setConfiguringMpesaBiz(null)}
+            onSaved={async (updatedGw) => {
+              setGatewaysByBiz((prev) => ({ ...prev, [updatedGw.businessId]: updatedGw }));
+              await fetchBusinesses();
+            }}
+          />
         )}
       </SuperAdminLayout>
     </AdminGuard>

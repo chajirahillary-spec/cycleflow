@@ -48,6 +48,16 @@ interface BookingItem {
   isReviewed?: boolean;
   scheduledDate?: string | null;
   reservationPin?: string | null;
+  damageIncident?: {
+    id: string;
+    status: string;
+    attribution: string;
+    severity: string;
+    category: string;
+    assessedRepairCost: number;
+    settledAmount: number;
+    disputeNote?: string | null;
+  } | null;
   createdAt: string;
 }
 
@@ -138,6 +148,46 @@ export default function CustomerBookingsPage() {
   const [reviewComment, setReviewComment] = useState<string>('');
   const [submittingReview, setSubmittingReview] = useState(false);
   const [reviewSuccessMsg, setReviewSuccessMsg] = useState<string | null>(null);
+
+  // Damage Incident Dispute Modal State
+  const [disputeBooking, setDisputeBooking] = useState<BookingItem | null>(null);
+  const [disputeNote, setDisputeNote] = useState('');
+  const [submittingDispute, setSubmittingDispute] = useState(false);
+  const [disputeError, setDisputeError] = useState<string | null>(null);
+  const [disputeSuccess, setDisputeSuccess] = useState<string | null>(null);
+
+  const handleSubmitDispute = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!disputeBooking?.damageIncident || !customerPhone) return;
+    setSubmittingDispute(true);
+    setDisputeError(null);
+    try {
+      const res = await fetch(
+        `/api/portal/${slug}/incidents/${disputeBooking.damageIncident.id}/dispute`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            customerPhone,
+            disputeNote,
+          }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not submit dispute.');
+      setDisputeSuccess('Your dispute has been sent to station management for review.');
+      await fetchBookings(customerPhone, currentCursor);
+      setTimeout(() => {
+        setDisputeBooking(null);
+        setDisputeNote('');
+        setDisputeSuccess(null);
+      }, 1500);
+    } catch (err: any) {
+      setDisputeError(err.message || 'Failed to submit dispute.');
+    } finally {
+      setSubmittingDispute(false);
+    }
+  };
 
   useEffect(() => {
     if (userProfile?.phone) {
@@ -571,6 +621,27 @@ export default function CustomerBookingsPage() {
                                 <span>Reviewed</span>
                               </span>
                             )}
+
+                            {b.damageIncident && (
+                              ['REPORTED', 'UNDER_INVESTIGATION', 'CONFIRMED'].includes(b.damageIncident.status) ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setDisputeBooking(b);
+                                    setDisputeNote('');
+                                    setDisputeError(null);
+                                    setDisputeSuccess(null);
+                                  }}
+                                  className="px-2.5 py-1 bg-rose-50 border border-rose-200 text-rose-700 hover:bg-rose-100 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer"
+                                >
+                                  Dispute ({b.damageIncident.status})
+                                </button>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-amber-700 bg-amber-50 rounded-lg border border-amber-200">
+                                  Incident: {b.damageIncident.status}
+                                </span>
+                              )
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -708,6 +779,21 @@ export default function CustomerBookingsPage() {
                             ✓ Reviewed
                           </div>
                         )}
+
+                        {b.damageIncident && ['REPORTED', 'UNDER_INVESTIGATION', 'CONFIRMED'].includes(b.damageIncident.status) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDisputeBooking(b);
+                              setDisputeNote('');
+                              setDisputeError(null);
+                              setDisputeSuccess(null);
+                            }}
+                            className="w-full mt-2 py-2 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs font-bold hover:bg-rose-100 transition-colors cursor-pointer"
+                          >
+                            Dispute Incident ({b.damageIncident.status})
+                          </button>
+                        )}
                       </div>
                     </div>
                   )}
@@ -815,6 +901,82 @@ export default function CustomerBookingsPage() {
                     className="flex-1 py-2 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer shadow-xs disabled:opacity-50"
                   >
                     {submittingReview ? 'Submitting...' : 'Submit Review'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Damage Assessment Dispute Modal */}
+      {disputeBooking?.damageIncident && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-xl border border-stone-200">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold font-heading text-stone-900">
+                Dispute Damage Assessment — {disputeBooking.bikeCode}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setDisputeBooking(null)}
+                className="p-1 rounded-lg text-stone-400 hover:text-stone-600 hover:bg-stone-100"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-xl bg-stone-50 border border-stone-200 text-xs space-y-1">
+              <p className="font-semibold text-stone-800">
+                Category: {disputeBooking.damageIncident.category} · Status: {disputeBooking.damageIncident.status}
+              </p>
+              {disputeBooking.damageIncident.assessedRepairCost > 0 && (
+                <p className="text-stone-600 font-mono">
+                  Assessed Fee: KES {disputeBooking.damageIncident.assessedRepairCost.toLocaleString()}
+                </p>
+              )}
+            </div>
+
+            {disputeSuccess ? (
+              <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-2xl text-center space-y-2">
+                <CheckCircle2 className="w-8 h-8 text-emerald-600 mx-auto" />
+                <p className="text-xs font-bold text-emerald-900">{disputeSuccess}</p>
+              </div>
+            ) : (
+              <form onSubmit={handleSubmitDispute} className="space-y-3">
+                {disputeError && (
+                  <p className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs">
+                    {disputeError}
+                  </p>
+                )}
+                <div>
+                  <label className="block text-xs font-semibold text-stone-700 mb-1">
+                    Explain Why You Are Disputing This Report
+                  </label>
+                  <textarea
+                    rows={3}
+                    required
+                    minLength={5}
+                    value={disputeNote}
+                    onChange={(e) => setDisputeNote(e.target.value)}
+                    placeholder="E.g. the scratch or mechanical issue was pre-existing before checkout..."
+                    className="w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-xl text-xs text-stone-900 focus:outline-hidden focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setDisputeBooking(null)}
+                    className="flex-1 py-2 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-xl text-xs font-semibold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={submittingDispute}
+                    className="flex-1 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    {submittingDispute ? 'Sending...' : 'Submit Dispute'}
                   </button>
                 </div>
               </form>

@@ -1,179 +1,131 @@
 /**
- * Swift Pedals — Kenya Timezone Utilities (EAT - East Africa Time, UTC+3)
- * Timezone: 'Africa/Nairobi'
+ * CycleFlow — Kenya Timezone Utilities (EAT - East Africa Time, UTC+3)
+ * Backward-compatible wrapper around `orgTime.ts` defaulting to `'Africa/Nairobi'`.
  */
 
-export const KENYA_TIMEZONE = 'Africa/Nairobi';
+import {
+  DEFAULT_ORG_TIMEZONE,
+  formatOrgDate,
+  formatOrgDateTime,
+  formatOrgTime,
+  getOrgDateString,
+  getOrgGreeting,
+  getOrgHour,
+  getOrgLiveClockString,
+  getOrgNow,
+  getOrgTimeString,
+  toDateSafe,
+  toOrgISOString,
+} from './orgTime';
+
+export const KENYA_TIMEZONE = DEFAULT_ORG_TIMEZONE;
 
 /**
- * Returns current Date in Kenya Time
+ * Returns the current Date representing Kenya time.
  */
 export function getKenyaNow(): Date {
-  return new Date();
+  return getOrgNow();
 }
 
 /**
- * Returns the current hour (0-23) in Kenya Time
+ * Returns the current hour (0-23) in Kenya timezone (EAT, UTC+3).
  */
-export function getKenyaHour(date: Date = new Date()): number {
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone: KENYA_TIMEZONE,
-    hour: 'numeric',
-    hour12: false,
-  }).formatToParts(date);
-  const hourPart = parts.find(p => p.type === 'hour');
-  return hourPart ? parseInt(hourPart.value, 10) : date.getUTCHours() + 3;
+export function getKenyaHour(date: Date = new Date(), tz: string = KENYA_TIMEZONE): number {
+  return getOrgHour(date, tz);
 }
 
 /**
- * Returns appropriate dynamic greeting based on Kenyan time of day
+ * Returns the appropriate greeting ("Good morning", "Good afternoon", "Good evening")
+ * strictly based on Kenya local time.
  */
-export function getKenyaGreeting(date: Date = new Date()): string {
-  const hour = getKenyaHour(date);
+export function getKenyaGreeting(date: Date = new Date(), tz: string = KENYA_TIMEZONE): string {
+  const hour = getOrgHour(date, tz);
   if (hour < 12) return 'Good morning';
   if (hour < 17) return 'Good afternoon';
   return 'Good evening';
 }
 
 /**
- * Formats time in Kenya Time (HH:mm or HH:mm:ss)
+ * Formats a timestamp strictly in Kenya Timezone (e.g. "2:30 PM").
  */
 export function formatKenyaTime(
-  date: Date | string | number | null | undefined,
-  includeSeconds = false
+  date: Date | number | string | null | undefined,
+  tz: string = KENYA_TIMEZONE
 ): string {
-  if (!date) return '—';
-  const d = typeof date === 'string' || typeof date === 'number' ? new Date(date) : date;
-  if (isNaN(d.getTime())) return '—';
-
-  return new Intl.DateTimeFormat('en-GB', {
-    timeZone: KENYA_TIMEZONE,
-    hour: '2-digit',
-    minute: '2-digit',
-    second: includeSeconds ? '2-digit' : undefined,
-    hour12: false,
-  }).format(d);
+  return formatOrgTime(date, tz);
 }
 
 /**
- * Formats date in Kenya Time (e.g. "30 Aug 2026")
+ * Formats a date strictly in Kenya Timezone (e.g. "Apr 10, 2026" or "YYYY-MM-DD" when format === 'iso').
  */
 export function formatKenyaDate(
-  date: Date | string | number | null | undefined,
-  formatType: 'short' | 'medium' | 'long' | 'iso' = 'medium'
+  date: Date | number | string | null | undefined,
+  options?: Intl.DateTimeFormatOptions | 'iso' | 'short' | 'long',
+  tz: string = KENYA_TIMEZONE
 ): string {
-  if (!date) return '—';
-  const d = typeof date === 'string' || typeof date === 'number' ? new Date(date) : date;
-  if (isNaN(d.getTime())) return '—';
-
-  if (formatType === 'iso') {
-    return getKenyaDateString(d);
+  if (options === 'iso') {
+    const d = toDateSafe(date);
+    return d ? getOrgDateString(d, tz) : '';
   }
-
-  if (formatType === 'short') {
-    return new Intl.DateTimeFormat('en-GB', {
-      timeZone: KENYA_TIMEZONE,
-      day: 'numeric',
-      month: 'short',
-    }).format(d);
-  }
-
-  if (formatType === 'long') {
-    return new Intl.DateTimeFormat('en-GB', {
-      timeZone: KENYA_TIMEZONE,
-      day: 'numeric',
-      month: 'long',
-      year: 'numeric',
-    }).format(d);
-  }
-
-  return new Intl.DateTimeFormat('en-GB', {
-    timeZone: KENYA_TIMEZONE,
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-  }).format(d);
+  const resolvedOpts: Intl.DateTimeFormatOptions | undefined =
+    options === 'short'
+      ? { month: 'short', day: 'numeric' }
+      : options === 'long'
+      ? { weekday: 'short', month: 'long', day: 'numeric', year: 'numeric' }
+      : options;
+  return formatOrgDate(date, tz, resolvedOpts);
 }
 
 /**
- * Formats combined date and time in Kenya Time (e.g. "30 Aug 2026, 13:45 EAT")
+ * Formats both date and time strictly in Kenya Timezone (e.g. "Apr 10, 2026, 2:30 PM").
  */
 export function formatKenyaDateTime(
-  date: Date | string | number | null | undefined,
-  showZone = false
+  date: Date | number | string | null | undefined,
+  includeSecondsOrTz: boolean | string = KENYA_TIMEZONE
 ): string {
-  if (!date) return '—';
-  const d = typeof date === 'string' || typeof date === 'number' ? new Date(date) : date;
-  if (isNaN(d.getTime())) return '—';
-
-  const formatted = new Intl.DateTimeFormat('en-GB', {
-    timeZone: KENYA_TIMEZONE,
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).format(d);
-
-  return showZone ? `${formatted} EAT` : formatted;
+  const tz = typeof includeSecondsOrTz === 'string' ? includeSecondsOrTz : KENYA_TIMEZONE;
+  return formatOrgDateTime(date, tz);
 }
 
 /**
- * Returns "HH:mm" formatted string in Kenya Time suitable for <input type="time" />
+ * Returns "HH:MM" (24-hour format, `00:00`..`23:59`) in Kenya Timezone.
  */
-export function getKenyaTimeString(date: Date = new Date()): string {
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone: KENYA_TIMEZONE,
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).formatToParts(date);
-
-  const hour = parts.find(p => p.type === 'hour')?.value || '00';
-  const minute = parts.find(p => p.type === 'minute')?.value || '00';
-  return `${hour}:${minute}`;
+export function getKenyaTimeString(
+  date: Date = new Date(),
+  tz: string = KENYA_TIMEZONE
+): string {
+  return getOrgTimeString(toDateSafe(date) ?? new Date(), tz);
 }
 
 /**
- * Returns "HH:mm:ss" formatted string in Kenya Time suitable for live digital clocks
+ * Returns live ticking clock string in Kenya Timezone (e.g. "2:30:45 PM").
  */
-export function getKenyaLiveClockString(date: Date = new Date()): string {
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone: KENYA_TIMEZONE,
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  }).formatToParts(date);
-
-  const hour = parts.find(p => p.type === 'hour')?.value || '00';
-  const minute = parts.find(p => p.type === 'minute')?.value || '00';
-  const second = parts.find(p => p.type === 'second')?.value || '00';
-  return `${hour}:${minute}:${second}`;
+export function getKenyaLiveClockString(
+  date: Date = new Date(),
+  tz: string = KENYA_TIMEZONE
+): string {
+  return getOrgLiveClockString(date, tz, true);
 }
 
 /**
- * Returns "YYYY-MM-DD" formatted string in Kenya Time suitable for <input type="date" />
+ * Returns YYYY-MM-DD string in Kenya Timezone.
  */
-export function getKenyaDateString(date: Date = new Date()): string {
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone: KENYA_TIMEZONE,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(date);
-
-  const year = parts.find(p => p.type === 'year')?.value || '2026';
-  const month = parts.find(p => p.type === 'month')?.value || '01';
-  const day = parts.find(p => p.type === 'day')?.value || '01';
-  return `${year}-${month}-${day}`;
+export function getKenyaDateString(
+  date: Date = new Date(),
+  tz: string = KENYA_TIMEZONE
+): string {
+  return getOrgDateString(date, tz);
 }
 
 /**
- * Combines date string ("YYYY-MM-DD") and time string ("HH:mm") into an ISO string with +03:00 Kenya Timezone offset.
- * Example: toKenyaISOString("2026-08-30", "14:30") -> "2026-08-30T14:30:00+03:00"
+ * Converts YYYY-MM-DD and HH:MM in organization timezone (default Kenya +03:00) into an ISO string.
  */
-export function toKenyaISOString(dateStr: string, timeStr: string): string {
-  return `${dateStr}T${timeStr}:00+03:00`;
+export function toKenyaISOString(
+  dateStr: string,
+  timeStr: string,
+  tz: string = KENYA_TIMEZONE
+): string {
+  return toOrgISOString(dateStr, timeStr, tz);
 }
+
+export { getOrgGreeting };

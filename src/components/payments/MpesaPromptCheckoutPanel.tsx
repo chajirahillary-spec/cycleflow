@@ -16,8 +16,13 @@ import {
   Sparkles,
   Users,
   Banknote,
+  Wallet,
+  Layers,
 } from 'lucide-react';
 import { auth } from '@/lib/firebase/client';
+import { getFastIdToken } from '@/lib/swrCache';
+import StaffWalletCheckoutCard, { type WalletEligibilityPayload } from '@/components/payments/StaffWalletCheckoutCard';
+import SplitCheckoutPanel from '@/components/payments/SplitCheckoutPanel';
 import { formatPhoneDisplay, normalizeKenyanPhone } from '@/lib/phoneUtils';
 import type { LoyaltyRedemptionResult } from '@/lib/loyaltyMeter';
 import {
@@ -27,7 +32,7 @@ import {
 } from '@/lib/mpesa/receipt';
 
 /** Smallest single payment (KES) — mirrors MIN_CONTRIBUTION_KES on the server. */
-const MIN_PART_PAYMENT = 10;
+const MIN_PART_PAYMENT = 1;
 
 interface ContributionView {
   id?: string;
@@ -41,6 +46,8 @@ interface ContributionView {
 
 export interface MpesaPromptCheckoutPanelProps {
   mode: 'return' | 'payment' | 'pos';
+  businessId?: string;
+  allowWalletCheckout?: boolean;
   businessSlug: string;
   booking: {
     id: string;
@@ -49,6 +56,9 @@ export interface MpesaPromptCheckoutPanelProps {
     customerPhone: string;
     bookingStatus?: string;
     paymentStatus?: string;
+    paymentMethod?: string | null;
+    secondaryPaymentMethod?: string | null;
+    latestReceiptNumber?: string | null;
     mpesaCheckoutRequestId?: string | null;
     mpesaPendingCheckoutId?: string | null;
     mpesaPaymentStatus?: string | null;
@@ -75,7 +85,13 @@ export interface MpesaPromptCheckoutPanelProps {
     error?: string;
   }>;
   onCompleteWithLoyaltyOnly?: () => Promise<void>;
-  onPaymentConfirmed: (info: { mpesaReceiptNumber?: string | null; amountPaid?: number }) => void;
+  onPaymentConfirmed: (info: {
+    mpesaReceiptNumber?: string | null;
+    receiptNumber?: string | null;
+    paymentMethod?: 'mpesa' | 'cash' | 'wallet' | 'mixed' | 'loyalty_points';
+    newWalletBalanceKes?: number;
+    amountPaid?: number;
+  }) => void;
   onCancel?: () => void;
   onContinueWithoutReceipt?: () => void;
   isSubmittingExternal?: boolean;
@@ -152,6 +168,8 @@ function getFailureGuidance(
 
 export default function MpesaPromptCheckoutPanel({
   mode,
+  businessId,
+  allowWalletCheckout = false,
   businessSlug,
   booking,
   totalFare,
@@ -192,13 +210,46 @@ export default function MpesaPromptCheckoutPanel({
     return 'idle';
   });
 
+  const initialPaidMethod: 'mpesa' | 'cash' | 'wallet' | null =
+    booking.paymentStatus === 'PAID' || booking.mpesaPaymentStatus === 'completed'
+      ? booking.paymentMethod === 'wallet' ||
+        booking.secondaryPaymentMethod === 'wallet' ||
+        (typeof (booking.latestReceiptNumber || booking.paymentReference) === 'string' &&
+          String(booking.latestReceiptNumber || booking.paymentReference).toUpperCase().startsWith('WLT-'))
+        ? 'wallet'
+        : booking.paymentMethod === 'cash'
+        ? 'cash'
+        : 'mpesa'
+      : null;
+
+  const [confirmedMethod, setConfirmedMethod] = useState<'mpesa' | 'cash' | 'wallet' | null>(
+    initialPaidMethod
+  );
+  const [walletNewBalanceKes, setWalletNewBalanceKes] = useState<number | null>(null);
+
   const [checkoutRequestId, setCheckoutRequestId] = useState<string | null>(initialCheckoutId);
-  const [receiptNumber, setReceiptNumber] = useState<string | null>(() =>
-    sanitizeMpesaReceipt(
+  const [splitAllReceipts, setSplitAllReceipts] = useState<Array<{
+    label: string;
+    method: string;
+    amount: number;
+    receiptNumber?: string | null;
+    mpesaReceiptNumber?: string | null;
+  }>>([]);
+  const [officialReceiptNumber, setOfficialReceiptNumber] = useState<string | null>(() =>
+    typeof booking.latestReceiptNumber === 'string' && booking.latestReceiptNumber.trim()
+      ? booking.latestReceiptNumber.trim()
+      : null
+  );
+  const [receiptNumber, setReceiptNumber] = useState<string | null>(() => {
+    if (initialPaidMethod === 'wallet' || initialPaidMethod === 'cash') {
+      const ref = booking.latestReceiptNumber || booking.paymentReference || booking.transactionCode;
+      return typeof ref === 'string' && ref.trim() ? ref.trim() : null;
+    }
+    return sanitizeMpesaReceipt(
       booking.mpesaReceiptNumber || booking.transactionCode || booking.paymentReference,
       booking.bookingCode
-    )
-  );
+    );
+  });
   const [manualReceiptInput, setManualReceiptInput] = useState<string>('');
   const [manualReceiptSaving, setManualReceiptSaving] = useState<boolean>(false);
   const [manualReceiptError, setManualReceiptError] = useState<string | null>(null);
@@ -219,8 +270,44 @@ export default function MpesaPromptCheckoutPanel({
   const [localContribs, setLocalContribs] = useState<ContributionView[]>([]);
   const [lastContribution, setLastContribution] = useState<ContributionView | null>(null);
   const [cashOpen, setCashOpen] = useState<boolean>(false);
+  const [walletOpen, setWalletOpen] = useState<boolean>(false);
+  const [multiMethodOpen, setMultiMethodOpen] = useState<boolean>(false);
+  const [splitPrefillWalletKes, setSplitPrefillWalletKes] = useState<number>(0);
+  const [walletElig, setWalletElig] = useState<WalletEligibilityPayload | null>(null);
   const [cashAmount, setCashAmount] = useState<string>('');
   const [cashSubmitting, setCashSubmitting] = useState<boolean>(false);
+
+  const canShowWalletTab = Boolean(allowWalletCheckout && mode !== 'pos');
+
+  // Silent pre-flight eligibility check for Digital Wallet badge hints
+  useEffect(() => {
+    if (!allowWalletCheckout || mode === 'pos' || !booking.id) {
+      const t = setTimeout(() => setWalletElig(null), 0);
+      return () => clearTimeout(t);
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        await (auth as { authStateReady?: () => Promise<void> }).authStateReady?.();
+        const token = (await getFastIdToken()) || (await auth.currentUser?.getIdToken()) || '';
+        const headers: Record<string, string> = {};
+        if (token) headers['Authorization'] = `Bearer ${token}`;
+        if (businessId) headers['x-business-id'] = businessId;
+        const res = await fetch(
+          `/api/wallet/checkout-eligibility?bookingId=${encodeURIComponent(booking.id)}&previewFareKes=${encodeURIComponent(String(totalFare))}`,
+          { headers, cache: 'no-store' }
+        );
+        if (!res.ok || cancelled) return;
+        const json = (await res.json()) as WalletEligibilityPayload;
+        if (!cancelled) setWalletElig(json);
+      } catch {
+        // ignore silently
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [allowWalletCheckout, mode, booking.id, businessId, totalFare]);
 
   const confirmedCallbackFiredRef = useRef<boolean>(false);
   const phoneInputRef = useRef<HTMLInputElement>(null);
@@ -232,7 +319,8 @@ export default function MpesaPromptCheckoutPanel({
   useEffect(() => {
     const nextPhone = booking.mpesaPromptPhone || booking.customerPhone || '';
     if (nextPhone && stkState === 'idle' && !isEditingPhone) {
-      setPhoneInput(nextPhone);
+      const t = setTimeout(() => setPhoneInput(nextPhone), 0);
+      return () => clearTimeout(t);
     }
   }, [booking.id, booking.customerPhone, booking.mpesaPromptPhone, stkState, isEditingPhone]);
 
@@ -285,34 +373,73 @@ export default function MpesaPromptCheckoutPanel({
 
   // React to real-time Firestore updates on the parent booking prop
   useEffect(() => {
-    if (booking.paymentStatus === 'PAID' || booking.mpesaPaymentStatus === 'completed') {
-      const resolvedRef = sanitizeMpesaReceipt(
-        booking.mpesaReceiptNumber ||
-          booking.transactionCode ||
-          booking.paymentReference ||
-          receiptNumber,
-        booking.bookingCode
-      );
-      setStkState('paid');
-      if (resolvedRef) setReceiptNumber(resolvedRef);
-      if (!confirmedCallbackFiredRef.current) {
-        confirmedCallbackFiredRef.current = true;
-        onPaymentConfirmed({
-          mpesaReceiptNumber: resolvedRef,
-          amountPaid: booking.amountPaid ?? amountDue,
-        });
-      }
-    } else {
-      const nextCid = booking.mpesaPendingCheckoutId || booking.mpesaCheckoutRequestId;
-      if (nextCid && !checkoutRequestId && !handledCheckoutIdsRef.current.has(nextCid)) {
-        setCheckoutRequestId(nextCid);
-        if ((booking.mpesaPaymentStatus === 'pending' || booking.mpesaPendingCheckoutId) && stkState === 'idle') {
-          setStkState('waiting');
+    const t = setTimeout(() => {
+      if (booking.paymentStatus === 'PAID' || booking.mpesaPaymentStatus === 'completed') {
+        const isWalletPaid =
+          booking.paymentMethod === 'wallet' ||
+          booking.secondaryPaymentMethod === 'wallet' ||
+          confirmedMethod === 'wallet' ||
+          (typeof (booking.latestReceiptNumber || booking.paymentReference) === 'string' &&
+            String(booking.latestReceiptNumber || booking.paymentReference).toUpperCase().startsWith('WLT-'));
+        const isCashPaid = !isWalletPaid && (booking.paymentMethod === 'cash' || confirmedMethod === 'cash');
+
+        if (isWalletPaid || isCashPaid) {
+          const nextMethod: 'wallet' | 'cash' = isWalletPaid ? 'wallet' : 'cash';
+          const rawRef =
+            booking.latestReceiptNumber ||
+            booking.paymentReference ||
+            booking.transactionCode ||
+            receiptNumber;
+          const nonMpesaRef = typeof rawRef === 'string' && rawRef.trim() ? rawRef.trim() : null;
+          setConfirmedMethod(nextMethod);
+          setStkState('paid');
+          if (nonMpesaRef) setReceiptNumber(nonMpesaRef);
+          if (!confirmedCallbackFiredRef.current) {
+            confirmedCallbackFiredRef.current = true;
+            onPaymentConfirmed({
+              paymentMethod: nextMethod,
+              receiptNumber: nonMpesaRef,
+              amountPaid: booking.amountPaid ?? amountDue,
+            });
+          }
+          return;
+        }
+
+        const resolvedRef = sanitizeMpesaReceipt(
+          booking.mpesaReceiptNumber ||
+            booking.transactionCode ||
+            booking.paymentReference ||
+            receiptNumber,
+          booking.bookingCode
+        );
+        setConfirmedMethod('mpesa');
+        setStkState('paid');
+        if (resolvedRef) setReceiptNumber(resolvedRef);
+        if (!confirmedCallbackFiredRef.current) {
+          confirmedCallbackFiredRef.current = true;
+          onPaymentConfirmed({
+            paymentMethod: 'mpesa',
+            mpesaReceiptNumber: resolvedRef,
+            receiptNumber: resolvedRef,
+            amountPaid: booking.amountPaid ?? amountDue,
+          });
+        }
+      } else {
+        const nextCid = booking.mpesaPendingCheckoutId || booking.mpesaCheckoutRequestId;
+        if (nextCid && !checkoutRequestId && !handledCheckoutIdsRef.current.has(nextCid)) {
+          setCheckoutRequestId(nextCid);
+          if ((booking.mpesaPaymentStatus === 'pending' || booking.mpesaPendingCheckoutId) && stkState === 'idle') {
+            setStkState('waiting');
+          }
         }
       }
-    }
+    }, 0);
+    return () => clearTimeout(t);
   }, [
     booking.paymentStatus,
+    booking.paymentMethod,
+    booking.secondaryPaymentMethod,
+    booking.latestReceiptNumber,
     booking.mpesaPaymentStatus,
     booking.mpesaReceiptNumber,
     booking.transactionCode,
@@ -336,11 +463,22 @@ export default function MpesaPromptCheckoutPanel({
         if (cancelled || !data) return;
         if (data.bookingPaymentStatus === 'PAID') {
           const resolvedRef = sanitizeMpesaReceipt(data.mpesaReceiptNumber, booking.bookingCode);
+          const serverOfficial =
+            typeof data.officialReceiptNumber === 'string' && data.officialReceiptNumber.trim()
+              ? data.officialReceiptNumber.trim()
+              : null;
+          if (serverOfficial) setOfficialReceiptNumber(serverOfficial);
           if (resolvedRef) setReceiptNumber(resolvedRef);
+          setConfirmedMethod('mpesa');
           setStkState('paid');
           if (!confirmedCallbackFiredRef.current) {
             confirmedCallbackFiredRef.current = true;
-            onPaymentConfirmed({ mpesaReceiptNumber: resolvedRef, amountPaid: amountDue });
+            onPaymentConfirmed({
+              paymentMethod: 'mpesa',
+              mpesaReceiptNumber: resolvedRef,
+              receiptNumber: resolvedRef || serverOfficial || null,
+              amountPaid: amountDue,
+            });
           }
         } else if (data.pendingCheckoutId) {
           setCheckoutRequestId(data.pendingCheckoutId);
@@ -354,25 +492,42 @@ export default function MpesaPromptCheckoutPanel({
     };
   }, [mode, booking.id, businessSlug]);
 
-  // Background poll when paid but waiting for Safaricom callback receipt code (~60s window)
+  // Background poll when paid via M-Pesa but waiting for Safaricom callback receipt code (~60s window)
   useEffect(() => {
     const validRef = sanitizeMpesaReceipt(receiptNumber, booking.bookingCode);
-    if (stkState !== 'paid' || validRef || !checkoutRequestId || !businessSlug) return;
+    if (
+      stkState !== 'paid' ||
+      confirmedMethod === 'wallet' ||
+      confirmedMethod === 'cash' ||
+      validRef ||
+      !checkoutRequestId ||
+      !businessSlug
+    ) {
+      return;
+    }
     let cancelled = false;
     let attempts = 0;
     const interval = setInterval(async () => {
-      if (cancelled || attempts >= 15) {
+      if (cancelled || attempts >= 24) {
         clearInterval(interval);
         return;
       }
       attempts += 1;
       try {
+        const useForce = attempts === 1 || attempts % 4 === 1;
         const res = await fetch(
-          `/api/portal/${encodeURIComponent(businessSlug)}/payments/mpesa/${encodeURIComponent(checkoutRequestId)}`,
+          `/api/portal/${encodeURIComponent(businessSlug)}/payments/mpesa/${encodeURIComponent(checkoutRequestId)}${useForce ? '?force=1' : ''}`,
           { cache: 'no-store' }
         );
         if (!res.ok) return;
         const data = await res.json();
+        const serverOfficial =
+          typeof data?.officialReceiptNumber === 'string' && data.officialReceiptNumber.trim()
+            ? data.officialReceiptNumber.trim()
+            : null;
+        if (!cancelled && serverOfficial) {
+          setOfficialReceiptNumber(serverOfficial);
+        }
         const freshRef = sanitizeMpesaReceipt(
           data?.receipt || data?.receiptNumber || data?.mpesaReceiptNumber,
           booking.bookingCode
@@ -380,20 +535,22 @@ export default function MpesaPromptCheckoutPanel({
         if (!cancelled && freshRef) {
           setReceiptNumber(freshRef);
           onPaymentConfirmedRef.current({
+            paymentMethod: 'mpesa',
             mpesaReceiptNumber: freshRef,
-            amountPaid: booking.amountPaid ?? amountDue,
+            receiptNumber: freshRef,
+            amountPaid: typeof data?.amountPaidTotal === 'number' ? data.amountPaidTotal : booking.amountPaid ?? amountDue,
           });
           clearInterval(interval);
         }
       } catch {
         // silent
       }
-    }, 4000);
+    }, 2500);
     return () => {
       cancelled = true;
       clearInterval(interval);
     };
-  }, [stkState, receiptNumber, checkoutRequestId, businessSlug, booking.bookingCode, booking.amountPaid, amountDue]);
+  }, [stkState, confirmedMethod, receiptNumber, checkoutRequestId, businessSlug, booking.bookingCode, booking.amountPaid, amountDue]);
 
   const handleSaveManualReceipt = async () => {
     if (!checkoutRequestId || !businessSlug) return;
@@ -442,12 +599,13 @@ export default function MpesaPromptCheckoutPanel({
   // Online / Offline detection
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    setIsOnline(navigator.onLine);
+    const initTimer = setTimeout(() => setIsOnline(navigator.onLine), 0);
     const handleOnline = () => setIsOnline(true);
     const handleOffline = () => setIsOnline(false);
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
     return () => {
+      clearTimeout(initTimer);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
@@ -456,8 +614,8 @@ export default function MpesaPromptCheckoutPanel({
   // Elapsed timer while waiting for PIN
   useEffect(() => {
     if (stkState !== 'waiting') {
-      setElapsedSeconds(0);
-      return;
+      const resetTimer = setTimeout(() => setElapsedSeconds(0), 0);
+      return () => clearTimeout(resetTimer);
     }
     const timer = setInterval(() => {
       setElapsedSeconds((prev) => prev + 1);
@@ -486,9 +644,11 @@ export default function MpesaPromptCheckoutPanel({
           normalizedStatus === 'COMPLETED' ||
           data.paymentStatus === 'PAID'
         ) {
-          // Never apply the same checkout twice (stale props / overlapping polls).
-          if (handledCheckoutIdsRef.current.has(checkoutRequestId)) return;
-          handledCheckoutIdsRef.current.add(checkoutRequestId);
+          const serverOfficial =
+            typeof data.officialReceiptNumber === 'string' && data.officialReceiptNumber.trim()
+              ? data.officialReceiptNumber.trim()
+              : null;
+          if (serverOfficial) setOfficialReceiptNumber(serverOfficial);
 
           const resolvedRef = sanitizeMpesaReceipt(
             data.receiptNumber ||
@@ -497,6 +657,21 @@ export default function MpesaPromptCheckoutPanel({
               booking.mpesaReceiptNumber,
             booking.bookingCode
           );
+
+          // Already handled earlier (e.g. settled via query first): still allow late/manual Safaricom receipt update
+          if (handledCheckoutIdsRef.current.has(checkoutRequestId)) {
+            if (resolvedRef && !sanitizeMpesaReceipt(receiptNumber, booking.bookingCode)) {
+              setReceiptNumber(resolvedRef);
+              onPaymentConfirmedRef.current({
+                paymentMethod: 'mpesa',
+                mpesaReceiptNumber: resolvedRef,
+                receiptNumber: resolvedRef,
+                amountPaid: typeof data.amountPaidTotal === 'number' ? data.amountPaidTotal : Number(data.amount) || amountDue,
+              });
+            }
+            return;
+          }
+          handledCheckoutIdsRef.current.add(checkoutRequestId);
           const receivedAmount = Number(data.amount) || chargeAmount;
 
           // A PART-payment succeeded but the balance is not cleared yet: record it, stay open.
@@ -523,6 +698,7 @@ export default function MpesaPromptCheckoutPanel({
             return;
           }
 
+          setConfirmedMethod('mpesa');
           setStkState('paid');
           setReceiptNumber(resolvedRef);
           setStatusMessage(null);
@@ -530,7 +706,9 @@ export default function MpesaPromptCheckoutPanel({
           if (!confirmedCallbackFiredRef.current) {
             confirmedCallbackFiredRef.current = true;
             onPaymentConfirmed({
+              paymentMethod: 'mpesa',
               mpesaReceiptNumber: resolvedRef,
+              receiptNumber: resolvedRef || serverOfficial || null,
               amountPaid: typeof data.amountPaidTotal === 'number' ? data.amountPaidTotal : receivedAmount || amountDue,
             });
           }
@@ -570,6 +748,7 @@ export default function MpesaPromptCheckoutPanel({
       paidSoFar,
       payerMode,
       payerName,
+      receiptNumber,
       onPaymentConfirmed,
     ]
   );
@@ -577,11 +756,16 @@ export default function MpesaPromptCheckoutPanel({
   // Automatic polling while waiting
   useEffect(() => {
     if (stkState !== 'waiting' || !checkoutRequestId || !isOnline) return;
-    pollTransactionStatus(false);
+    const initPoll = setTimeout(() => {
+      void pollTransactionStatus(false);
+    }, 0);
     const interval = setInterval(() => {
-      pollTransactionStatus(false);
+      void pollTransactionStatus(false);
     }, 3000);
-    return () => clearInterval(interval);
+    return () => {
+      clearTimeout(initPoll);
+      clearInterval(interval);
+    };
   }, [stkState, checkoutRequestId, isOnline, pollTransactionStatus]);
 
   // Send M-Pesa STK Push Prompt
@@ -675,9 +859,13 @@ export default function MpesaPromptCheckoutPanel({
 
       // Parse defensively: an empty / non-JSON body (e.g. 405, proxy error) must not crash the panel
       const rawText = await res.text();
-      let data: any = {};
+      let data: {
+        success?: boolean;
+        checkoutRequestId?: string;
+        error?: string;
+      } = {};
       try {
-        data = rawText ? JSON.parse(rawText) : {};
+        data = rawText ? (JSON.parse(rawText) as typeof data) : {};
       } catch {
         data = {};
       }
@@ -698,12 +886,14 @@ export default function MpesaPromptCheckoutPanel({
         return;
       }
 
-      setCheckoutRequestId(data.checkoutRequestId);
+      setCheckoutRequestId(data.checkoutRequestId ?? null);
       setStkState('waiting');
       setIsEditingPhone(false);
-    } catch (err: any) {
+    } catch (err: unknown) {
       setStkState('failed');
-      setStatusMessage(err?.message || 'Network error while sending M-Pesa prompt.');
+      setStatusMessage(
+        err instanceof Error ? err.message : 'Network error while sending M-Pesa prompt.'
+      );
     }
   };
 
@@ -767,9 +957,15 @@ export default function MpesaPromptCheckoutPanel({
       });
 
       const raw = await res.text();
-      let data: any = {};
+      let data: {
+        success?: boolean;
+        reference?: string;
+        amount?: number;
+        fullyPaid?: boolean;
+        error?: string;
+      } = {};
       try {
-        data = raw ? JSON.parse(raw) : {};
+        data = raw ? (JSON.parse(raw) as typeof data) : {};
       } catch {
         data = {};
       }
@@ -781,35 +977,41 @@ export default function MpesaPromptCheckoutPanel({
       }
 
       cashKeyRef.current = '';
+      const reference = typeof data.reference === 'string' ? data.reference : '';
+      const paidAmount = typeof data.amount === 'number' ? data.amount : Number(data.amount ?? 0);
       const entry: ContributionView = {
-        id: data.reference,
+        id: reference,
         method: 'cash',
-        amount: data.amount,
+        amount: paidAmount,
         payerName: payerMode === 'other' ? payerName.trim() || 'Friend' : booking.customerName,
         isThirdParty: payerMode === 'other',
-        reference: data.reference,
+        reference,
       };
 
       if (data.fullyPaid) {
+        setConfirmedMethod('cash');
         setStkState('paid');
-        setReceiptNumber(data.reference);
+        setReceiptNumber(reference);
         if (!confirmedCallbackFiredRef.current) {
           confirmedCallbackFiredRef.current = true;
           onPaymentConfirmed({
-            mpesaReceiptNumber: data.reference,
-            amountPaid: (booking.amountPaid ?? 0) + data.amount,
+            paymentMethod: 'cash',
+            receiptNumber: reference,
+            amountPaid: (booking.amountPaid ?? 0) + paidAmount,
           });
         }
       } else {
-        setPaidLocal((prev) => prev + data.amount);
+        setPaidLocal((prev) => prev + paidAmount);
         setLocalContribs((prev) => [...prev, entry]);
         setLastContribution(entry);
         setAmountMode('full');
         setCustomAmount('');
         setStatusMessage(null);
       }
-    } catch (err: any) {
-      setStatusMessage(err?.message || 'Error recording cash payment.');
+    } catch (err: unknown) {
+      setStatusMessage(
+        err instanceof Error ? err.message : 'Error recording cash payment.'
+      );
     } finally {
       setCashSubmitting(false);
     }
@@ -819,7 +1021,160 @@ export default function MpesaPromptCheckoutPanel({
 
   // ─── 1. CONFIRMED PAYMENT ANIMATION STATE ──────────────────────────────
   if (stkState === 'paid') {
+    if (confirmedMethod === 'wallet') {
+      const walletRef =
+        (typeof receiptNumber === 'string' && receiptNumber.trim()) ||
+        (typeof booking.latestReceiptNumber === 'string' && booking.latestReceiptNumber.trim()) ||
+        (typeof booking.paymentReference === 'string' && booking.paymentReference.trim()) ||
+        (typeof booking.transactionCode === 'string' && booking.transactionCode.trim()) ||
+        null;
+
+      return (
+        <div className="mpesa-success-pop rounded-2xl border border-violet-200 bg-violet-50/70 p-5 text-center space-y-3">
+          <div className="relative w-14 h-14 mx-auto flex items-center justify-center">
+            <div className="mpesa-ring-ripple absolute inset-0 rounded-full border-2 border-violet-500" />
+            <svg width="56" height="56" viewBox="0 0 56 56" fill="none">
+              <circle
+                className="mpesa-check-circle"
+                cx="28"
+                cy="28"
+                r="25"
+                stroke="#6D28D9"
+                strokeWidth="3"
+                fill="#f5f3ff"
+              />
+              <path
+                className="mpesa-check-mark"
+                d="M18 28.5L24.5 35L38 21.5"
+                stroke="#6D28D9"
+                strokeWidth="3.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </div>
+
+          <div>
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-violet-100 text-violet-800 border border-violet-200 text-[10px] font-bold uppercase tracking-wider mb-1.5">
+              <Wallet className="w-3 h-3" />
+              <span>Digital Wallet Settlement</span>
+            </div>
+            <h4 className="text-base font-bold text-stone-900">Digital Wallet Payment Confirmed</h4>
+            <p className="text-xs text-stone-600 mt-0.5">
+              KES {(booking.amountPaid ?? amountDue).toLocaleString()} settled from{' '}
+              {booking.customerName || 'Customer'}&rsquo;s wallet
+            </p>
+            {walletNewBalanceKes !== null && (
+              <p className="text-[11px] font-semibold text-violet-800 mt-1">
+                Remaining Wallet Balance: KES{' '}
+                {walletNewBalanceKes.toLocaleString('en-KE', { minimumFractionDigits: 2 })}
+              </p>
+            )}
+          </div>
+
+          {walletRef && (
+            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-white border border-violet-200 shadow-2xs">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-violet-600">
+                Wallet Receipt
+              </span>
+              <span className="text-xs font-mono font-bold text-violet-900 tracking-wider">
+                {walletRef}
+              </span>
+              <button
+                type="button"
+                onClick={() => handleCopyRef(walletRef)}
+                className="text-violet-400 hover:text-violet-700 cursor-pointer"
+                title="Copy Digital Wallet receipt reference"
+              >
+                {copiedRef ? <Check className="w-3.5 h-3.5 text-violet-600" /> : <Copy className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+          )}
+
+          <div className="w-full h-1 bg-violet-200/80 rounded-full overflow-hidden mt-2">
+            <div className="mpesa-progress-bar h-full bg-violet-600 rounded-full" />
+          </div>
+        </div>
+      );
+    }
+
+    if (confirmedMethod === 'cash') {
+      const cashRef =
+        (typeof receiptNumber === 'string' && receiptNumber.trim()) ||
+        (typeof booking.latestReceiptNumber === 'string' && booking.latestReceiptNumber.trim()) ||
+        (typeof booking.paymentReference === 'string' && booking.paymentReference.trim()) ||
+        null;
+
+      return (
+        <div className="mpesa-success-pop rounded-2xl border border-stone-300 bg-stone-50/90 p-5 text-center space-y-3">
+          <div className="relative w-14 h-14 mx-auto flex items-center justify-center">
+            <div className="mpesa-ring-ripple absolute inset-0 rounded-full border-2 border-stone-500" />
+            <svg width="56" height="56" viewBox="0 0 56 56" fill="none">
+              <circle
+                className="mpesa-check-circle"
+                cx="28"
+                cy="28"
+                r="25"
+                stroke="#44403C"
+                strokeWidth="3"
+                fill="#f5f5f4"
+              />
+              <path
+                className="mpesa-check-mark"
+                d="M18 28.5L24.5 35L38 21.5"
+                stroke="#44403C"
+                strokeWidth="3.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </div>
+
+          <div>
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-stone-200/80 text-stone-800 border border-stone-300 text-[10px] font-bold uppercase tracking-wider mb-1.5">
+              <Banknote className="w-3 h-3" />
+              <span>Cash Payment</span>
+            </div>
+            <h4 className="text-base font-bold text-stone-900">Cash Payment Confirmed</h4>
+            <p className="text-xs text-stone-600 mt-0.5">
+              KES {(booking.amountPaid ?? amountDue).toLocaleString()} received from{' '}
+              {booking.customerName || 'Customer'}
+            </p>
+          </div>
+
+          {cashRef && (
+            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-white border border-stone-300 shadow-2xs">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-stone-500">
+                Cash Receipt
+              </span>
+              <span className="text-xs font-mono font-bold text-stone-900 tracking-wider">
+                {cashRef}
+              </span>
+              <button
+                type="button"
+                onClick={() => handleCopyRef(cashRef)}
+                className="text-stone-400 hover:text-stone-700 cursor-pointer"
+                title="Copy Cash receipt number"
+              >
+                {copiedRef ? <Check className="w-3.5 h-3.5 text-stone-700" /> : <Copy className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+          )}
+
+          <div className="w-full h-1 bg-stone-200 rounded-full overflow-hidden mt-2">
+            <div className="mpesa-progress-bar h-full bg-stone-700 rounded-full" />
+          </div>
+        </div>
+      );
+    }
+
     const validRef = sanitizeMpesaReceipt(receiptNumber, booking.bookingCode);
+    const instantOfficialRef =
+      officialReceiptNumber ||
+      (typeof booking.latestReceiptNumber === 'string' && booking.latestReceiptNumber.trim()
+        ? booking.latestReceiptNumber.trim()
+        : null);
+    const showMultiReceipts = splitAllReceipts.length > 1;
     return (
       <div className="mpesa-success-pop rounded-2xl border border-emerald-200 bg-emerald-50/60 p-5 text-center space-y-3">
         <div className="relative w-14 h-14 mx-auto flex items-center justify-center">
@@ -846,35 +1201,94 @@ export default function MpesaPromptCheckoutPanel({
         </div>
 
         <div>
-          <h4 className="text-base font-bold text-stone-900">Payment Confirmed</h4>
+          <h4 className="text-base font-bold text-stone-900">
+            {showMultiReceipts ? 'Split Payment Confirmed' : 'Payment Confirmed'}
+          </h4>
           <p className="text-xs text-stone-600 mt-0.5">
             KES {(booking.amountPaid ?? amountDue).toLocaleString()} received from{' '}
             {booking.customerName || 'Customer'}
           </p>
         </div>
 
-        {validRef ? (
-          <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-white border border-emerald-200 shadow-2xs">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-stone-400">
-              M-Pesa Receipt
-            </span>
-            <span className="text-xs font-mono font-bold text-emerald-800 tracking-wider">
-              {validRef}
-            </span>
-            <button
-              type="button"
-              onClick={() => handleCopyRef(validRef)}
-              className="text-stone-400 hover:text-emerald-700 cursor-pointer"
-              title="Copy M-Pesa receipt code"
-            >
-              {copiedRef ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-            </button>
+        {showMultiReceipts ? (
+          <div className="space-y-1.5 text-left max-w-xs mx-auto">
+            {splitAllReceipts.map((leg, i) => (
+              <div key={`${leg.label}_${i}`} className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-white border border-stone-200 text-xs shadow-2xs">
+                <div className="min-w-0">
+                  <p className="font-semibold text-stone-800 truncate">{leg.label}</p>
+                  <p className="text-[10px] font-mono text-stone-500">KES {leg.amount.toLocaleString()}</p>
+                </div>
+                <div className="flex flex-col items-end gap-0.5 shrink-0">
+                  {leg.receiptNumber && (
+                    <span className="font-mono font-bold text-stone-800 text-[11px]">{leg.receiptNumber}</span>
+                  )}
+                  {leg.mpesaReceiptNumber && (
+                    <span className="font-mono font-bold text-emerald-800 text-[11px]">{leg.mpesaReceiptNumber}</span>
+                  )}
+                </div>
+              </div>
+            ))}
           </div>
         ) : (
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          {instantOfficialRef && (
+            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-white border border-stone-200 shadow-2xs">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-stone-400">
+                Receipt
+              </span>
+              <span className="text-xs font-mono font-bold text-stone-800 tracking-wider">
+                {instantOfficialRef}
+              </span>
+              <button
+                type="button"
+                onClick={() => handleCopyRef(instantOfficialRef)}
+                className="text-stone-400 hover:text-stone-700 cursor-pointer"
+                title="Copy official receipt number"
+              >
+                {copiedRef ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+          )}
+
+          {validRef && (
+            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-white border border-emerald-200 shadow-2xs">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-stone-400">
+                M-Pesa Receipt
+              </span>
+              <span className="text-xs font-mono font-bold text-emerald-800 tracking-wider">
+                {validRef}
+              </span>
+              <button
+                type="button"
+                onClick={() => handleCopyRef(validRef)}
+                className="text-stone-400 hover:text-emerald-700 cursor-pointer"
+                title="Copy M-Pesa receipt code"
+              >
+                {copiedRef ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+          )}
+        </div>
+        )}
+
+        {!validRef &&
+          (!showMultiReceipts || splitAllReceipts.some((l) => l.method === 'mpesa' && !l.mpesaReceiptNumber)) && (
           <div className="max-w-xs mx-auto rounded-xl bg-white/90 border border-amber-200 p-3 text-left space-y-2">
-            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-800">
-              <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0 text-amber-600" />
-              <span>Payment confirmed · Waiting for M-Pesa receipt…</span>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-800">
+                <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0 text-amber-600" />
+                <span>Syncing Safaricom M-Pesa code…</span>
+              </div>
+              {checkoutRequestId && (
+                <button
+                  type="button"
+                  disabled={isPollingNow}
+                  onClick={() => pollTransactionStatus(true)}
+                  className="text-[10px] font-bold text-emerald-700 hover:text-emerald-900 underline cursor-pointer disabled:opacity-50 shrink-0"
+                >
+                  {isPollingNow ? 'Checking…' : 'Check Now'}
+                </button>
+              )}
             </div>
             {checkoutRequestId && auth.currentUser && (
               <div className="space-y-1.5 pt-1.5 border-t border-amber-100">
@@ -1196,6 +1610,8 @@ export default function MpesaPromptCheckoutPanel({
                 <div className="pt-1 space-y-1">
                   <input
                     type="number"
+                    min={1}
+                    max={balanceDue}
                     placeholder={`Enter KES (1 - ${balanceDue})`}
                     value={customAmount}
                     onChange={(e) => setCustomAmount(e.target.value)}
@@ -1209,13 +1625,17 @@ export default function MpesaPromptCheckoutPanel({
             </div>
           )}
 
-          {/* Payment Method Tabs (M-Pesa STK Prompt vs Cash) */}
-          <div className="flex gap-2 pt-0.5">
+          {/* Payment Method Tabs (M-Pesa STK Prompt vs Cash vs Digital Wallet) */}
+          <div className="flex flex-wrap gap-2 pt-0.5">
             <button
               type="button"
-              onClick={() => setCashOpen(false)}
-              className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer border transition-all ${
-                !cashOpen
+              onClick={() => {
+                setCashOpen(false);
+                setWalletOpen(false);
+                setMultiMethodOpen(false);
+              }}
+              className={`flex-1 min-w-[110px] py-1.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer border transition-all ${
+                !cashOpen && !walletOpen && !multiMethodOpen
                   ? 'bg-emerald-700 text-white border-emerald-700 shadow-2xs'
                   : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'
               }`}
@@ -1225,9 +1645,13 @@ export default function MpesaPromptCheckoutPanel({
             </button>
             <button
               type="button"
-              onClick={() => setCashOpen(true)}
-              className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer border transition-all ${
-                cashOpen
+              onClick={() => {
+                setCashOpen(true);
+                setWalletOpen(false);
+                setMultiMethodOpen(false);
+              }}
+              className={`flex-1 min-w-[110px] py-1.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer border transition-all ${
+                cashOpen && !walletOpen && !multiMethodOpen
                   ? 'bg-[#17201D] text-white border-[#17201D] shadow-2xs'
                   : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'
               }`}
@@ -1235,10 +1659,152 @@ export default function MpesaPromptCheckoutPanel({
               <Banknote className="w-3.5 h-3.5" />
               <span>Cash Payment</span>
             </button>
+            {canShowWalletTab && (
+              <button
+                type="button"
+                onClick={() => {
+                  setWalletOpen(true);
+                  setCashOpen(false);
+                  setMultiMethodOpen(false);
+                }}
+                className={`flex-1 min-w-[120px] py-1.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer border transition-all ${
+                  walletOpen && !multiMethodOpen
+                    ? 'bg-violet-700 text-white border-violet-700 shadow-2xs'
+                    : 'bg-violet-50 border-violet-200 text-violet-900 hover:bg-violet-100/75'
+                }`}
+              >
+                <Wallet className="w-3.5 h-3.5" />
+                <span>Digital Wallet</span>
+                {walletElig?.hasWallet && typeof walletElig.availableBalanceKes === 'number' && (
+                  <span
+                    className={`text-[10px] font-mono px-1.5 py-0.2 rounded ${
+                      walletOpen && !multiMethodOpen
+                        ? 'bg-white/20 text-white'
+                        : walletElig.sufficientBalance
+                        ? 'bg-violet-100 text-violet-800'
+                        : 'bg-rose-100 text-rose-700'
+                    }`}
+                  >
+                    KES {walletElig.availableBalanceKes.toLocaleString()}
+                  </span>
+                )}
+              </button>
+            )}
+            {mode !== 'pos' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMultiMethodOpen(true);
+                  setWalletOpen(false);
+                  setCashOpen(false);
+                }}
+                className={`flex-1 min-w-[120px] py-1.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer border transition-all ${
+                  multiMethodOpen
+                    ? 'bg-[#087F5B] text-white border-[#087F5B] shadow-2xs'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-900 hover:bg-emerald-100/75'
+                }`}
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>Split / Combine</span>
+              </button>
+            )}
           </div>
 
-          {/* Cash Payment Section */}
-          {cashOpen ? (
+          {/* Multi-Method Split Checkout Section */}
+          {multiMethodOpen && mode !== 'pos' ? (
+            <SplitCheckoutPanel
+              mode={mode}
+              bookingId={booking.id}
+              businessId={businessId}
+              businessSlug={businessSlug}
+              booking={{
+                id: booking.id,
+                bookingCode: booking.bookingCode,
+                customerName: booking.customerName,
+                customerPhone: booking.customerPhone,
+                bookingStatus: booking.bookingStatus,
+                paymentStatus: booking.paymentStatus,
+                paidCashAmount: booking.amountPaid ? Math.max(0, Number(booking.amountPaid) - (Number(booking.loyaltyDiscountAmount) || 0)) : undefined,
+                loyaltyDiscountAmount: booking.loyaltyDiscountAmount,
+              }}
+              totalFare={totalFare}
+              isMpesaEnabled={true}
+              initialWalletKes={splitPrefillWalletKes}
+              availablePointsFallback={availablePoints}
+              onEnsureBikeReturned={onEnsureBikeReturned}
+              onCancel={() => {
+                setMultiMethodOpen(false);
+              }}
+              onSuccess={(info) => {
+                setConfirmedMethod(
+                  info.paymentMethod === 'wallet'
+                    ? 'wallet'
+                    : info.paymentMethod === 'cash'
+                    ? 'cash'
+                    : 'mpesa'
+                );
+                if (Array.isArray(info.allReceipts) && info.allReceipts.length > 0) {
+                  setSplitAllReceipts(info.allReceipts);
+                }
+                if (typeof info.newWalletBalanceKes === 'number') {
+                  setWalletNewBalanceKes(info.newWalletBalanceKes);
+                }
+                if (info.mpesaOfficialReceiptNumber || info.receiptNumber) {
+                  setOfficialReceiptNumber(info.mpesaOfficialReceiptNumber || info.receiptNumber || null);
+                }
+                if (info.mpesaReceiptNumber) {
+                  setReceiptNumber(info.mpesaReceiptNumber);
+                }
+                setStkState('paid');
+                if (!confirmedCallbackFiredRef.current || info.mpesaReceiptNumber) {
+                  confirmedCallbackFiredRef.current = true;
+                  onPaymentConfirmed({
+                    paymentMethod: info.paymentMethod,
+                    receiptNumber: info.receiptNumber || undefined,
+                    mpesaReceiptNumber: info.mpesaReceiptNumber || undefined,
+                    newWalletBalanceKes: info.newWalletBalanceKes ?? undefined,
+                    amountPaid: info.amountPaid,
+                  });
+                }
+              }}
+            />
+          ) : walletOpen ? (
+            <StaffWalletCheckoutCard
+              mode={mode}
+              bookingId={booking.id}
+              bookingStatus={booking.bookingStatus}
+              customerName={booking.customerName}
+              totalFare={totalFare}
+              businessId={businessId}
+              onEnsureBikeReturned={onEnsureBikeReturned}
+              onSelectAlternative={() => {
+                setWalletOpen(false);
+                setCashOpen(false);
+              }}
+              onSwitchToSplit={(prefillKes) => {
+                setSplitPrefillWalletKes(prefillKes);
+                setWalletOpen(false);
+                setCashOpen(false);
+                setMultiMethodOpen(true);
+              }}
+              onCancel={onCancel}
+              onSuccess={(info) => {
+                setConfirmedMethod('wallet');
+                setWalletNewBalanceKes(info.newWalletBalanceKes);
+                setReceiptNumber(info.receiptNumber);
+                setStkState('paid');
+                if (!confirmedCallbackFiredRef.current) {
+                  confirmedCallbackFiredRef.current = true;
+                  onPaymentConfirmed({
+                    paymentMethod: 'wallet',
+                    receiptNumber: info.receiptNumber,
+                    newWalletBalanceKes: info.newWalletBalanceKes,
+                    amountPaid: info.amountKes,
+                  });
+                }
+              }}
+            />
+          ) : cashOpen ? (
             <div className="p-3.5 rounded-xl bg-stone-50 border border-stone-200 space-y-3">
               <div className="flex justify-between items-center text-xs">
                 <span className="text-stone-600 font-semibold">Cash Amount to Collect:</span>

@@ -4,6 +4,7 @@ import { FieldValue } from 'firebase-admin/firestore';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
 import { generatePhoneLookupKeys, normalizeKenyanPhone, toCanonicalPhone } from '@/lib/phoneUtils';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
+import { buildCustomerSearchFields } from '@/lib/customers/searchPure';
 
 export async function POST(req: NextRequest) {
   try {
@@ -75,7 +76,19 @@ export async function POST(req: NextRequest) {
     if (cleanName) updatePayload.displayName = cleanName;
     if (cleanBusinessId) updatePayload.lastActiveBusinessId = cleanBusinessId;
 
-    // 2. Find customer records and historical bookings in parallel
+    if (cleanBusinessId) {
+      const bizSnap = await adminDb.collection('businesses').doc(cleanBusinessId).get();
+      if (!bizSnap.exists) {
+        return NextResponse.json({ error: 'Target organization not found' }, { status: 404 });
+      }
+      const { normalizeBusinessStatus } = await import('@/lib/governancePure');
+      const bizStatus = normalizeBusinessStatus(bizSnap.data()?.status);
+      if (bizStatus !== 'APPROVED') {
+        return NextResponse.json({ error: 'Target organization is not currently approved for portal linking' }, { status: 403 });
+      }
+    }
+
+    // 2. Find customer records and historical bookings in parallel (strictly tenant-scoped)
     const custQuery = cleanBusinessId
       ? adminDb
           .collection('customers')
@@ -86,16 +99,27 @@ export async function POST(req: NextRequest) {
           .collection('customers')
           .where('phone', 'in', searchKeys);
 
+    const bookingsQuery = cleanBusinessId
+      ? adminDb
+          .collection('bookings')
+          .where('businessId', '==', cleanBusinessId)
+          .where('customerPhone', 'in', searchKeys)
+          .limit(50)
+      : adminDb
+          .collection('bookings')
+          .where('customerPhone', 'in', searchKeys)
+          .limit(50);
+
     const [custSnap, bookingsSnap] = await Promise.all([
       custQuery.get(),
-      adminDb
-        .collection('bookings')
-        .where('customerPhone', 'in', searchKeys)
-        .limit(50)
-        .get(),
+      bookingsQuery.get(),
     ]);
 
     const linkedCustomerIds: string[] = [];
+    const linkedBusinessIds = new Set<string>();
+    if (cleanBusinessId) {
+      linkedBusinessIds.add(cleanBusinessId);
+    }
     const batch = adminDb.batch();
 
     if (!custSnap.empty) {
@@ -107,6 +131,9 @@ export async function POST(req: NextRequest) {
         }
 
         linkedCustomerIds.push(d.id);
+        if (cData.businessId) {
+          linkedBusinessIds.add(cData.businessId);
+        }
         const updateData: Record<string, any> = {
           userId: uid,
           email: email || null,
@@ -115,6 +142,15 @@ export async function POST(req: NextRequest) {
         };
         if (cleanName) updateData.name = cleanName;
         if (cleanRegNo) updateData.registrationNumber = cleanRegNo;
+        const sf = buildCustomerSearchFields({
+          ...cData,
+          ...updateData,
+          phone: cData.phone || cleanPhone,
+          canonicalPhone: canonicalPhone || cData.canonicalPhone,
+        });
+        updateData.nameLower = sf.nameLower;
+        updateData.searchTokens = sf.searchTokens;
+        updateData.searchSchemaVersion = sf.searchSchemaVersion;
         batch.update(d.ref, updateData);
 
         if (cData.businessId && canonicalPhone) {
@@ -149,6 +185,12 @@ export async function POST(req: NextRequest) {
         canonicalPhone: canonicalPhone || null,
         email: email || null,
         registrationNumber: cleanRegNo || null,
+        ...buildCustomerSearchFields({
+          name: cleanName || email?.split('@')[0] || 'Rider',
+          phone: cleanPhone,
+          canonicalPhone,
+          registrationNumber: cleanRegNo,
+        }),
         status: 'ACTIVE',
         totalRentals: 0,
         totalSpent: 0,
@@ -181,13 +223,16 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // 3. Link historical bookings (only those without a conflicting userId)
+    // 3. Link historical bookings (only those without a conflicting userId AND belonging to linked orgs)
     let linkedBookingsCount = 0;
     if (!bookingsSnap.empty) {
       bookingsSnap.docs.forEach((bDoc) => {
         const bData = bDoc.data();
         if (bData.userId && bData.userId !== uid) {
           return; // Skip bookings claimed by another user
+        }
+        if (bData.businessId && !linkedBusinessIds.has(bData.businessId)) {
+          return; // Skip cross-tenant bookings where this user is not linked to that organization
         }
 
         linkedBookingsCount++;

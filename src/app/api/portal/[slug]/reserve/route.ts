@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { checkBikeAvailabilityConflict } from '@/lib/conflictEngine';
+import { requireApprovedPortalBusiness } from '@/lib/mpesa/business';
 import { toCanonicalPhone } from '@/lib/phoneUtils';
 import { prepareCustomerResolutionInTx, commitCustomerResolutionInTx } from '@/lib/customerResolver';
 
@@ -30,21 +31,13 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
     const regNum = registrationNumber?.trim() || null;
     const isDailyRental = rentalType === 'daily';
 
-    // Resolve business
-    let bizDoc = await adminDb.collection('businesses').doc(slug).get();
-    if (!bizDoc.exists) {
-      const snap = await adminDb.collection('businesses').where('slug', '==', slug).limit(1).get();
-      if (!snap.empty) {
-        bizDoc = snap.docs[0];
-      }
+    // Resolve approved business with active public portal
+    const portalCheck = await requireApprovedPortalBusiness(slug, 'PORTAL_OPERATION');
+    if (portalCheck.errorResponse || !portalCheck.business) {
+      return portalCheck.errorResponse || NextResponse.json({ error: 'Public booking not enabled for this organization' }, { status: 403 });
     }
-
-    if (!bizDoc.exists) {
-      return NextResponse.json({ error: 'Organization not found' }, { status: 404 });
-    }
-
-    const bizData = bizDoc.data()!;
-    const businessId = bizDoc.id;
+    const businessId = portalCheck.business.id;
+    const bizData = portalCheck.business.raw;
 
     // Resolve unmasked phone from existing customer if a masked phone was submitted
     let resolvedPhone = cleanPhone;
@@ -63,12 +56,6 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       }
     }
     const finalPhone = resolvedPhone;
-
-    // Check portal enablement
-    const isPortalAllowed = Boolean(bizData.portalEnabled || bizData.settings?.portal?.enabled);
-    if (!isPortalAllowed || bizData.status === 'suspended') {
-      return NextResponse.json({ error: 'Public booking not enabled for this organization' }, { status: 403 });
-    }
 
     const holdWindowMinutes = bizData.settings?.portal?.holdWindowMinutes || 25;
     const codePrefix = bizData.codePrefix || (businessId === 'swift-pedals' ? 'SP' : 'CF');

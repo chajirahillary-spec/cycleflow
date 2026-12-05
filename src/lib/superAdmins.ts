@@ -13,13 +13,14 @@ export const DEFAULT_SUPER_ADMIN_EMAILS: string[] = [
 
 export function getSuperAdminEmails(): string[] {
   const envEmails = [
-    ...(process.env.NEXT_PUBLIC_SUPER_ADMIN_EMAILS?.split(',') || []),
     ...(process.env.SUPER_ADMIN_EMAILS?.split(',') || []),
   ]
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean);
 
-  return Array.from(new Set([...DEFAULT_SUPER_ADMIN_EMAILS, ...envEmails]));
+  // If explicit server-only SUPER_ADMIN_EMAILS is configured, prefer it; otherwise fall back safely.
+  const base = envEmails.length > 0 ? envEmails : DEFAULT_SUPER_ADMIN_EMAILS;
+  return Array.from(new Set(base));
 }
 
 export function isSuperAdminEmail(email?: string | null): boolean {

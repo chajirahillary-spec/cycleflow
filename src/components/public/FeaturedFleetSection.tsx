@@ -159,10 +159,26 @@ export default function FeaturedFleetSection({
             <div className="w-12 h-12 rounded-full bg-[#E2EFE7] text-[#174D3A] flex items-center justify-center mx-auto">
               <BikeIcon className="w-6 h-6" />
             </div>
-            <h3 className="font-headline-sm text-[#242821]">Campus Fleet Being Prepped</h3>
-            <p className="text-sm text-[#77796F] leading-relaxed">
-              Our cruisers are currently undergoing routine safety checks and maintenance before trail deployment. Explore our signature routes or check back shortly.
-            </p>
+            <VisualEditableText
+              pageKey="home"
+              path="featuredFleet.emptyHeading"
+              label="Empty Fleet Heading"
+              value={(activeConfig as any).emptyHeading || 'Campus Fleet Being Prepped'}
+              className="font-headline-sm text-[#242821] block"
+              as="h3"
+            />
+            <VisualEditableText
+              pageKey="home"
+              path="featuredFleet.emptyDescription"
+              label="Empty Fleet Description"
+              value={
+                (activeConfig as any).emptyDescription ||
+                'Our cruisers are currently undergoing routine safety checks and maintenance before trail deployment. Explore our signature routes or check back shortly.'
+              }
+              isMultiline
+              className="text-sm text-[#77796F] leading-relaxed block"
+              as="p"
+            />
             <div className="pt-2">
               <Link
                 href="/egerton/rides"
@@ -175,10 +191,16 @@ export default function FeaturedFleetSection({
           </div>
         )}
 
-        {/* Active Cards Grid */}
+        {/* Active Cards Grid or Carousel */}
         {!loading && bikes.length > 0 && (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 lg:gap-8">
-            {bikes.map((bike, idx) => {
+          <div
+            className={
+              activeConfig.layoutVariant === 'carousel'
+                ? 'flex gap-6 overflow-x-auto pb-4 snap-x'
+                : 'grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 lg:gap-8'
+            }
+          >
+            {bikes.slice(0, activeConfig.displayCount || bikes.length).map((bike, idx) => {
               const isAvailable = bike.availability === 'AVAILABLE';
               const isRented = bike.availability === 'RENTED';
               const isReserved = bike.availability === 'RESERVED';
@@ -191,7 +213,11 @@ export default function FeaturedFleetSection({
               return (
                 <div
                   key={bike.id}
-                  className="adventure-card p-6 flex flex-col justify-between group hover:border-[#F47A20]/40 transition-all duration-300"
+                  className={`adventure-card p-6 flex flex-col justify-between group hover:border-[#F47A20]/40 transition-all duration-300 ${
+                    activeConfig.layoutVariant === 'carousel'
+                      ? 'min-w-[290px] sm:min-w-[340px] snap-start shrink-0'
+                      : ''
+                  }`}
                 >
                   <div>
                     {/* Image Container with Badges */}

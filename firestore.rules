@@ -43,12 +43,7 @@ service cloud.firestore {
     }
 
     function isMemberOwnerOrManager(businessId) {
-      return exists(/databases/$(database)/documents/businessMembers/$(request.auth.uid + "_" + businessId)) &&
-        getMemberDoc(businessId).data.status == 'active' && (
-          getMemberDoc(businessId).data.role in ['owner', 'manager', 'supervisor'] ||
-          ('roles' in getMemberDoc(businessId).data &&
-           getMemberDoc(businessId).data.roles.hasAny(['owner', 'manager', 'supervisor']))
-        );
+      return isMemberOwner(businessId);
     }
 
     function isOwner(businessId) {
@@ -60,7 +55,7 @@ service cloud.firestore {
 
     function isOwnerOrManager(businessId) {
       return isAuthenticated() && (
-        isMemberOwnerOrManager(businessId) ||
+        isMemberOwner(businessId) ||
         isPlatformAdmin()
       );
     }
@@ -68,14 +63,11 @@ service cloud.firestore {
     function isWebsiteEditor(orgId) {
       return isAuthenticated() && (
         isPlatformAdmin() ||
-        isMemberOwnerOrManager(orgId) ||
-        isMemberOwnerOrManager('egerton') ||
-        isMemberOwnerOrManager('campus-cruisers') ||
-        isMemberOwnerOrManager('swift-pedals') ||
-        (request.resource != null &&
-         'editorBusinessId' in request.resource.data &&
-         request.resource.data.editorBusinessId is string &&
-         isMemberOwnerOrManager(request.resource.data.editorBusinessId))
+        isMemberOwner(orgId) ||
+        (orgId == 'egerton' && (
+          isMemberOwner('campus-cruisers') ||
+          isMemberOwner('swift-pedals')
+        ))
       );
     }
 
@@ -84,11 +76,17 @@ service cloud.firestore {
     match /users/{userId} {
       allow read: if isAuthenticated() && (request.auth.uid == userId || isPlatformAdmin());
       allow create: if isAuthenticated() && request.auth.uid == userId &&
-                    (!('isPlatformAdmin' in request.resource.data) || request.resource.data.isPlatformAdmin != true);
+                    !request.resource.data.keys().hasAny([
+                      'isPlatformAdmin', 'role', 'roles', 'permissions',
+                      'phone', 'canonicalPhone', 'phoneVerified', 'linkedCustomerIds', 'lastActiveBusinessId'
+                    ]);
       allow update: if isAuthenticated() && (
         isPlatformAdmin() ||
         (request.auth.uid == userId &&
-         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isPlatformAdmin', 'role', 'roles', 'permissions']))
+         !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+           'isPlatformAdmin', 'role', 'roles', 'permissions',
+           'phone', 'canonicalPhone', 'phoneVerified', 'linkedCustomerIds', 'lastActiveBusinessId'
+         ]))
       );
       allow delete: if isPlatformAdmin();
     }
@@ -104,8 +102,7 @@ service cloud.firestore {
       allow read: if hasMembership(businessId) ||
                      resource.data.portalEnabled == true ||
                      resource.data.settings.portal.enabled == true;
-      allow create: if isAuthenticated() &&
-                       request.resource.data.get('mpesaEnabled', false) == false; // New organization onboarding
+      allow create: if false; // Strict server-only creation via POST /api/businesses (forces PENDING_APPROVAL lifecycle)
       allow update: if isPlatformAdmin() || (
                       isOwner(businessId) &&
                       !request.resource.data.diff(resource.data).affectedKeys().hasAny([
@@ -113,48 +110,59 @@ service cloud.firestore {
                         'subscriptionPlan',
                         'portalEnabled',
                         'cmsApproved',
-                        'mpesaEnabled'
+                        'mpesaEnabled',
+                        'walletEnabled',
+                        'walletEntitlement',
+                        'groupCheckoutEnabled',
+                        'approvedAt',
+                        'approvedByUid',
+                        'rejectedAt',
+                        'suspendedAt',
+                        'deactivatedAt',
+                        'settings'
                       ])
                     );
       allow delete: if isPlatformAdmin();
 
       match /inventory/{itemId} {
-        allow read, write: if hasMembership(businessId);
+        allow read: if hasMembership(businessId);
+        allow write: if false; // Managed strictly via Server Admin SDK (/api/inventory & /api/maintenance)
       }
       match /repair_services/{serviceId} {
-        allow read, write: if hasMembership(businessId);
+        allow read: if hasMembership(businessId);
+        allow write: if false; // Managed strictly via Server Admin SDK (/api/pos/services)
       }
       match /pos_sales/{saleId} {
         allow read: if hasMembership(businessId);
         allow write: if false; // Server Admin SDK only (/api/pos/sales and M-Pesa callbacks)
       }
       match /expenses/{expenseId} {
-        allow read, create: if hasMembership(businessId);
-        allow update, delete: if isOwnerOrManager(businessId);
+        allow read: if hasMembership(businessId);
+        allow write: if false; // Managed strictly via Server Admin SDK (/api/expenses)
       }
       match /stock_in_log/{logId} {
-        allow read, create: if hasMembership(businessId);
-        allow update, delete: if isOwnerOrManager(businessId);
+        allow read: if hasMembership(businessId);
+        allow write: if false; // Managed strictly via Server Admin SDK (/api/inventory)
       }
       match /gaming_sessions/{sessionId} {
-        allow read, create: if hasMembership(businessId);
-        allow update, delete: if isOwnerOrManager(businessId);
+        allow read: if hasMembership(businessId);
+        allow write: if false;
       }
       match /stations/{stationId} {
         allow read: if true; // Public station coordinates for booking portal
-        allow write: if isOwnerOrManager(businessId);
+        allow write: if false; // Managed via Server Admin SDK
       }
       match /loyaltyRules/{ruleId} {
         allow read: if true; // Public earn rules for booking portal and customers
-        allow write: if isOwnerOrManager(businessId);
+        allow write: if false; // Managed via Server Admin SDK (/api/loyalty/rules)
       }
       match /loyaltyRewards/{rewardId} {
         allow read: if true; // Public reward catalog for booking portal and customers
-        allow write: if isOwnerOrManager(businessId);
+        allow write: if false; // Managed via Server Admin SDK (/api/loyalty/rules)
       }
       match /loyaltyPenalties/{penaltyId} {
         allow read: if hasMembership(businessId);
-        allow write: if isOwnerOrManager(businessId);
+        allow write: if false; // Managed via Server Admin SDK (/api/loyalty/rules)
       }
       match /phoneIndex/{canonicalPhone} {
         allow read: if hasMembership(businessId);
@@ -165,11 +173,85 @@ service cloud.firestore {
         allow write: if false; // Counters, receiptCounters_YYYYMM, pricing configs managed via server Admin SDK
       }
 
+      // Digital Wallet Subsystem & Governance History (strictly Server Admin SDK read/write; customer own-doc read limited by verified userId)
+      match /walletSettings/{docId} {
+        allow read: if isPlatformAdmin();
+        allow write: if false;
+      }
+      match /wallets/{walletId} {
+        allow read: if isPlatformAdmin() ||
+                       (isAuthenticated() && resource.data.userId == request.auth.uid);
+        allow write: if false;
+      }
+      match /walletDeposits/{depositId} {
+        allow read: if isPlatformAdmin() ||
+                       (isAuthenticated() && resource.data.userId == request.auth.uid);
+        allow write: if false;
+      }
+      match /walletPayments/{paymentId} {
+        allow read: if isPlatformAdmin() ||
+                       (isAuthenticated() && resource.data.userId == request.auth.uid);
+        allow write: if false;
+      }
+      match /walletLedger/{entryId} {
+        allow read: if isPlatformAdmin() ||
+                       (isAuthenticated() && resource.data.userId == request.auth.uid);
+        allow write: if false; // Immutable financial ledger
+      }
+      match /financialJournals/{journalId} {
+        allow read: if isPlatformAdmin();
+        allow write: if false; // Immutable double-entry accounting journals
+      }
+      match /walletAdjustments/{adjustmentId} {
+        allow read: if isPlatformAdmin();
+        allow write: if false;
+      }
+      match /walletReconciliations/{runId} {
+        allow read: if isPlatformAdmin();
+        allow write: if false;
+      }
+      match /walletExceptions/{exceptionId} {
+        allow read: if isPlatformAdmin();
+        allow write: if false;
+      }
+      match /walletTermsAcceptances/{acceptanceId} {
+        allow read: if isPlatformAdmin() ||
+                       (isAuthenticated() && resource.data.userId == request.auth.uid);
+        allow write: if false; // Versioned acceptance written strictly via /api/portal/[slug]/wallet/terms
+      }
+      match /walletTermsVersions/{versionId} {
+        allow read: if hasMembership(businessId) || isPlatformAdmin();
+        allow write: if false; // Versioned Wallet Terms edited/published strictly via /api/wallet/terms
+      }
+      match /governanceHistory/{entryId} {
+        allow read: if hasMembership(businessId) || isPlatformAdmin();
+        allow write: if false; // Immutable Super-Admin governance audit trail
+      }
+
       // Business Subcollections fallback (CMS/legacy operational subcollections excluding financial/counter locks)
       match /{subCollection}/{docId} {
         allow read: if hasMembership(businessId);
         allow write: if isOwner(businessId) &&
-                      !(subCollection in ['pos_sales', 'settings', 'phoneIndex']);
+                      !(subCollection in [
+                        'pos_sales',
+                        'settings',
+                        'phoneIndex',
+                        'walletSettings',
+                        'wallets',
+                        'walletDeposits',
+                        'walletPayments',
+                        'walletLedger',
+                        'financialJournals',
+                        'walletAdjustments',
+                        'walletReconciliations',
+                        'walletExceptions',
+                        'walletTermsAcceptances',
+                        'walletTermsVersions',
+                        'walletAccounts',
+                        'walletJournals',
+                        'paymentEvents',
+                        'governanceHistory'
+                      ]);
       }
     }
 
@@ -192,13 +274,9 @@ service cloud.firestore {
     // ── Tenant-Scoped Operational Collections ────────────────────────────────
 
     match /bikes/{bikeId} {
-      // Public portal browsing of bikes is allowed; full editing reserved for staff
+      // Public portal browsing of bikes is allowed; all mutations go via Server Admin SDK (/api/bikes)
       allow read: if hasMembership(resource.data.businessId) || resource.data.businessId != null;
-      allow create: if hasMembership(request.resource.data.businessId) &&
-                    request.resource.data.businessId != null;
-      allow update: if hasMembership(resource.data.businessId) &&
-                    request.resource.data.businessId == resource.data.businessId;
-      allow delete: if isOwnerOrManager(resource.data.businessId);
+      allow create, update, delete: if false;
     }
 
     match /customers/{customerId} {
@@ -225,6 +303,22 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // Flexible Group Payment Obligations (server Admin SDK writes only).
+    match /paymentObligations/{obligationId} {
+      allow read: if hasMembership(resource.data.businessId);
+      allow write: if false;
+    }
+
+    // Individual Bike Daily Analytics & Status History (server Admin SDK writes only).
+    match /bikeDailyMetrics/{metricId} {
+      allow read: if hasMembership(resource.data.businessId);
+      allow write: if false;
+    }
+    match /bikeStatusHistory/{eventId} {
+      allow read: if hasMembership(resource.data.businessId);
+      allow write: if false;
+    }
+
     match /payments/{paymentId} {
       allow read: if hasMembership(resource.data.businessId);
       allow create, update, delete: if false; // Managed via server Admin SDK only
@@ -246,8 +340,13 @@ service cloud.firestore {
       allow write: if false; // Server Admin SDK only
     }
 
+    match /mpesaReceiptClaims/{receipt} {
+      allow read: if isPlatformAdmin();
+      allow write: if false; // Transactional receipt replay protection via Server Admin SDK only
+    }
+
     match /paymentGatewayConfigs/{businessId} {
-      allow read, write: if false; // Server Admin SDK only (contains sensitive gateway credentials)
+      allow read, write: if false; // Server Admin SDK only (contains encrypted gateway credentials)
     }
 
     // ── Self-diagnosing error system (server Admin SDK writes only) ──
@@ -291,18 +390,12 @@ service cloud.firestore {
 
     match /maintenance/{maintenanceId} {
       allow read: if hasMembership(resource.data.businessId);
-      allow create: if hasMembership(request.resource.data.businessId) &&
-                    request.resource.data.businessId != null;
-      allow update: if hasMembership(resource.data.businessId) &&
-                    request.resource.data.businessId == resource.data.businessId;
-      allow delete: if isOwnerOrManager(resource.data.businessId);
+      allow create, update, delete: if false; // Managed via Server Admin SDK (/api/maintenance)
     }
 
     match /notifications/{notificationId} {
       allow read: if hasMembership(resource.data.businessId);
-      allow create: if hasMembership(request.resource.data.businessId);
-      allow update: if hasMembership(resource.data.businessId);
-      allow delete: if hasMembership(resource.data.businessId);
+      allow create, update, delete: if false; // Managed via Server Admin SDK (/api/notifications)
     }
 
     match /auditLogs/{logId} {
@@ -312,7 +405,7 @@ service cloud.firestore {
 
     match /reviews/{reviewId} {
       allow read: if true; // Public bike reviews can be read
-      allow create, update, delete: if hasMembership(resource.data.businessId);
+      allow create, update, delete: if false; // Managed via Server Admin SDK (/api/portal/[slug]/reviews)
     }
 
     match /loyaltyTransactions/{txId} {
@@ -329,27 +422,45 @@ service cloud.firestore {
 
     match /walletTransactions/{txId} {
       allow read: if hasMembership(resource.data.businessId) ||
-                     (isAuthenticated() && resource.data.customerId == request.auth.uid);
+                     (isAuthenticated() && (
+                       resource.data.userId == request.auth.uid ||
+                       resource.data.customerId == request.auth.uid
+                     ));
       allow write: if false; // Immutable financial ledger; managed via server Admin SDK only
+    }
+
+    // Global Wallet Integrity Locks & Durable Callback Outbox (Server Admin SDK only)
+    match /walletReceiptClaims/{claimId} {
+      allow read: if isPlatformAdmin();
+      allow write: if false;
+    }
+    match /walletIdempotencyLocks/{lockId} {
+      allow read, write: if false;
+    }
+    match /walletPaymentEvents/{eventId} {
+      allow read: if isPlatformAdmin();
+      allow write: if false;
+    }
+    match /platformLegalDocuments/{docId} {
+      allow read: if true;
+      allow write: if false;
     }
 
     // ── Community Group Rides Collections ────────────────────────────────────
 
     match /groupRides/{rideId} {
       allow read: if true; // Community rides are publicly viewable
-      allow create: if isAuthenticated() || hasMembership(request.resource.data.businessId);
-      allow update: if hasMembership(resource.data.businessId) || isPlatformAdmin();
-      allow delete: if isOwnerOrManager(resource.data.businessId);
+      allow write: if false; // Managed via Server Admin SDK (/api/portal/[slug]/group-rides & /api/group-rides)
     }
 
     match /groupRideMembers/{memberId} {
       allow read: if true; // Roster and participation counts are public
-      allow write: if hasMembership(resource.data.businessId) || isPlatformAdmin();
+      allow write: if false; // Managed via Server Admin SDK
     }
 
     match /groupRideMessages/{messageId} {
       allow read: if true; // Live ride chat
-      allow write: if hasMembership(resource.data.businessId) || isPlatformAdmin();
+      allow write: if false; // Managed via Server Admin SDK
     }
 
     match /groupRideDefaultImages/{imageId} {
@@ -366,11 +477,11 @@ service cloud.firestore {
 
     match /stations/{stationId} {
       allow read: if true;
-      allow write: if hasMembership(resource.data.businessId);
+      allow write: if false; // Managed via Server Admin SDK
     }
 
     match /organizationInvites/{inviteToken} {
-      allow read: if true; // Public token resolution for invite onboarding
+      allow read: if false; // Resolved strictly via rate-limited server API (/api/invites/[token])
       allow write: if false; // Managed exclusively via server Admin SDK
     }
 
@@ -396,7 +507,7 @@ service cloud.firestore {
 
     match /websiteSettings/{docId} {
       allow read: if true; // Public status check for website activation & staging banner
-      allow write: if isWebsiteEditor('egerton'); // Super Admin or Organization Owner controls activation & site config
+      allow write: if false; // Managed strictly via Server Admin SDK (/api/cms/website-settings)
     }
 
     // ── Multi-Tenant Organisation Website CMS ──────────────────────────────
@@ -456,22 +567,87 @@ service cloud.firestore {
       allow write: if isWebsiteEditor('egerton');
     }
 
+    // ── Fleet, Customer Reliability & Smart Allocation Collections ───────────
+    match /bikeInspections/{inspectionId} {
+      allow read: if isAuthenticated() && hasMembership(resource.data.businessId);
+      allow write: if false; // Written exclusively via server Admin SDK APIs
+    }
+    match /damageIncidents/{incidentId} {
+      allow read: if isAuthenticated() && hasMembership(resource.data.businessId);
+      allow write: if false; // Managed via /api/damage-incidents with audit trail
+    }
+    match /bikeAllocationHistory/{recordId} {
+      allow read: if isAuthenticated() && hasMembership(resource.data.businessId);
+      allow write: if false; // Immutable audit records written via server Admin SDK
+    }
+    match /customerReliabilityProfiles/{profileId} {
+      allow read: if isAuthenticated() && hasMembership(resource.data.businessId);
+      allow write: if false; // Computed server-side by reliabilityEngine
+    }
+    match /customerBikePreferences/{prefId} {
+      allow read: if isAuthenticated() && hasMembership(resource.data.businessId);
+      allow write: if false; // Computed server-side by preferences engine
+    }
+    match /customerFavorites/{favId} {
+      allow read: if isAuthenticated() && hasMembership(resource.data.businessId);
+      allow write: if false; // Managed via /api/portal/[slug]/favorites
+    }
+    match /bikeDemandEvents/{eventId} {
+      allow read: if isAuthenticated() && hasMembership(resource.data.businessId);
+      allow write: if false; // Managed via /api/portal/[slug]/demand & booking conflict paths
+    }
+    match /bikePerformanceAggregates/{aggId} {
+      allow read: if isAuthenticated() && hasMembership(resource.data.businessId);
+      allow write: if false;
+    }
+
     match /gallery/{itemId} {
-      // Public visitors see published photos; authenticated admins can read all
-      allow read: if resource.data.isPublished == true || isAuthenticated();
+      // Public visitors see published photos; unpublished drafts only visible to website editors / platform admins
+      allow read: if resource.data.isPublished == true || isWebsiteEditor('egerton') || isPlatformAdmin();
       allow create, update, delete: if isWebsiteEditor('egerton');
     }
 
     match /blogPosts/{postId} {
-      // Public visitors see published articles; authenticated admins can read all
-      allow read: if resource.data.status == 'published' || isAuthenticated();
+      // Public visitors see published articles; unpublished drafts only visible to website editors / platform admins
+      allow read: if resource.data.status == 'published' || isWebsiteEditor('egerton') || isPlatformAdmin();
       allow create, update, delete: if isWebsiteEditor('egerton');
     }
 
     match /events/{eventId} {
-      // Public visitors see published events; authenticated admins can read all
-      allow read: if resource.data.status == 'published' || isAuthenticated();
+      // Public visitors see published events; unpublished drafts only visible to platform admins
+      allow read: if resource.data.status == 'published' || isPlatformAdmin();
       allow create, update, delete: if isPlatformAdmin();
+    }
+
+    // ── Platform Marketing Website CMS (Super Admin Only) ──────────────────
+    match /platformCms/{pageKey} {
+      allow read: if true;
+      allow write: if isPlatformAdmin();
+    }
+
+    match /platformCms_drafts/{pageKey} {
+      allow read, write: if isPlatformAdmin();
+    }
+
+    match /platformCms_revisions/{revId} {
+      allow read, create: if isPlatformAdmin();
+      allow update, delete: if false;
+    }
+
+    match /platformCms_audit_logs/{logId} {
+      allow read, create: if isPlatformAdmin();
+      allow update, delete: if false;
+    }
+
+    // ── Public Form Submissions (Server Admin SDK writes only) ───────────────
+    match /newsletterSubscribers/{subId} {
+      allow read: if isPlatformAdmin();
+      allow write: if false;
+    }
+
+    match /contactInquiries/{inquiryId} {
+      allow read: if isPlatformAdmin();
+      allow write: if false;
     }
   }
 }

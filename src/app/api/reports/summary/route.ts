@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
+import { hasAuthPermission } from '@/lib/groupCheckoutAuth';
+import { getLoyaltyConfig } from '@/lib/loyaltyEngine';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
 import {
   getBookingGrossFare,
@@ -10,6 +12,7 @@ import {
   getPaymentNetCashCollected,
   isPosSaleDoubleCountedWithBookingDrinks,
 } from '@/lib/metrics/definitions';
+import { computeOrgWalletFinancialOverview, formatWalletOverviewForUi } from '@/lib/wallet/reconciliation';
 
 /**
  * GET /api/reports/summary
@@ -27,16 +30,18 @@ export async function GET(req: NextRequest) {
 
     const { authContext, errorResponse } = await verifyApiAuth(req, {
       requiredPermission: 'VIEW_REPORTS',
+      orgAccessMode: 'READ',
     });
     if (errorResponse) return errorResponse;
 
     if (!adminDb) return NextResponse.json({ error: 'Database not initialized' }, { status: 500 });
 
     const { businessId, isPlatformAdmin } = authContext!;
+    const canViewFinancials = isPlatformAdmin || hasAuthPermission(authContext!, 'VIEW_FINANCIAL_METRICS');
     const queryBizId = req.nextUrl.searchParams.get('businessId');
     const targetBusinessId = isPlatformAdmin && queryBizId ? queryBizId : businessId;
 
-    const [bookingsSnap, paymentsSnap, posSnap, receiptsSnap, customersSnap] = await Promise.all([
+    const [bookingsSnap, paymentsSnap, posSnap, receiptsSnap, customersSnap, loyaltyCfg] = await Promise.all([
       adminDb.collection('bookings').where('businessId', '==', targetBusinessId).get(),
       adminDb.collection('payments').where('businessId', '==', targetBusinessId).get(),
       adminDb.collection('businesses').doc(targetBusinessId).collection('pos_sales').get(),
@@ -46,6 +51,7 @@ export async function GET(req: NextRequest) {
         .where('businessId', '==', targetBusinessId)
         .select('loyaltyPoints', 'lifetimePoints', 'status', 'totalSpent', 'totalRentals')
         .get(),
+      getLoyaltyConfig(targetBusinessId).catch(() => null),
     ]);
 
     let grossBookingValue = 0;
@@ -78,6 +84,7 @@ export async function GET(req: NextRequest) {
 
     let verifiedCashCollected = 0;
     let verifiedMpesaCollected = 0;
+    let verifiedWalletSettled = 0;
     let verifiedCardOtherCollected = 0;
     let totalRefunded = 0;
     let paymentsCount = 0;
@@ -89,9 +96,32 @@ export async function GET(req: NextRequest) {
       if (net <= 0) continue;
       paymentsCount++;
       const method = String(p.method || 'cash').toLowerCase();
-      if (method === 'mpesa') verifiedMpesaCollected += net;
-      else if (method === 'cash') verifiedCashCollected += net;
-      else verifiedCardOtherCollected += net;
+      if (method === 'mpesa') {
+        verifiedMpesaCollected += net;
+      } else if (method === 'cash') {
+        verifiedCashCollected += net;
+      } else if (method === 'wallet') {
+        verifiedWalletSettled += net;
+      } else if (method === 'mixed') {
+        const wPart = Math.max(0, Number(p.walletAmount) || 0);
+        const cPart = Math.max(0, Number(p.physicalCashAmount) || 0);
+        const mPart = Math.max(0, Number(p.mpesaAmount) || 0);
+        const itemSum = wPart + cPart + mPart;
+        if (itemSum > 0) {
+          const ratio = net / itemSum;
+          verifiedWalletSettled += wPart * ratio;
+          verifiedCashCollected += cPart * ratio;
+          verifiedMpesaCollected += mPart * ratio;
+        } else {
+          const sec = String(p.secondaryPaymentMethod || '').toLowerCase();
+          if (sec === 'mpesa') verifiedMpesaCollected += net;
+          else if (sec === 'wallet') verifiedWalletSettled += net;
+          else if (sec === 'cash') verifiedCashCollected += net;
+          else verifiedCardOtherCollected += net;
+        }
+      } else {
+        verifiedCardOtherCollected += net;
+      }
     }
 
     let posRetailRevenue = 0;
@@ -117,28 +147,39 @@ export async function GET(req: NextRequest) {
     }
 
     const totalVerifiedRevenue = Number(
-      (verifiedCashCollected + verifiedMpesaCollected + verifiedCardOtherCollected).toFixed(2)
+      (verifiedCashCollected + verifiedMpesaCollected + verifiedWalletSettled + verifiedCardOtherCollected).toFixed(2)
     );
+
+    const walletOverview = canViewFinancials
+      ? await computeOrgWalletFinancialOverview(targetBusinessId).catch(() => null)
+      : null;
 
     return NextResponse.json({
       success: true,
       businessId: targetBusinessId,
+      financialMetricsRestricted: !canViewFinancials,
       summary: {
-        grossBookingValue: Number(grossBookingValue.toFixed(2)),
-        totalLoyaltyDiscounts: Number(totalLoyaltyDiscounts.toFixed(2)),
-        paidBookingCash: Number(paidBookingCash.toFixed(2)),
-        unpaidReceivables: Number(unpaidReceivables.toFixed(2)),
-        totalVerifiedRevenue,
-        verifiedByMethod: {
-          cash: Number(verifiedCashCollected.toFixed(2)),
-          mpesa: Number(verifiedMpesaCollected.toFixed(2)),
-          other: Number(verifiedCardOtherCollected.toFixed(2)),
-        },
-        totalRefunded: Number(totalRefunded.toFixed(2)),
-        posRetailRevenue: Number(posRetailRevenue.toFixed(2)),
-        internalMaintenanceCost: Number(internalMaintenanceCost.toFixed(2)),
+        grossBookingValue: canViewFinancials ? Number(grossBookingValue.toFixed(2)) : null,
+        totalLoyaltyDiscounts: canViewFinancials ? Number(totalLoyaltyDiscounts.toFixed(2)) : null,
+        paidBookingCash: canViewFinancials ? Number(paidBookingCash.toFixed(2)) : null,
+        unpaidReceivables: canViewFinancials ? Number(unpaidReceivables.toFixed(2)) : null,
+        totalVerifiedRevenue: canViewFinancials ? totalVerifiedRevenue : null,
+        verifiedByMethod: canViewFinancials
+          ? {
+              cash: Number(verifiedCashCollected.toFixed(2)),
+              mpesa: Number(verifiedMpesaCollected.toFixed(2)),
+              wallet: Number(verifiedWalletSettled.toFixed(2)),
+              other: Number(verifiedCardOtherCollected.toFixed(2)),
+            }
+          : null,
+        walletAccounting: canViewFinancials && walletOverview ? formatWalletOverviewForUi(walletOverview) : null,
+        totalRefunded: canViewFinancials ? Number(totalRefunded.toFixed(2)) : null,
+        posRetailRevenue: canViewFinancials ? Number(posRetailRevenue.toFixed(2)) : null,
+        internalMaintenanceCost: canViewFinancials ? Number(internalMaintenanceCost.toFixed(2)) : null,
         loyaltyLiabilityPoints: activeLoyaltyPointsLiability,
-        loyaltyLiabilityKES: Number((activeLoyaltyPointsLiability * 0.5).toFixed(2)),
+        loyaltyLiabilityKES: canViewFinancials
+          ? Number((activeLoyaltyPointsLiability * (loyaltyCfg?.conversion?.kesPerPoint ?? 0.5)).toFixed(2))
+          : null,
         counts: {
           activeCustomers: activeCustomersCount,
           completedBookings: completedBookingsCount,

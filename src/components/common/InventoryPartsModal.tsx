@@ -13,8 +13,8 @@ import {
   Wrench,
   DollarSign
 } from 'lucide-react';
-import { collection, onSnapshot, query, where, doc, setDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
-import { db } from '@/lib/firebase/client';
+import { collection, onSnapshot, query } from 'firebase/firestore';
+import { auth, db } from '@/lib/firebase/client';
 
 export interface SparePart {
   id: string;
@@ -72,15 +72,22 @@ export default function InventoryPartsModal({
 
     const unsubscribe = onSnapshot(q, async (snapshot) => {
       if (snapshot.empty) {
-        // Seed default parts if completely empty
-        const initialList: SparePart[] = [];
-        for (const def of DEFAULT_PARTS) {
-          const newDocRef = doc(collection(db, 'businesses', businessId, 'inventory'));
-          const item: SparePart = { id: newDocRef.id, businessId, ...def };
-          await setDoc(newDocRef, { ...item, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
-          initialList.push(item);
+        try {
+          const token = await auth.currentUser?.getIdToken();
+          if (token) {
+            await fetch('/api/inventory', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({ action: 'seed_defaults' }),
+            });
+          }
+        } catch {
+          // Read-only users without MANAGE_INVENTORY won't seed
         }
-        setParts(initialList);
+        setParts([]);
       } else {
         const list: SparePart[] = [];
         snapshot.forEach((d) => list.push({ id: d.id, ...d.data() } as SparePart));
@@ -100,19 +107,28 @@ export default function InventoryPartsModal({
     setSaving(true);
 
     try {
-      const docId = editingPartId || doc(collection(db, 'businesses', businessId, 'inventory')).id;
-      const partDocRef = doc(db, 'businesses', businessId, 'inventory', docId);
-
-      await setDoc(partDocRef, {
-        id: docId,
-        businessId,
-        name: name.trim(),
-        category,
-        quantity: Number(quantity) || 0,
-        unitCost: Number(unitCost) || 0,
-        minAlertLevel: Number(minAlertLevel) || 2,
-        updatedAt: serverTimestamp(),
-      }, { merge: true });
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) throw new Error('Authentication required');
+      const res = await fetch('/api/inventory', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          action: 'save',
+          id: editingPartId || undefined,
+          name: name.trim(),
+          category,
+          quantity: Number(quantity) || 0,
+          unitCost: Number(unitCost) || 0,
+          minAlertLevel: Number(minAlertLevel) || 2,
+        }),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || 'Failed to save part');
+      }
 
       setAddingPart(false);
       setEditingPartId(null);
@@ -130,7 +146,16 @@ export default function InventoryPartsModal({
   const handleDeletePart = async (partId: string) => {
     if (!confirm('Are you sure you want to remove this spare part from inventory?')) return;
     try {
-      await deleteDoc(doc(db, 'businesses', businessId, 'inventory', partId));
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) throw new Error('Authentication required');
+      const res = await fetch(`/api/inventory?id=${encodeURIComponent(partId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || 'Failed to delete part');
+      }
     } catch (err) {
       console.error('Failed to delete part:', err);
     }

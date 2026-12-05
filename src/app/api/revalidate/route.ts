@@ -1,21 +1,33 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { revalidatePath } from 'next/cache';
+import { verifyCmsRequestAuth } from '@/lib/cms/serverCmsService';
 
 /**
  * On-demand Next.js path and cache revalidation endpoint for public CMS pages.
- * Supports explicit path revalidation after admin content publications.
+ * Requires either valid REVALIDATION_SECRET or an authenticated CMS editor token.
  */
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json().catch(() => ({}));
-    const { paths, secret } = body;
+    const { paths, secret, orgId } = body;
 
     const serverSecret = process.env.REVALIDATION_SECRET;
-    if (serverSecret && secret !== serverSecret) {
-      return NextResponse.json(
-        { error: 'Invalid or missing revalidation authorization secret.' },
-        { status: 401 }
+    const headerSecret = req.headers.get('x-revalidation-secret');
+    const secretMatch = Boolean(serverSecret && (secret === serverSecret || headerSecret === serverSecret));
+
+    let verifiedAuth: { isPlatformAdmin: boolean; orgId: string; matchedBusinessId?: string; canPublish: boolean } | null = null;
+    if (!secretMatch) {
+      const { auth, errorResponse } = await verifyCmsRequestAuth(
+        req,
+        typeof orgId === 'string' ? orgId : 'egerton'
       );
+      if (errorResponse || !auth) {
+        return errorResponse || NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+      }
+      if (!auth.isPlatformAdmin && !auth.canPublish) {
+        return NextResponse.json({ error: 'Forbidden: Requires PUBLISH_CMS permission to revalidate site paths.' }, { status: 403 });
+      }
+      verifiedAuth = auth;
     }
 
     if (!Array.isArray(paths) || paths.length === 0) {
@@ -29,6 +41,18 @@ export async function POST(req: NextRequest) {
 
     for (const p of paths) {
       if (typeof p === 'string' && p.startsWith('/')) {
+        if (verifiedAuth && !verifiedAuth.isPlatformAdmin) {
+          const allowedPrefixes = [
+            `/${verifiedAuth.orgId}`,
+            ...(verifiedAuth.matchedBusinessId ? [`/${verifiedAuth.matchedBusinessId}`] : []),
+          ];
+          const isAllowed = allowedPrefixes.some(
+            (prefix) => p === prefix || p.startsWith(`${prefix}/`)
+          );
+          if (!isAllowed) {
+            continue;
+          }
+        }
         try {
           revalidatePath(p);
           revalidatedPaths.push(p);

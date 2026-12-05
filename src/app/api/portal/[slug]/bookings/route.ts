@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
+import { hasAuthPermission } from '@/lib/groupCheckoutAuth';
+import { requireApprovedPortalBusiness } from '@/lib/mpesa/business';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
 import { normalizeKenyanPhone, generatePhoneLookupKeys } from '@/lib/phoneUtils';
 
@@ -19,27 +21,27 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ slug: strin
     if (!adminDb) return NextResponse.json({ error: 'Server error' }, { status: 500 });
     if (!phone) return NextResponse.json({ error: 'Phone number is required' }, { status: 400 });
 
-    // Verify organization exists and portal is enabled
-    let bizDoc = await adminDb.collection('businesses').doc(slug).get();
-    if (!bizDoc.exists) {
-      const snap = await adminDb.collection('businesses').where('slug', '==', slug).limit(1).get();
-      if (snap.empty) return NextResponse.json({ error: 'Organization not found' }, { status: 404 });
-      bizDoc = snap.docs[0];
-    }
-    const bizData = bizDoc.data()!;
-    if (!bizData.portalEnabled && !bizData.settings?.portal?.enabled) {
-      return NextResponse.json({ error: 'Portal not enabled' }, { status: 403 });
+    const portalCheck = await requireApprovedPortalBusiness(slug, 'PORTAL_PUBLIC');
+    if (portalCheck.errorResponse || !portalCheck.business) {
+      return portalCheck.errorResponse || NextResponse.json({ error: 'Portal not enabled' }, { status: 403 });
     }
 
-    const businessId = bizDoc.id;
+    const businessId = portalCheck.business.id;
     const phoneKeys = generatePhoneLookupKeys(phone).slice(0, 30);
 
     // Check caller authentication
-    const staffAuth = await verifyApiAuth(req, { requiredBusinessId: businessId }).catch(() => null);
-    const isStaff = Boolean(staffAuth && !staffAuth.errorResponse);
-
-    const userAuth = await verifyApiAuth(req, { skipBusinessCheck: true }).catch(() => null);
+    const userAuth = req.headers.get('Authorization')?.startsWith('Bearer ')
+      ? await verifyApiAuth(req, { skipBusinessCheck: true, orgAccessMode: 'READ' }).catch(() => null)
+      : null;
     const callerUid = userAuth && !userAuth.errorResponse ? userAuth.authContext?.uid : null;
+    const isStaff = Boolean(
+      userAuth &&
+        !userAuth.errorResponse &&
+        userAuth.authContext &&
+        (userAuth.authContext.isPlatformAdmin ||
+          (userAuth.authContext.businessId === businessId &&
+            hasAuthPermission(userAuth.authContext, 'VIEW_BOOKINGS')))
+    );
 
     let isVerifiedCaller = isStaff;
     if (!isVerifiedCaller && callerUid) {
@@ -65,6 +67,35 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ slug: strin
       bookingsSnap = await baseBookingsQuery
         .limit(100)
         .get();
+    }
+
+    // Fetch customer-safe damage incident summaries for listed bookings
+    const bookingIds = bookingsSnap.docs.map((d) => d.id);
+    const incidentsByBooking = new Map<string, any>();
+    if (bookingIds.length > 0) {
+      const incSnap = await adminDb
+        .collection('damageIncidents')
+        .where('businessId', '==', businessId)
+        .where('customerPhone', 'in', phoneKeys)
+        .get()
+        .catch(() => null);
+      if (incSnap) {
+        for (const incDoc of incSnap.docs) {
+          const inc = incDoc.data();
+          if (inc.bookingId && !incidentsByBooking.has(inc.bookingId)) {
+            incidentsByBooking.set(inc.bookingId, {
+              id: incDoc.id,
+              status: inc.status,
+              attribution: inc.attribution,
+              severity: inc.severity,
+              category: inc.category,
+              assessedRepairCost: Number(inc.assessedRepairCost || 0),
+              settledAmount: Number(inc.settledAmount || 0),
+              disputeNote: inc.disputeNote || null,
+            });
+          }
+        }
+      }
     }
 
     // Map and normalize documents
@@ -100,6 +131,7 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ slug: strin
         isReviewed: Boolean(d.isReviewed),
         scheduledDate: d.scheduledDate || null,
         reservationPin: isVerifiedCaller ? (d.reservationPin || null) : (d.reservationPin ? '••••' : null),
+        damageIncident: incidentsByBooking.get(doc.id) || null,
         createdAt: createdAtIso,
       };
     });

@@ -4,6 +4,7 @@ import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { checkBikeAvailabilityConflict } from '@/lib/conflictEngine';
 import { prepareCustomerResolutionInTx, commitCustomerResolutionInTx } from '@/lib/customerResolver';
+import { requireApprovedPortalBusiness } from '@/lib/mpesa/business';
 
 type RouteContext = { params: Promise<{ slug: string; rideId: string }> };
 
@@ -25,20 +26,18 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
     const cleanPhone = customerPhone.replace(/\s+/g, '');
     const selectedRentalType: 'hourly' | 'daily' = rentalType === 'daily' ? 'daily' : 'hourly';
 
-    // 1. Resolve business
-    let bizDoc = await adminDb.collection('businesses').doc(slug).get();
-    if (!bizDoc.exists) {
-      const snap = await adminDb.collection('businesses').where('slug', '==', slug).limit(1).get();
-      if (snap.empty) return NextResponse.json({ error: 'Organization not found' }, { status: 404 });
-      bizDoc = snap.docs[0];
+    // 1. Resolve approved business
+    const portalCheck = await requireApprovedPortalBusiness(slug, 'PORTAL_OPERATION');
+    if (portalCheck.errorResponse || !portalCheck.business) {
+      return portalCheck.errorResponse || NextResponse.json({ error: 'Organization not found or portal disabled' }, { status: 404 });
     }
-    const businessId = bizDoc.id;
-    const bizData = bizDoc.data()!;
+    const businessId = portalCheck.business.id;
+    const bizData = portalCheck.business.raw;
 
-    // 2. Fetch Group Ride
+    // 2. Fetch Group Ride & enforce tenant ownership
     const rideRef = adminDb.collection('groupRides').doc(rideId);
     const rideSnap = await rideRef.get();
-    if (!rideSnap.exists) {
+    if (!rideSnap.exists || rideSnap.data()?.businessId !== businessId) {
       return NextResponse.json({ error: 'Group ride not found' }, { status: 404 });
     }
     const rideData = rideSnap.data()!;

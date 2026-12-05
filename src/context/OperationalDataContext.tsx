@@ -178,7 +178,9 @@ export function OperationalDataProvider({
   );
 
   const activeBizRef = useRef(businessId);
-  activeBizRef.current = businessId;
+  useEffect(() => {
+    activeBizRef.current = businessId;
+  }, [businessId]);
 
   // Sync state immediately when switching businesses
   useEffect(() => {

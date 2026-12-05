@@ -52,38 +52,40 @@ service firebase.storage {
       allow write: if isAuthenticated() && isSafeRasterImage(5 * 1024 * 1024);
     }
 
-    // Public CMS Assets (Gallery, Blog, Events - authenticated safe raster image uploads)
+    // Public CMS Assets (Gallery, Blog, Events, Organisation Website, Platform Branding)
+    // Uploads are routed through authenticated server Admin SDK (/api/cms/upload) to block
+    // arbitrary portal-authenticated users from overwriting public website assets.
     match /gallery/{allPaths=**} {
       allow read: if true;
-      allow write: if isAuthenticated() && isSafeRasterImage(5 * 1024 * 1024);
+      allow write: if false;
     }
 
     match /blog/{allPaths=**} {
       allow read: if true;
-      allow write: if isAuthenticated() && isSafeRasterImage(5 * 1024 * 1024);
+      allow write: if false;
     }
 
     match /events/{allPaths=**} {
       allow read: if true;
-      allow write: if isAuthenticated() && isSafeRasterImage(5 * 1024 * 1024);
+      allow write: if false;
     }
 
     // Organisation-Specific Website CMS Storage (Logos, photography, banners, gallery, blog)
     match /organisations/{orgId}/{allPaths=**} {
       allow read: if true;
-      allow write: if isAuthenticated() && isSafeRasterImage(15 * 1024 * 1024);
+      allow write: if false;
     }
 
     // Egerton Campus Cruisers Website CMS Images (Hero, Routes, Events, Fleet, Gallery, Team)
     match /egerton-cms/{allPaths=**} {
       allow read: if true;
-      allow write: if isAuthenticated() && isSafeRasterImage(15 * 1024 * 1024);
+      allow write: if false;
     }
 
     // Platform Level Branding Assets (Super Admin)
     match /platform/branding/{allPaths=**} {
       allow read: if true;
-      allow write: if isAuthenticated() && isSafeRasterImage(5 * 1024 * 1024);
+      allow write: if false;
     }
   }
 }

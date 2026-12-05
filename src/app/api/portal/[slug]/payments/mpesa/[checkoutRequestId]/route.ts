@@ -5,9 +5,11 @@ import { checkRateLimit, getClientIp, createRateLimitResponse } from '@/lib/rate
 import { resolvePortalBusiness } from '@/lib/mpesa/business';
 import { resolveMpesaConfig } from '@/lib/mpesa/config';
 import { queryStkStatus, classifyFailureCategory } from '@/lib/mpesa/daraja';
+import { extractReceiptFromCallback, reconcileSingleMpesaTransaction } from '@/lib/mpesa/reconcile';
 import { reportIssue, wasReported } from '@/lib/diagnostics/server';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
 import { normalizeMpesaReceipt } from '@/lib/mpesa/receipt';
+import { isSafeDocId } from '@/lib/customers/searchPure';
 import {
   applyStkResult,
   backfillMpesaReceipt,
@@ -33,6 +35,9 @@ const GIVE_UP_AFTER_SECONDS = 180;    // STK prompts expire on the handset well 
  */
 export async function GET(req: NextRequest, ctx: RouteContext) {
   const { slug, checkoutRequestId } = await ctx.params;
+  if (!isSafeDocId(checkoutRequestId)) {
+    return NextResponse.json({ error: 'Invalid payment request identifier' }, { status: 400 });
+  }
 
   // Polling is every ~3s (~20/min); allow headroom for manual "Verify" clicks but stop abuse.
   const rl = checkRateLimit(`${getClientIp(req)}:${checkoutRequestId}`, {
@@ -51,6 +56,15 @@ export async function GET(req: NextRequest, ctx: RouteContext) {
   let snap = await txRef.get();
   if (!snap.exists || snap.data()!.businessId !== business.id) {
     return NextResponse.json({ error: 'Payment request not found' }, { status: 404 });
+  }
+  if (
+    snap.data()!.paymentPurpose === 'WALLET_DEPOSIT' ||
+    snap.data()!.targetType === 'wallet_deposit'
+  ) {
+    return NextResponse.json(
+      { error: 'Wallet deposit status must be queried through /wallet/deposits endpoint.' },
+      { status: 404 }
+    );
   }
 
   const forceQuery = req.nextUrl.searchParams.get('force') === '1';
@@ -118,16 +132,7 @@ export async function GET(req: NextRequest, ctx: RouteContext) {
   const genuine = (v: unknown) => (isRealMpesaReceipt(v) ? String(v).trim().toUpperCase() : null);
   let resolvedRef = genuine(tx.mpesaReceiptNumber) || genuine(tx.transactionCode);
   if (!resolvedRef && tx.status === 'SUCCESS' && tx.rawCallback) {
-    const rawCb = tx.rawCallback as Record<string, unknown>;
-    const stkCb =
-      (rawCb?.Body as Record<string, unknown> | undefined)?.stkCallback ??
-      (rawCb?.stkCallback as Record<string, unknown> | undefined) ??
-      rawCb;
-    const cbMeta = (stkCb as Record<string, unknown> | undefined)?.CallbackMetadata as
-      | { Item?: Array<{ Name?: string; Value?: unknown }> }
-      | undefined;
-    const items = Array.isArray(cbMeta?.Item) ? cbMeta.Item : [];
-    const metaReceipt = genuine(items.find((i) => i?.Name === 'MpesaReceiptNumber')?.Value);
+    const metaReceipt = genuine(extractReceiptFromCallback(tx.rawCallback));
     if (metaReceipt) {
       await applyStkResult({
         checkoutRequestId,
@@ -141,6 +146,18 @@ export async function GET(req: NextRequest, ctx: RouteContext) {
       resolvedRef = genuine(tx.mpesaReceiptNumber) || genuine(tx.transactionCode) || metaReceipt;
     }
   }
+  if (!resolvedRef && tx.status === 'SUCCESS') {
+    const completedAtMs = tx.completedAt?.toMillis?.() ?? tx.updatedAt?.toMillis?.() ?? 0;
+    const sinceCompletedSec = completedAtMs ? (Date.now() - completedAtMs) / 1000 : 10;
+    const rec = await reconcileSingleMpesaTransaction(checkoutRequestId, {
+      triggerDarajaQuery: forceQuery || sinceCompletedSec >= 5,
+    }).catch(() => ({ recoveredReceipt: null, queriedDaraja: false }));
+    if (rec.recoveredReceipt) {
+      snap = await txRef.get();
+      tx = snap.data()!;
+      resolvedRef = genuine(tx.mpesaReceiptNumber) || genuine(tx.transactionCode) || genuine(rec.recoveredReceipt);
+    }
+  }
   const receiptPending = tx.status === 'SUCCESS' && !resolvedRef;
 
   // After a successful contribution, tell the UI whether the whole balance is now covered
@@ -148,6 +165,13 @@ export async function GET(req: NextRequest, ctx: RouteContext) {
   let fullyPaid = false;
   let balanceRemaining: number | null = null;
   let amountPaidTotal: number | null = null;
+  let officialReceiptNumber: string | null =
+    (typeof tx.officialReceiptNumber === 'string' && tx.officialReceiptNumber.trim()
+      ? tx.officialReceiptNumber.trim()
+      : null) ||
+    (typeof tx.receiptNumber === 'string' && tx.receiptNumber.trim() && !genuine(tx.receiptNumber)
+      ? tx.receiptNumber.trim()
+      : null);
   if (tx.status === 'SUCCESS') {
     try {
       const parentRef = tx.posSaleId
@@ -162,6 +186,9 @@ export async function GET(req: NextRequest, ctx: RouteContext) {
         fullyPaid = p.paymentStatus === 'PAID';
         balanceRemaining = fullyPaid ? 0 : Math.ceil(bal.due);
         amountPaidTotal = bal.cashPaid;
+        if (!officialReceiptNumber && typeof p.latestReceiptNumber === 'string' && p.latestReceiptNumber.trim()) {
+          officialReceiptNumber = p.latestReceiptNumber.trim();
+        }
       }
     } catch {
       // non-fatal — the UI falls back to the transaction status
@@ -181,6 +208,7 @@ export async function GET(req: NextRequest, ctx: RouteContext) {
     amount: tx.paidAmount ?? tx.amount,
     receiptNumber: resolvedRef,
     mpesaReceiptNumber: resolvedRef,
+    officialReceiptNumber,
     transactionCode: resolvedRef,
     receiptPending,
     fullyPaid,
@@ -198,6 +226,9 @@ export async function GET(req: NextRequest, ctx: RouteContext) {
  */
 export async function POST(req: NextRequest, ctx: RouteContext) {
   const { slug, checkoutRequestId } = await ctx.params;
+  if (!isSafeDocId(checkoutRequestId)) {
+    return NextResponse.json({ error: 'Invalid payment request identifier' }, { status: 400 });
+  }
 
   const rl = checkRateLimit(`${getClientIp(req)}:receipt:${checkoutRequestId}`, {
     limit: 10,
@@ -208,19 +239,35 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
 
   if (!adminDb) return NextResponse.json({ error: 'Database not initialized' }, { status: 500 });
 
-  const business = await resolvePortalBusiness(slug);
-  if (!business) return NextResponse.json({ error: 'Organization not found' }, { status: 404 });
+  const { requireApprovedPortalBusiness } = await import('@/lib/mpesa/business');
+  const portalCheck = await requireApprovedPortalBusiness(slug, 'PORTAL_PUBLIC');
+  if (portalCheck.errorResponse || !portalCheck.business) {
+    return portalCheck.errorResponse || NextResponse.json({ error: 'Organization not found' }, { status: 404 });
+  }
+  const business = portalCheck.business;
 
   const txSnap = await adminDb.collection(MPESA_TX_COLLECTION).doc(checkoutRequestId).get();
   if (!txSnap.exists || txSnap.data()!.businessId !== business.id) {
     return NextResponse.json({ error: 'Payment request not found' }, { status: 404 });
   }
+  if (
+    txSnap.data()!.paymentPurpose === 'WALLET_DEPOSIT' ||
+    txSnap.data()!.targetType === 'wallet_deposit'
+  ) {
+    return NextResponse.json(
+      { error: 'Cannot backfill a booking receipt onto a wallet deposit transaction.' },
+      { status: 400 }
+    );
+  }
 
   const { authContext, errorResponse } = await verifyApiAuth(req, {
-    requiredBusinessId: business.id,
     requiredPermission: txSnap.data()!.posSaleId ? 'MANAGE_POS' : 'RECORD_PAYMENT',
+    orgAccessMode: 'SETTLE_EXISTING_RENTAL',
   });
   if (errorResponse) return errorResponse;
+  if (!authContext!.isPlatformAdmin && authContext!.businessId !== business.id) {
+    return NextResponse.json({ error: 'Forbidden: Cross-organization receipt backfill denied.' }, { status: 403 });
+  }
 
   let body: { receipt?: unknown; mpesaReceiptNumber?: unknown };
   try {

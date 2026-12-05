@@ -53,6 +53,7 @@ export function PlatformBrandingProvider({ children }: { children: React.ReactNo
   const [loading, setLoading] = useState<boolean>(true);
 
   useEffect(() => {
+    let cancelled = false;
     const cached = readCachedBranding();
     if (cached) {
       if (cached.faviconUrl) setFaviconUrl(cached.faviconUrl);
@@ -64,6 +65,7 @@ export function PlatformBrandingProvider({ children }: { children: React.ReactNo
       fetch('/api/platform/branding')
         .then((res) => (res.ok ? res.json() : null))
         .then((data) => {
+          if (cancelled) return;
           if (data) {
             const favicon = data.faviconUrl || data.logoUrl || null;
             const logo = data.logoUrl || data.faviconUrl || null;
@@ -75,7 +77,9 @@ export function PlatformBrandingProvider({ children }: { children: React.ReactNo
           }
         })
         .catch(() => {})
-        .finally(() => setLoading(false));
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
     }
 
     // Real-time listener keeps branding fresh and updates localStorage cache
@@ -83,6 +87,7 @@ export function PlatformBrandingProvider({ children }: { children: React.ReactNo
       const unsub = onSnapshot(
         doc(db, 'systemSettings', 'platformBranding'),
         (snap) => {
+          if (cancelled) return;
           if (snap.exists()) {
             const data = snap.data();
             const favicon = data.faviconUrl || data.logoUrl || null;
@@ -96,12 +101,18 @@ export function PlatformBrandingProvider({ children }: { children: React.ReactNo
           setLoading(false);
         },
         () => {
-          setLoading(false);
+          if (!cancelled) setLoading(false);
         }
       );
-      return () => unsub();
+      return () => {
+        cancelled = true;
+        unsub();
+      };
     } catch {
       setLoading(false);
+      return () => {
+        cancelled = true;
+      };
     }
   }, []);
 

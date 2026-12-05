@@ -4,6 +4,7 @@ import React, { useState, useEffect } from 'react';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
 import { useAuth } from '@/context/AuthContext';
+import StatCard from '@/components/ui/StatCard';
 import {
   Bike, Users, CalendarCheck, Wallet, Gift, ArrowRight,
   Clock, Star, MapPin, ChevronRight, Sparkles, Trophy,
@@ -218,50 +219,32 @@ export default function UserDashboardPage() {
       {/* Stats Grid */}
       {customer && (
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          {[
-            {
-              label: 'Total Rides',
-              value: customer.totalRentals,
-              icon: <Bike className="w-4 h-4" />,
-              color: 'text-emerald-700',
-              bg: 'bg-emerald-50',
-            },
-            {
-              label: 'Points',
-              value: customer.points.toLocaleString(),
-              icon: <Gift className="w-4 h-4" />,
-              color: 'text-amber-700',
-              bg: 'bg-amber-50',
-            },
-            {
-              label: 'Wallet',
-              value: `KES ${customer.walletBalance}`,
-              icon: <Wallet className="w-4 h-4" />,
-              color: 'text-indigo-700',
-              bg: 'bg-indigo-50',
-            },
-            {
-              label: 'Member Tier',
-              value: customer.tier,
-              icon: <Star className="w-4 h-4" />,
-              color: 'text-stone-700',
-              bg: 'bg-stone-100',
-            },
-          ].map((stat) => (
-            <div key={stat.label} className="bg-white border border-stone-200 rounded-2xl p-4 shadow-xs">
-              <div className={`w-8 h-8 rounded-xl ${stat.bg} ${stat.color} flex items-center justify-center mb-3`}>
-                {stat.icon}
-              </div>
-              <p className="text-[10px] text-stone-500 uppercase tracking-wider font-semibold">{stat.label}</p>
-              <p className="text-base font-bold text-stone-900 mt-0.5 font-mono">{stat.value}</p>
-            </div>
-          ))}
+          <StatCard
+            label="Total Rides"
+            value={customer.totalRentals}
+            accent="emerald"
+          />
+          <StatCard
+            label="PedalPoints"
+            value={customer.points.toLocaleString()}
+            accent="amber"
+          />
+          <StatCard
+            label="Wallet"
+            value={`KES ${customer.walletBalance}`}
+            accent="blue"
+          />
+          <StatCard
+            label="Member Tier"
+            value={customer.tier}
+            accent="slate"
+          />
         </div>
       )}
 
       {/* Quick Actions */}
       <div>
-        <h2 className="text-sm font-bold text-stone-900 mb-3">Quick Actions</h2>
+        <h2 className="text-sm font-bold text-[#17201D] mb-3">Quick Actions</h2>
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           {[
             { label: 'Browse Bikes', href: `/portal/${slug}`, icon: <Bike className="w-5 h-5" />, primary: true },
@@ -272,12 +255,12 @@ export default function UserDashboardPage() {
             <Link
               key={action.label}
               href={action.href}
-              className={`flex flex-col items-center gap-2 p-4 rounded-2xl border transition-all text-center group hover:shadow-sm hover:-translate-y-0.5 ${
+              className={`flex flex-col items-center gap-2 p-4 rounded-xl border transition-all text-center group hover:shadow-sm hover:-translate-y-0.5 ${
                 action.primary
                   ? 'text-white border-transparent'
-                  : 'bg-white border-stone-200 text-stone-700 hover:border-stone-300'
+                  : 'bg-white border-[#E2E5E2] text-[#17201D] hover:border-[#087F5B]/40'
               }`}
-              style={action.primary ? { backgroundColor: 'var(--brand-primary, #087F5B)' } : {}}
+              style={action.primary ? { backgroundColor: 'var(--brand-primary, #174A3A)' } : {}}
             >
               <div className={`${action.primary ? 'text-white' : 'text-stone-600'}`}>{action.icon}</div>
               <span className="text-xs font-semibold leading-tight">{action.label}</span>

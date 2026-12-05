@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
+import { requireApprovedPortalBusiness } from '@/lib/mpesa/business';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
 import { normalizeKenyanPhone, generatePhoneLookupKeys } from '@/lib/phoneUtils';
 
@@ -23,26 +24,11 @@ export async function GET(req: NextRequest, ctx: RouteContext) {
       return NextResponse.json({ customers: [] });
     }
 
-    // Resolve business
-    let bizDoc = await adminDb.collection('businesses').doc(slug).get();
-    if (!bizDoc.exists) {
-      const snap = await adminDb.collection('businesses').where('slug', '==', slug).limit(1).get();
-      if (!snap.empty) {
-        bizDoc = snap.docs[0];
-      }
+    const portalCheck = await requireApprovedPortalBusiness(slug, 'PORTAL_PUBLIC');
+    if (portalCheck.errorResponse || !portalCheck.business) {
+      return portalCheck.errorResponse || NextResponse.json({ error: 'Public portal not enabled' }, { status: 403 });
     }
-
-    if (!bizDoc.exists) {
-      return NextResponse.json({ error: 'Organization not found' }, { status: 404 });
-    }
-
-    const bizData = bizDoc.data()!;
-    const isPortalAllowed = Boolean(bizData.portalEnabled || bizData.settings?.portal?.enabled);
-    if (!isPortalAllowed || bizData.status === 'suspended') {
-      return NextResponse.json({ error: 'Public portal not enabled' }, { status: 403 });
-    }
-
-    const businessId = bizDoc.id;
+    const businessId = portalCheck.business.id;
     const cleanPhoneQ = query.replace(/\s+/g, '');
     const isPhoneSearch = /\d{4,}/.test(cleanPhoneQ);
 

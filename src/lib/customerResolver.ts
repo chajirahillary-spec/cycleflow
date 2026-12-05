@@ -5,6 +5,7 @@ import {
   normalizeKenyanPhone,
   toCanonicalPhone,
 } from '@/lib/phoneUtils';
+import { buildCustomerSearchFields } from '@/lib/customers/searchPure';
 
 export interface CustomerResolutionParams {
   businessId: string;
@@ -212,6 +213,16 @@ export function commitCustomerResolutionInTx(
       updatePayload.status = 'ACTIVE';
     }
 
+    // Keep canonical search fields in sync so the customer is discoverable in Customers, Loyalty and Wallet.
+    const merged = { ...existing, ...updatePayload };
+    const searchFields = buildCustomerSearchFields(merged);
+    const existingTokens = Array.isArray(existing.searchTokens) ? existing.searchTokens.join('|') : '';
+    if (existingTokens !== searchFields.searchTokens.join('|') || existing.nameLower !== searchFields.nameLower) {
+      updatePayload.nameLower = searchFields.nameLower;
+      updatePayload.searchTokens = searchFields.searchTokens;
+      updatePayload.searchSchemaVersion = searchFields.searchSchemaVersion;
+    }
+
     transaction.update(candidate.primaryRef, updatePayload);
 
     if (candidate.indexRef) {
@@ -248,6 +259,13 @@ export function commitCustomerResolutionInTx(
     id: newRef.id,
     businessId,
     name: cleanName || 'Rider',
+    ...buildCustomerSearchFields({
+      name: cleanName || 'Rider',
+      phone: storedPhone,
+      canonicalPhone: candidate.canonicalPhone,
+      registrationNumber: cleanRegNo,
+      nationalId: cleanNatId,
+    }),
     phone: storedPhone,
     canonicalPhone: candidate.canonicalPhone || null,
     email: cleanEmail || null,

@@ -1,8 +1,8 @@
 import { createHash } from 'crypto';
 import { DocumentReference, DocumentSnapshot, FieldValue, Transaction } from 'firebase-admin/firestore';
 import { adminDb } from '@/lib/firebase/admin';
-import { calculateRideLoyaltyPoints, calculateTier } from '@/lib/loyaltyEngine';
-import { calculateLoyaltyRedemption } from '@/lib/loyaltyMeter';
+import { calculateRideLoyaltyPoints, calculateTier, getLoyaltyConfig } from '@/lib/loyaltyEngine';
+import { calculateLoyaltyRedemption, DEFAULT_KES_PER_POINT } from '@/lib/loyaltyMeter';
 import { generatePhoneLookupKeys } from '@/lib/phoneUtils';
 import { isRealMpesaReceipt, sanitizeMpesaReceipt } from '@/lib/mpesa/receipt';
 import {
@@ -22,6 +22,8 @@ export interface SettlementCustomerState {
   earnLedgerRef: DocumentReference;
   earnLedgerExists: boolean;
   receiptCounter: ReceiptCounterState;
+  loyaltyKesPerPoint?: number;
+  loyaltyMinPoints?: number;
 }
 
 export interface BookingSettlementTxParams {
@@ -58,6 +60,13 @@ export interface BookingSettlementTxParams {
   skipRentalCountIncrement?: boolean;
   /** Optional extra fields to merge onto booking update (e.g. return fields) */
   bookingExtraUpdates?: Record<string, any>;
+  /** Optional builder receiving the newly minted sequential receipt before writing the booking update */
+  buildExtraBookingUpdates?: (issuedReceipt: { receiptId: string; receiptNumber: string }) => Record<string, unknown>;
+  /** Itemized split breakdown for mixed/split settlements */
+  walletAmountDelta?: number;
+  cashAmountDelta?: number;
+  mpesaAmountDelta?: number;
+  paymentAllocations?: Array<{ method: string; amount: number; reference?: string | null; status?: string }>;
 }
 
 export interface BookingSettlementResult {
@@ -127,11 +136,12 @@ export async function prepareBookingSettlementInTx(
 
   const earnLedgerRef = adminDb.collection('loyaltyTransactions').doc(`earn_booking_${bookingId}`);
 
-  const [directSnap, phoneSnap, earnSnap, receiptCounter] = await Promise.all([
+  const [directSnap, phoneSnap, earnSnap, receiptCounter, loyaltyCfg] = await Promise.all([
     directRef ? transaction.get(directRef) : Promise.resolve(null),
     phoneQ ? transaction.get(phoneQ) : Promise.resolve(null),
     transaction.get(earnLedgerRef),
     prepareReceiptCounterInTx(transaction, businessId, codePrefixHint),
+    getLoyaltyConfig(businessId).catch(() => null),
   ]);
 
   const candidates: DocumentSnapshot[] = [];
@@ -168,6 +178,8 @@ export async function prepareBookingSettlementInTx(
     earnLedgerRef,
     earnLedgerExists: earnSnap.exists,
     receiptCounter,
+    loyaltyKesPerPoint: loyaltyCfg?.conversion?.kesPerPoint ?? DEFAULT_KES_PER_POINT,
+    loyaltyMinPoints: loyaltyCfg?.conversion?.minPointsToRedeem,
   };
 }
 
@@ -209,6 +221,11 @@ export function commitBookingSettlementInTx(
     isIncrementalCharge = false,
     skipRentalCountIncrement = false,
     bookingExtraUpdates = {},
+    buildExtraBookingUpdates,
+    walletAmountDelta,
+    cashAmountDelta,
+    mpesaAmountDelta,
+    paymentAllocations,
   } = params;
 
   if (!isIncrementalCharge && booking.paymentStatus === 'PAID') {
@@ -236,7 +253,13 @@ export function commitBookingSettlementInTx(
     ...duplicateDocs.map((d) => Number(d.data()?.lifetimePoints) || 0)
   );
 
-  if (redeemLoyalty && pointsToRedeem > 0 && custSnap?.exists && bal.outstandingBalance > 0) {
+  const effectiveKesPerPoint = customerState.loyaltyKesPerPoint ?? DEFAULT_KES_PER_POINT;
+
+  if (redeemLoyalty && custSnap?.exists && bal.outstandingBalance > 0) {
+    const requestedDiscountKes =
+      loyaltyDiscountAmount && Number(loyaltyDiscountAmount) > 0
+        ? Math.floor(Number(loyaltyDiscountAmount))
+        : undefined;
     const ruleCalc = calculateLoyaltyRedemption({
       availablePoints: currentPoints,
       totalFare: bal.outstandingBalance,
@@ -245,13 +268,15 @@ export function commitBookingSettlementInTx(
       rentalType: booking.rentalType,
       hourlyRate: booking.hourlyRate || 50,
       rewards: loyaltyRewards,
+      kesPerPoint: effectiveKesPerPoint,
+      minPointsToRedeem: customerState.loyaltyMinPoints,
+      requestedPoints: pointsToRedeem > 0 ? Math.floor(pointsToRedeem) : undefined,
+      requestedDiscountKes: pointsToRedeem > 0 ? undefined : requestedDiscountKes,
       redeemActive: true,
     });
-    const clampedPoints = Math.min(Math.floor(pointsToRedeem), currentPoints);
-    const candidateDiscount = Number(loyaltyDiscountAmount) || ruleCalc.discountToApply || clampedPoints * 0.5;
-    if (clampedPoints > 0 && candidateDiscount > 0) {
-      pointsDeducted = clampedPoints;
-      newDiscountDelta = Math.min(candidateDiscount, bal.outstandingBalance);
+    if (ruleCalc.canRedeem && ruleCalc.pointsToRedeem > 0 && ruleCalc.discountToApply > 0) {
+      pointsDeducted = Math.min(ruleCalc.pointsToRedeem, currentPoints);
+      newDiscountDelta = Math.min(ruleCalc.discountToApply, bal.outstandingBalance);
     }
   }
 
@@ -275,11 +300,31 @@ export function commitBookingSettlementInTx(
 
   // 2. Method & Safaricom M-Pesa Receipt Validation
   let finalMethod = paymentMethod;
-  if (pointsDeducted > 0) {
+  const walletDelta =
+    walletAmountDelta !== undefined
+      ? Math.max(0, Number(walletAmountDelta) || 0)
+      : paymentMethod === 'wallet'
+      ? cashCollected
+      : 0;
+  const mpesaDelta =
+    mpesaAmountDelta !== undefined
+      ? Math.max(0, Number(mpesaAmountDelta) || 0)
+      : paymentMethod === 'mpesa'
+      ? cashCollected
+      : 0;
+  const cashDelta =
+    cashAmountDelta !== undefined
+      ? Math.max(0, Number(cashAmountDelta) || 0)
+      : paymentMethod === 'cash'
+      ? cashCollected
+      : 0;
+
+  const activeMonetaryLegs = [walletDelta > 0, cashDelta > 0, mpesaDelta > 0].filter(Boolean).length;
+  if (pointsDeducted > 0 || activeMonetaryLegs > 1) {
     finalMethod = cashCollected > 0 ? 'mixed' : 'loyalty_points';
   }
   const isMpesaCash =
-    (paymentMethod === 'mpesa' || (finalMethod === 'mixed' && booking.secondaryPaymentMethod === 'mpesa')) &&
+    (mpesaDelta > 0 || paymentMethod === 'mpesa' || (finalMethod === 'mixed' && booking.secondaryPaymentMethod === 'mpesa')) &&
     cashCollected > 0;
 
   const rawMpesa = typeof mpesaReceiptNumber === 'string' ? mpesaReceiptNumber.trim().toUpperCase() : '';
@@ -311,6 +356,12 @@ export function commitBookingSettlementInTx(
       method: finalMethod,
       amount: cashCollected,
       discountSettled: newDiscountDelta,
+      walletAmount: walletDelta,
+      cashAmount: cashDelta,
+      mpesaAmount: mpesaDelta,
+      loyaltyDiscountAmount: newDiscountDelta,
+      loyaltyPointsUsed: pointsDeducted,
+      allocations: paymentAllocations,
       currency: 'KES',
       mpesaReceiptNumber: isMpesaCash ? validatedMpesaReceipt : null,
       mpesaCheckoutRequestId: mpesaCheckoutRequestId || null,
@@ -376,7 +427,7 @@ export function commitBookingSettlementInTx(
     const newLifetime = currentLifetime + pointsEarned;
     const newTier = calculateTier(newLifetime);
 
-    const redemptionCostKES = Number((pointsDeducted * 0.5).toFixed(2));
+    const redemptionCostKES = Number(newDiscountDelta.toFixed(2));
     const currentRedemptionCost = Number(custData.loyaltyRedemptionCostKES) || 0;
     const newRedemptionCost = Number((currentRedemptionCost + redemptionCostKES).toFixed(2));
     const newNetProfitKES = Number((newTotalSpent - newRedemptionCost).toFixed(2));
@@ -426,13 +477,17 @@ export function commitBookingSettlementInTx(
         customerPhone: booking.customerPhone || custData.phone || '',
         type: 'REDEEM',
         points: -pointsDeducted,
+        monetaryEquivalentKes: newDiscountDelta,
+        conversionRateKesPerPoint: effectiveKesPerPoint,
         source: 'payment_redemption',
         rideId: bookingId,
         bookingId,
         bookingCode: booking.bookingCode || null,
         paymentId: paymentDocId,
         idempotencyKey: redeemDocId,
-        description: `Redeemed ${pointsDeducted} pts (KES ${newDiscountDelta} discount) on booking #${booking.bookingCode || bookingId}`,
+        transactionRef: redeemDocId,
+        actorEmail: recordedBy || null,
+        description: `Redeemed ${pointsDeducted} pts (KES ${newDiscountDelta} discount at KES ${effectiveKesPerPoint}/pt) on booking #${booking.bookingCode || bookingId}`,
         balanceBefore: currentPoints,
         balanceAfter: currentPoints - pointsDeducted,
         createdAt: FieldValue.serverTimestamp(),
@@ -482,7 +537,14 @@ export function commitBookingSettlementInTx(
     customerPhone: booking.customerPhone || null,
     amount: cashCollected,
     cashAmount: cashCollected,
+    walletAmount: walletDelta,
+    physicalCashAmount: cashDelta,
+    mpesaAmount: mpesaDelta,
     discountSettled: newDiscountDelta,
+    loyaltyPointsUsed: pointsDeducted,
+    ...(Array.isArray(paymentAllocations) && paymentAllocations.length > 0
+      ? { allocations: paymentAllocations }
+      : {}),
     currency: 'KES',
     method: finalMethod,
     ...(finalMethod === 'mixed' && paymentMethod !== 'mixed' ? { secondaryPaymentMethod: paymentMethod } : {}),
@@ -511,19 +573,29 @@ export function commitBookingSettlementInTx(
 
   // 7. Update Booking Document with Strict Separation of Gross/Net/Cash/Discount & Receipt Links
   const totalPointsRedeemedRecorded = (Number(booking.loyaltyPointsRedeemed) || 0) + pointsDeducted;
+  const totalWalletPaid = Number(((Number(booking.walletAmountPaid) || 0) + walletDelta).toFixed(2));
+  const totalPhysicalCashPaid = Number(((Number(booking.cashCollectedAmount) || 0) + cashDelta).toFixed(2));
+  const totalMpesaPaid = Number(((Number(booking.mpesaAmountPaid) || 0) + mpesaDelta).toFixed(2));
+  const hasAnyPaymentYet = newCashPaid > 0 || totalDiscountRecorded > 0;
+  const dynamicExtraUpdates = buildExtraBookingUpdates ? buildExtraBookingUpdates(issuedReceipt) : {};
   const bookingPatch: Record<string, any> = {
     ...bookingExtraUpdates,
+    ...dynamicExtraUpdates,
     grossFare,
     totalFare: grossFare,
     netCollectibleAmount,
     paidCashAmount: newCashPaid,
     cashAmountPaid: newCashPaid,
+    walletAmountPaid: totalWalletPaid,
+    cashCollectedAmount: totalPhysicalCashPaid,
+    mpesaAmountPaid: totalMpesaPaid,
     outstandingBalance,
     amountPaid: Number((newCashPaid + totalDiscountRecorded).toFixed(2)),
     loyaltyDiscountAmount: totalDiscountRecorded,
     ...(totalPointsRedeemedRecorded > 0 ? { loyaltyPointsRedeemed: totalPointsRedeemedRecorded } : {}),
     loyaltyPointsEarned: (Number(booking.loyaltyPointsEarned) || 0) + pointsEarned,
-    paymentStatus: fullyPaid ? 'PAID' : 'PENDING',
+    paymentStatus: fullyPaid ? 'PAID' : hasAnyPaymentYet ? 'PARTIAL' : 'PENDING',
+    checkoutStatus: fullyPaid ? 'PAID' : hasAnyPaymentYet ? 'PARTIALLY_PAID' : 'UNPAID',
     ...(fullyPaid && isPostRideDone ? { bookingStatus: effectivePostStatus === 'CANCELLED' ? 'CANCELLED' : 'COMPLETED' } : {}),
     paymentMethod: finalMethod,
     ...(finalMethod === 'mixed' && paymentMethod !== 'mixed' ? { secondaryPaymentMethod: paymentMethod } : {}),

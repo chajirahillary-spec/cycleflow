@@ -15,6 +15,8 @@ import {
   Info,
   ArrowRight,
   MessageSquare,
+  Heart,
+  Bell,
 } from 'lucide-react';
 
 interface BikeDetails {
@@ -30,8 +32,9 @@ interface BikeDetails {
   hourlyRate: number;
   dailyRate: number;
   availability: 'AVAILABLE' | 'RESERVED' | 'RENTED' | 'MAINTENANCE';
-  ratingAverage: number;
+  ratingAverage: number | null;
   reviewCount: number;
+  favoriteCount?: number;
   specifications: {
     gears?: string;
     suspension?: string;
@@ -100,6 +103,17 @@ export default function BikeDetailsPage() {
   const [reviewsData, setReviewsData] = useState<ReviewsData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [isFavorite, setIsFavorite] = useState(false);
+  const [togglingFav, setTogglingFav] = useState(false);
+  const [waitlistNotified, setWaitlistNotified] = useState(false);
+
+  const getStoredCustomer = () => {
+    try {
+      const saved = localStorage.getItem('cycleflow_customer');
+      if (saved) return JSON.parse(saved);
+    } catch { /* ignore */ }
+    return {};
+  };
 
   useEffect(() => {
     if (!slug || !bikeId) return;
@@ -108,9 +122,15 @@ export default function BikeDetailsPage() {
       setLoading(true);
       setError(null);
       try {
-        const [bikeRes, reviewsRes] = await Promise.all([
+        const cust = getStoredCustomer();
+        const favParams = new URLSearchParams();
+        if (cust.id) favParams.set('customerId', cust.id);
+        if (cust.phone) favParams.set('phone', cust.phone);
+
+        const [bikeRes, reviewsRes, favRes] = await Promise.all([
           fetch(`/api/portal/${slug}/bikes/${bikeId}`),
           fetch(`/api/portal/${slug}/bikes/${bikeId}/reviews`),
+          cust.id || cust.phone ? fetch(`/api/portal/${slug}/favorites?${favParams}`) : Promise.resolve(null),
         ]);
 
         if (!bikeRes.ok) {
@@ -119,10 +139,25 @@ export default function BikeDetailsPage() {
 
         const bikeJson = await bikeRes.json();
         setBike(bikeJson.bike);
+        if (bikeJson.bike && bikeJson.bike.availability !== 'AVAILABLE') {
+          fetch(`/api/portal/${slug}/demand`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              bikeId: bikeJson.bike.id,
+              eventType: 'PORTAL_UNAVAILABLE_VIEW',
+              customerId: cust.id || null,
+            }),
+          }).catch(() => {});
+        }
 
         if (reviewsRes.ok) {
           const rJson = await reviewsRes.json();
           setReviewsData(rJson);
+        }
+        if (favRes && favRes.ok) {
+          const fJson = await favRes.json();
+          setIsFavorite(Array.isArray(fJson.favoriteBikeIds) && fJson.favoriteBikeIds.includes(bikeId));
         }
       } catch (err: any) {
         console.error('Fetch bike error:', err);
@@ -134,6 +169,46 @@ export default function BikeDetailsPage() {
 
     fetchDetails();
   }, [slug, bikeId]);
+
+  const handleToggleFavorite = async () => {
+    if (!bike || togglingFav) return;
+    const cust = getStoredCustomer();
+    if (!cust.id && !cust.phone) return;
+    setTogglingFav(true);
+    const nextFav = !isFavorite;
+    setIsFavorite(nextFav);
+    try {
+      await fetch(`/api/portal/${slug}/favorites`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          bikeId: bike.id,
+          favorite: nextFav,
+          customerId: cust.id || null,
+          customerPhone: cust.phone || null,
+        }),
+      });
+    } catch {
+      setIsFavorite(!nextFav);
+    } finally {
+      setTogglingFav(false);
+    }
+  };
+
+  const handleWaitlistSignal = async () => {
+    if (!bike || waitlistNotified) return;
+    const cust = getStoredCustomer();
+    setWaitlistNotified(true);
+    await fetch(`/api/portal/${slug}/demand`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        bikeId: bike.id,
+        eventType: 'WAITLIST_INTEREST',
+        customerId: cust.id || null,
+      }),
+    }).catch(() => {});
+  };
 
   if (loading) {
     return (
@@ -166,7 +241,7 @@ export default function BikeDetailsPage() {
   const isAvailable = bike.availability === 'AVAILABLE';
   const statusCfg = AVAILABILITY_CONFIG[bike.availability];
   const totalReviews = reviewsData?.totalReviews || 0;
-  const avgRating = reviewsData?.averageRating || 5.0;
+  const avgRating = totalReviews > 0 && reviewsData?.averageRating ? reviewsData.averageRating : null;
 
   return (
     <div className="max-w-4xl mx-auto space-y-6 pb-12">
@@ -206,6 +281,19 @@ export default function BikeDetailsPage() {
                 <span>{statusCfg.label}</span>
               </span>
             </div>
+
+            <button
+              type="button"
+              onClick={handleToggleFavorite}
+              title={isFavorite ? 'Remove from favorites' : 'Save bike to favorites'}
+              className={`absolute top-4 right-4 p-2 rounded-full border shadow-xs transition-all cursor-pointer ${
+                isFavorite
+                  ? 'bg-rose-500 border-rose-500 text-white'
+                  : 'bg-white/95 border-stone-200 text-stone-500 hover:text-rose-500'
+              }`}
+            >
+              <Heart className={`w-4 h-4 ${isFavorite ? 'fill-white' : ''}`} />
+            </button>
           </div>
 
           {/* Specifications & CTA Column */}
@@ -227,20 +315,26 @@ export default function BikeDetailsPage() {
 
               {/* Star Rating Overview */}
               <div className="flex items-center gap-2 text-xs">
-                <div className="flex items-center gap-0.5">
-                  {[1, 2, 3, 4, 5].map((star) => (
-                    <Star
-                      key={star}
-                      className={`w-3.5 h-3.5 ${
-                        star <= Math.round(avgRating)
-                          ? 'fill-amber-400 text-amber-400'
-                          : 'fill-stone-200 text-stone-200'
-                      }`}
-                    />
-                  ))}
-                </div>
-                <span className="font-bold text-stone-800">{avgRating}</span>
-                <span className="text-stone-400 font-medium">({totalReviews} reviews)</span>
+                {avgRating !== null ? (
+                  <>
+                    <div className="flex items-center gap-0.5">
+                      {[1, 2, 3, 4, 5].map((star) => (
+                        <Star
+                          key={star}
+                          className={`w-3.5 h-3.5 ${
+                            star <= Math.round(avgRating)
+                              ? 'fill-amber-400 text-amber-400'
+                              : 'fill-stone-200 text-stone-200'
+                          }`}
+                        />
+                      ))}
+                    </div>
+                    <span className="font-bold text-stone-800">{avgRating}</span>
+                    <span className="text-stone-400 font-medium">({totalReviews} reviews)</span>
+                  </>
+                ) : (
+                  <span className="text-stone-400 font-medium">No verified rider ratings yet</span>
+                )}
               </div>
 
               {/* Rates Breakdown */}
@@ -316,7 +410,7 @@ export default function BikeDetailsPage() {
                   </p>
                 </div>
               ) : (
-                <div className="p-3.5 rounded-2xl bg-stone-100 border border-stone-200 text-xs text-stone-600 space-y-1">
+                <div className="p-3.5 rounded-2xl bg-stone-100 border border-stone-200 text-xs text-stone-600 space-y-2.5">
                   <div className="flex items-center gap-1.5 font-bold text-stone-800">
                     <Info className="w-4 h-4 text-stone-500 shrink-0" />
                     <span>Reservation Unavailable</span>
@@ -324,6 +418,19 @@ export default function BikeDetailsPage() {
                   <p className="text-[11px] leading-relaxed">
                     {statusCfg.description} Please return to the catalog to choose an available bicycle.
                   </p>
+                  <button
+                    type="button"
+                    onClick={handleWaitlistSignal}
+                    disabled={waitlistNotified}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-bold border transition-colors ${
+                      waitlistNotified
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : 'bg-white text-stone-800 border-stone-300 hover:bg-stone-50 cursor-pointer'
+                    }`}
+                  >
+                    <Bell className="w-3.5 h-3.5" />
+                    <span>{waitlistNotified ? 'Interest Recorded — Staff Notified of Demand' : 'Notify Me / Log Demand For This Bike'}</span>
+                  </button>
                 </div>
               )}
             </div>
@@ -345,7 +452,7 @@ export default function BikeDetailsPage() {
 
           <div className="flex items-center gap-3 bg-stone-50 px-4 py-2 rounded-2xl border border-stone-100 shrink-0">
             <div className="text-2xl font-black font-mono text-stone-900">
-              {avgRating}
+              {avgRating !== null ? avgRating : '—'}
             </div>
             <div className="space-y-0.5">
               <div className="flex items-center gap-0.5">
@@ -353,7 +460,7 @@ export default function BikeDetailsPage() {
                   <Star
                     key={star}
                     className={`w-3 h-3 ${
-                      star <= Math.round(avgRating)
+                      avgRating !== null && star <= Math.round(avgRating)
                         ? 'fill-amber-400 text-amber-400'
                         : 'fill-stone-200 text-stone-200'
                     }`}

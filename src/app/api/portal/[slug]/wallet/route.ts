@@ -1,188 +1,325 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { Timestamp } from 'firebase-admin/firestore';
 import { adminDb } from '@/lib/firebase/admin';
-import { FieldValue } from 'firebase-admin/firestore';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
-import { normalizeKenyanPhone, generatePhoneLookupKeys } from '@/lib/phoneUtils';
-import { resolveOrCreateCustomer } from '@/lib/customerResolver';
+import { resolvePortalBusiness } from '@/lib/mpesa/business';
+import { resolveMpesaConfig } from '@/lib/mpesa/config';
+import { evaluateWalletGate, getOrgWalletConfigBundle } from '@/lib/wallet/config';
+import { resolveOrgWalletTermsDocument } from '@/lib/wallet/termsServer';
+import { resolveAuthenticatedCustomerWallet, walletDocRef } from '@/lib/wallet/accounts';
+import { ledgerCollectionRef } from '@/lib/wallet/ledger';
+import { depositsCollectionRef, getWalletDepositUsageMinor } from '@/lib/wallet/deposits';
+import { minorToKes } from '@/lib/wallet/money';
+import type { WalletAccount, WalletDeposit, WalletLedgerEntry } from '@/lib/wallet/types';
 
-async function getBizAndCustomer(slug: string, phone: string) {
-  if (!adminDb) return null;
-  let bizDoc = await adminDb.collection('businesses').doc(slug).get();
-  if (!bizDoc.exists) {
-    const snap = await adminDb.collection('businesses').where('slug', '==', slug).limit(1).get();
-    if (snap.empty) return null;
-    bizDoc = snap.docs[0];
-  }
-  const bizData = bizDoc.data()!;
-  if (!bizData.portalEnabled && !bizData.settings?.portal?.enabled) return null;
-  const businessId = bizDoc.id;
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 
-  const phoneKeys = generatePhoneLookupKeys(phone).slice(0, 30);
-  const custSnap = await adminDb.collection('customers')
-    .where('businessId', '==', businessId)
-    .where('phone', 'in', phoneKeys)
-    .limit(1)
-    .get();
+type RouteContext = { params: Promise<{ slug: string }> };
 
-  const customer = custSnap.empty ? null : { id: custSnap.docs[0].id, ...custSnap.docs[0].data() };
-  return { businessId, customer };
+function tsToIso(ts: unknown): string {
+  if (!ts) return new Date().toISOString();
+  const maybe = ts as { toDate?: () => Date; seconds?: number };
+  if (typeof maybe.toDate === 'function') return maybe.toDate().toISOString();
+  if (typeof maybe.seconds === 'number') return new Date(maybe.seconds * 1000).toISOString();
+  if (typeof ts === 'string') return ts;
+  return new Date().toISOString();
 }
 
-export async function GET(req: NextRequest, ctx: { params: Promise<{ slug: string }> }) {
+/**
+ * GET /api/portal/[slug]/wallet
+ * Authenticated customer endpoint (strict Firebase Auth + verified org-scoped wallet ownership).
+ * Returns wallet balance, status, limits, pending/failed deposits, and cursor-paginated ledger history.
+ */
+export async function GET(req: NextRequest, ctx: RouteContext) {
   try {
-    const rateCheck = rateLimit(req, { limit: 30, windowMs: 60000, keyPrefix: 'portal-wallet-get' });
-    if (!rateCheck.success) return createRateLimitResponse(rateCheck.reset);
+    const rl = rateLimit(req, { limit: 45, windowMs: 60_000, keyPrefix: 'portal-wallet-get' });
+    if (!rl.success) return createRateLimitResponse(rl.reset);
 
+    if (!adminDb) return NextResponse.json({ error: 'Database not initialized' }, { status: 500 });
     const { slug } = await ctx.params;
-    const { searchParams } = new URL(req.url);
-    const phone = searchParams.get('phone');
-    if (!phone) return NextResponse.json({ error: 'Phone required' }, { status: 400 });
 
-    const result = await getBizAndCustomer(slug, phone);
-    if (!result) return NextResponse.json({ error: 'Not found or portal disabled' }, { status: 404 });
-    const { businessId, customer } = result;
-
-    // Security Gate: Customer financial data requires verified session (matching user or authorized staff)
-    const authResult = await verifyApiAuth(req, { requiredBusinessId: businessId }).catch(() => null);
-    const isStaff = Boolean(authResult && !authResult.errorResponse);
-
-    if (!isStaff) {
-      // If not staff, check if authenticated caller is the customer owning this phone
-      const callerAuth = await verifyApiAuth(req, { skipBusinessCheck: true }).catch(() => null);
-      if (!callerAuth || callerAuth.errorResponse) {
-        return NextResponse.json({ error: 'Authentication required to access wallet data' }, { status: 401 });
-      }
-
-      const callerUid = callerAuth.authContext?.uid;
-      const userDoc = await adminDb!.collection('users').doc(callerUid!).get();
-      const userPhone = userDoc.data()?.phone;
-
-      const normUserPhone = userPhone ? normalizeKenyanPhone(userPhone).local : '';
-      const normReqPhone = normalizeKenyanPhone(phone).local;
-
-      if (!normUserPhone || normUserPhone !== normReqPhone) {
-        return NextResponse.json({ error: 'Forbidden: You do not own this wallet account' }, { status: 403 });
-      }
+    const business = await resolvePortalBusiness(slug);
+    if (!business) {
+      return NextResponse.json({ error: 'Organization not found' }, { status: 404 });
     }
 
-    if (!customer) {
-      return NextResponse.json({ walletBalance: 0, loyaltyPoints: 0, transactions: [] });
+    const callerAuth = await verifyApiAuth(req, { skipBusinessCheck: true });
+    if (callerAuth.errorResponse) return callerAuth.errorResponse;
+    const { uid, email } = callerAuth.authContext!;
+
+    const bundle = await getOrgWalletConfigBundle(business.id);
+    const ownerRes = await resolveAuthenticatedCustomerWallet({
+      uid,
+      email,
+      businessId: business.id,
+      createCustomerIfMissing: false,
+    });
+
+    const mpesaCfg = await resolveMpesaConfig(business.id, business.slug).catch(() => null);
+    const activeTermsVersion =
+      bundle.orgSettings.termsVersion || bundle.platformConfig.currentTermsVersion;
+    const termsDocument = await resolveOrgWalletTermsDocument(business.id, activeTermsVersion);
+
+    if (!ownerRes.ok) {
+      return NextResponse.json({
+        needsProfilePhone: ownerRes.code === 'PROFILE_PHONE_REQUIRED',
+        profileError: ownerRes.error,
+        organization: {
+          id: business.id,
+          name: bundle.businessName,
+          slug: bundle.businessSlug,
+          currency: 'KES',
+        },
+        termsDocument,
+        availability: {
+          platformEnabled: bundle.platformConfig.platformEnabled,
+          orgWalletEnabled: bundle.walletEntitled && bundle.orgSettings.enabled,
+          depositsEnabled: bundle.orgSettings.depositsEnabled,
+          spendingEnabled: bundle.orgSettings.spendingEnabled,
+          mpesaConfigured: Boolean(mpesaCfg),
+          canDeposit: false,
+          canSpend: false,
+          depositGateMessage: ownerRes.error,
+          spendGateMessage: ownerRes.error,
+        },
+        limits: {
+          minimumDepositKes: minorToKes(bundle.orgSettings.minimumDepositMinor),
+          maximumDepositKes: minorToKes(bundle.orgSettings.maximumDepositMinor),
+          dailyDepositLimitKes: minorToKes(bundle.orgSettings.dailyDepositLimitMinor),
+          monthlyDepositLimitKes: minorToKes(bundle.orgSettings.monthlyDepositLimitMinor),
+          dailyUsedKes: 0,
+          monthlyUsedKes: 0,
+          termsVersion: bundle.orgSettings.termsVersion,
+        },
+        wallet: null,
+        transactions: [],
+        pendingDeposits: [],
+        nextCursor: null,
+        hasMore: false,
+      });
     }
 
-    const c = customer as Record<string, unknown>;
-    const phoneKeys = generatePhoneLookupKeys(phone).slice(0, 30);
+    const { owner } = ownerRes;
+    const limitParam = Math.min(Math.max(1, parseInt(req.nextUrl.searchParams.get('limit') || '20', 10) || 20), 50);
+    const cursorMsParam = req.nextUrl.searchParams.get('cursor');
+    const filterType = req.nextUrl.searchParams.get('type') || 'ALL';
 
-    // Fetch wallet transactions
-    const txSnap = await adminDb!.collection('walletTransactions')
-      .where('businessId', '==', businessId)
-      .where('customerPhone', 'in', phoneKeys)
-      .limit(50)
-      .get();
+    const safeVer = (bundle.orgSettings.termsVersion || bundle.platformConfig.currentTermsVersion).replace(
+      /[^A-Za-z0-9._-]/g,
+      '_'
+    );
+    const [walletSnap, usage, ledgerSnap, depositsSnap, termsAccSnap] = await Promise.all([
+      walletDocRef(business.id, owner.walletId).get(),
+      getWalletDepositUsageMinor(business.id, owner.walletId),
+      ledgerCollectionRef(business.id)
+        .where('walletId', '==', owner.walletId)
+        .orderBy('postedAt', 'desc')
+        .limit(100)
+        .get()
+        .catch(async () => {
+          return await ledgerCollectionRef(business.id).where('walletId', '==', owner.walletId).limit(100).get();
+        }),
+      depositsCollectionRef(business.id)
+        .where('walletId', '==', owner.walletId)
+        .orderBy('createdAt', 'desc')
+        .limit(30)
+        .get()
+        .catch(async () => {
+          return await depositsCollectionRef(business.id).where('walletId', '==', owner.walletId).limit(30).get();
+        }),
+      adminDb
+        .collection('businesses')
+        .doc(business.id)
+        .collection('walletTermsAcceptances')
+        .doc(`${owner.customerId}_${safeVer}`)
+        .get(),
+    ]);
 
-    const transactions = txSnap.docs.map((doc) => {
-      const d = doc.data();
+    const walletData = walletSnap.exists ? (walletSnap.data() as WalletAccount) : null;
+    const walletStatus = walletData?.status || 'ACTIVE';
+    const availableBalanceMinor = Number(walletData?.availableBalanceMinor) || 0;
+    const totalDepositedMinor = Number(walletData?.totalDepositedMinor) || 0;
+    const totalSpentMinor = Number(walletData?.totalSpentMinor) || 0;
+
+    const depositGate = evaluateWalletGate({
+      operation: 'DEPOSIT',
+      platformConfig: bundle.platformConfig,
+      businessStatus: bundle.businessStatus,
+      walletEntitled: bundle.walletEntitled,
+      walletEntitlementStatus: bundle.walletEntitlement.status,
+      orgSettings: bundle.orgSettings,
+      walletStatus,
+    });
+    const spendGate = evaluateWalletGate({
+      operation: 'SPEND',
+      platformConfig: bundle.platformConfig,
+      businessStatus: bundle.businessStatus,
+      walletEntitled: bundle.walletEntitled,
+      walletEntitlementStatus: bundle.walletEntitlement.status,
+      orgSettings: bundle.orgSettings,
+      walletStatus,
+    });
+
+    // Combine posted ledger entries + non-posted deposits (pending/failed/exception) for transparent history
+    const postedItems = ledgerSnap.docs.map((doc) => {
+      const e = doc.data() as WalletLedgerEntry;
+      const ms = (e.postedAt as Timestamp | undefined)?.toMillis?.() ?? (e.createdAt as Timestamp | undefined)?.toMillis?.() ?? 0;
       return {
         id: doc.id,
-        type: d.type,
-        amount: d.amount,
-        balanceBefore: d.balanceBefore || 0,
-        balanceAfter: d.balanceAfter || 0,
-        description: d.description || d.type,
-        relatedBookingCode: d.relatedBookingCode || null,
-        createdAt: d.createdAt?.toDate?.()?.toISOString() ?? new Date().toISOString(),
+        kind: 'LEDGER' as const,
+        type: e.type,
+        direction: e.direction,
+        status: 'POSTED',
+        amountKes: minorToKes(e.amountMinor),
+        amountMinor: e.amountMinor,
+        balanceBeforeKes: minorToKes(e.balanceBeforeMinor),
+        balanceAfterKes: minorToKes(e.balanceAfterMinor),
+        description: e.description,
+        mpesaReceiptNumber: e.mpesaReceiptNumber || null,
+        relatedBookingId: e.relatedBookingId || null,
+        relatedBookingCode: e.relatedBookingCode || null,
+        reference: e.postingReference,
+        createdAt: tsToIso(e.postedAt || e.createdAt),
+        sortMs: ms,
       };
-    }).sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()).slice(0, 20);
+    });
+
+    const depositItems = depositsSnap.docs
+      .map((doc) => {
+        const d = doc.data() as WalletDeposit;
+        if (d.postingStatus === 'POSTED') return null; // already represented in postedItems
+        const ms = (d.createdAt as Timestamp | undefined)?.toMillis?.() ?? 0;
+        const displayStatus =
+          d.postingStatus === 'EXCEPTION' || d.postingStatus === 'POSTING_FAILED'
+            ? d.postingStatus
+            : d.paymentStatus;
+        return {
+          id: `dep_${doc.id}`,
+          depositId: d.depositId,
+          kind: 'DEPOSIT_ATTEMPT' as const,
+          type: 'DEPOSIT_ATTEMPT',
+          direction: 'CREDIT' as const,
+          status: displayStatus,
+          paymentStatus: d.paymentStatus,
+          verificationStatus: d.verificationStatus,
+          postingStatus: d.postingStatus,
+          amountKes: minorToKes(d.amountMinor),
+          amountMinor: d.amountMinor,
+          balanceBeforeKes: null,
+          balanceAfterKes: null,
+          description:
+            d.paymentStatus === 'PENDING' || d.paymentStatus === 'INITIATING'
+              ? `Pending M-Pesa deposit (${d.phoneNumber})`
+              : d.paymentStatus === 'SUCCEEDED'
+              ? `M-Pesa payment received (${d.mpesaReceiptNumber || 'verifying'}) — posting credit`
+              : d.customerMessage || `M-Pesa deposit ${d.paymentStatus.toLowerCase()}`,
+          mpesaReceiptNumber: d.mpesaReceiptNumber || null,
+          relatedBookingId: null,
+          relatedBookingCode: null,
+          reference: d.checkoutRequestId || d.depositId,
+          createdAt: tsToIso(d.createdAt),
+          sortMs: ms,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    let merged = [...postedItems, ...depositItems].sort((a, b) => b.sortMs - a.sortMs);
+    if (filterType !== 'ALL') {
+      merged = merged.filter((item) => item.type === filterType);
+    }
+    if (cursorMsParam) {
+      const cursorMs = Number(cursorMsParam);
+      if (Number.isFinite(cursorMs) && cursorMs > 0) {
+        merged = merged.filter((item) => item.sortMs < cursorMs);
+      }
+    }
+
+    const hasMore = merged.length > limitParam;
+    const pageItems = merged.slice(0, limitParam);
+    const nextCursor = hasMore && pageItems.length > 0 ? String(pageItems[pageItems.length - 1].sortMs) : null;
+
+    const pendingDeposits = depositItems.filter(
+      (d) =>
+        d.paymentStatus === 'PENDING' ||
+        d.paymentStatus === 'INITIATING' ||
+        d.paymentStatus === 'SUCCEEDED'
+    );
+
+    const termsAccData = termsAccSnap.exists ? termsAccSnap.data() : null;
 
     return NextResponse.json({
-      walletBalance: (c.walletBalance as number) || 0,
-      loyaltyPoints: (c.loyaltyPoints as number) || 0,
-      transactions,
+      organization: {
+        id: business.id,
+        name: bundle.businessName,
+        slug: bundle.businessSlug,
+        currency: 'KES',
+        supportPhone: (business.raw?.contactPhone as string) || (business.raw?.phone as string) || null,
+        supportEmail: (business.raw?.contactEmail as string) || (business.raw?.email as string) || null,
+      },
+      termsAcceptance: {
+        currentVersion: activeTermsVersion,
+        accepted: Boolean(termsAccSnap.exists),
+        acceptedVersion: termsAccData ? String(termsAccData.termsVersion || activeTermsVersion) : null,
+        acceptedAt: termsAccData?.acceptedAt ? tsToIso(termsAccData.acceptedAt) : null,
+      },
+      termsDocument,
+      availability: {
+        platformEnabled: bundle.platformConfig.platformEnabled,
+        orgWalletEnabled: bundle.walletEntitled && bundle.orgSettings.enabled,
+        depositsEnabled: bundle.orgSettings.depositsEnabled,
+        spendingEnabled: bundle.orgSettings.spendingEnabled,
+        mpesaConfigured: Boolean(mpesaCfg),
+        canDeposit: depositGate.allowed && Boolean(mpesaCfg),
+        canSpend: spendGate.allowed,
+        depositGateMessage: !mpesaCfg
+          ? 'M-Pesa STK Push is not configured for this organization yet.'
+          : depositGate.message || null,
+        spendGateMessage: spendGate.message || null,
+      },
+      limits: {
+        minimumDepositKes: minorToKes(bundle.orgSettings.minimumDepositMinor),
+        maximumDepositKes: minorToKes(bundle.orgSettings.maximumDepositMinor),
+        dailyDepositLimitKes: minorToKes(bundle.orgSettings.dailyDepositLimitMinor),
+        monthlyDepositLimitKes: minorToKes(bundle.orgSettings.monthlyDepositLimitMinor),
+        dailyUsedKes: minorToKes(usage.dailyUsedMinor),
+        monthlyUsedKes: minorToKes(usage.monthlyUsedMinor),
+        termsVersion: bundle.orgSettings.termsVersion,
+      },
+      wallet: {
+        walletId: owner.walletId,
+        customerId: owner.customerId,
+        customerName: owner.displayName,
+        customerPhone: owner.userPhone,
+        currency: 'KES',
+        status: walletStatus,
+        suspensionReason: walletData?.suspensionReason || null,
+        availableBalanceMinor,
+        availableBalanceKes: minorToKes(availableBalanceMinor),
+        totalDepositedMinor,
+        totalDepositedKes: minorToKes(totalDepositedMinor),
+        totalSpentMinor,
+        totalSpentKes: minorToKes(totalSpentMinor),
+        loyaltyPoints: Number(owner.customerData?.loyaltyPoints) || 0,
+      },
+      pendingDeposits,
+      transactions: pageItems,
+      nextCursor,
+      hasMore,
     });
   } catch (err: unknown) {
-    console.error('Wallet GET error:', err);
-    return NextResponse.json({ error: 'Failed to retrieve wallet information' }, { status: 500 });
+    console.error('GET /api/portal/[slug]/wallet error:', err);
+    return NextResponse.json({ error: 'Failed to retrieve wallet data' }, { status: 500 });
   }
 }
 
-export async function POST(req: NextRequest, ctx: { params: Promise<{ slug: string }> }) {
-  try {
-    const rateCheck = rateLimit(req, { limit: 15, windowMs: 60000, keyPrefix: 'portal-wallet-post' });
-    if (!rateCheck.success) return createRateLimitResponse(rateCheck.reset);
-
-    const { slug } = await ctx.params;
-    if (!adminDb) return NextResponse.json({ error: 'Server error' }, { status: 500 });
-
-    const body = await req.json();
-    const { customerPhone, amount, type } = body;
-    if (!customerPhone || !amount || amount < 50 || isNaN(Number(amount))) {
-      return NextResponse.json({ error: 'Valid phone and minimum KES 50 required' }, { status: 400 });
-    }
-
-    const result = await getBizAndCustomer(slug, customerPhone);
-    if (!result) return NextResponse.json({ error: 'Organization not found' }, { status: 404 });
-    const { businessId, customer } = result;
-
-    // Security Gate: Direct wallet credit is ONLY permitted for authorized staff
-    const { authContext, errorResponse } = await verifyApiAuth(req, {
-      requiredBusinessId: businessId,
-      requiredPermission: 'RECORD_PAYMENT',
-    });
-
-    if (errorResponse) {
-      return NextResponse.json({
-        error: 'Forbidden: Direct wallet credit must be processed by station attendants with payment proof or via verified payment gateways.'
-      }, { status: 403 });
-    }
-
-    const { uid: staffUid, email: staffEmail } = authContext!;
-    const topUpAmount = Number(amount);
-    let customerId: string;
-    let currentBalance = 0;
-
-    if (!customer) {
-      const resolved = await resolveOrCreateCustomer({
-        businessId,
-        phone: customerPhone,
-        name: 'Portal Customer',
-        notes: `Wallet opened with KES ${topUpAmount} desk deposit by ${staffEmail || staffUid}`,
-      });
-      customerId = resolved.customerId;
-      currentBalance = Number(resolved.existingData?.walletBalance) || 0;
-      await adminDb.collection('customers').doc(customerId).update({
-        walletBalance: FieldValue.increment(topUpAmount),
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-    } else {
-      const c = customer as Record<string, unknown>;
-      customerId = customer.id as string;
-      currentBalance = (c.walletBalance as number) || 0;
-      await adminDb.collection('customers').doc(customerId).update({
-        walletBalance: FieldValue.increment(topUpAmount),
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-    }
-
-    // Log transaction
-    await adminDb.collection('walletTransactions').add({
-      businessId,
-      customerId,
-      customerPhone,
-      type: type || 'TOP_UP',
-      amount: topUpAmount,
-      balanceBefore: currentBalance,
-      balanceAfter: currentBalance + topUpAmount,
-      description: `Desk wallet top-up of KES ${topUpAmount} by ${staffEmail || staffUid}`,
-      authorizedBy: staffUid,
-      createdAt: FieldValue.serverTimestamp(),
-    });
-
-    return NextResponse.json({
-      message: `KES ${topUpAmount} successfully credited to customer wallet!`,
-      newBalance: currentBalance + topUpAmount,
-    });
-  } catch (err: unknown) {
-    console.error('Wallet POST error:', err);
-    return NextResponse.json({ error: 'Failed to process top-up' }, { status: 500 });
-  }
+export async function POST() {
+  return NextResponse.json(
+    {
+      error:
+        'Direct wallet balance crediting has been disabled. Use POST /api/portal/[slug]/wallet/deposits (M-Pesa STK Push) or the auditable adjustment workflow.',
+    },
+    { status: 410 }
+  );
 }

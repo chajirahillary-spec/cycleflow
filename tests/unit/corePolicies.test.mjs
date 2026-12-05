@@ -111,9 +111,11 @@ describe('Group Check-Out & Collateral RBAC', () => {
     }
   });
 
-  it('restricts staff defaults vs custom overrides via checkMemberPermission', () => {
-    assert.equal(DEFAULT_ROLE_PERMISSIONS.staff.includes('GROUP_CHECKOUT_VIEW'), true);
-    assert.equal(DEFAULT_ROLE_PERMISSIONS.staff.includes('RELEASE_COLLATERAL'), true);
+  it('restricts staff defaults to least-privilege and enforces custom overrides via checkMemberPermission', () => {
+    assert.equal(DEFAULT_ROLE_PERMISSIONS.staff.includes('VIEW_DASHBOARD'), true);
+    assert.equal(DEFAULT_ROLE_PERMISSIONS.staff.includes('VIEW_BOOKINGS'), true);
+    assert.equal(DEFAULT_ROLE_PERMISSIONS.staff.includes('GROUP_CHECKOUT_VIEW'), false);
+    assert.equal(DEFAULT_ROLE_PERMISSIONS.staff.includes('RELEASE_COLLATERAL'), false);
     assert.equal(DEFAULT_ROLE_PERMISSIONS.staff.includes('GROUP_CHECKOUT_DISPATCH'), false);
     assert.equal(DEFAULT_ROLE_PERMISSIONS.staff.includes('GROUP_CHECKOUT_RETURN'), false);
     assert.equal(DEFAULT_ROLE_PERMISSIONS.staff.includes('GROUP_CHECKOUT_REPORT_LOST'), false);
@@ -485,6 +487,22 @@ describe('M-Pesa receipt extraction, mixed-payment classification & UI state', (
         now
       ),
       { kind: 'none' }
+    );
+
+    // Digital Wallet settlement with WLT receipt (even with an abandoned STK checkout ID) -> wallet, never pending_callback
+    assert.deepEqual(
+      getMpesaReceiptUiState(
+        {
+          paymentStatus: 'PAID',
+          paymentMethod: 'wallet',
+          mpesaCheckoutRequestId: 'ws_CO_abandoned',
+          latestReceiptNumber: 'WLT-EG-202611-000014',
+          paymentReference: 'WLT-EG-202611-000014',
+          paymentConfirmedAt: now - 60 * 1000,
+        },
+        now
+      ),
+      { kind: 'wallet', receipt: 'WLT-EG-202611-000014' }
     );
   });
 });

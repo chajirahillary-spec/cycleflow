@@ -155,7 +155,7 @@ export default function StationsPage() {
                     href={`https://www.google.com/maps/search/?api=1&query=${mainStation.latitude},${mainStation.longitude}`}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="flex-1 py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-xs font-bold text-center transition-colors flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
+                    className="flex-1 py-2.5 bg-[#174A3A] hover:bg-[#11382B] text-white rounded-xl text-xs font-bold text-center transition-colors flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
                   >
                     <Navigation className="w-3.5 h-3.5" />
                     <span>Get Directions</span>
@@ -168,35 +168,35 @@ export default function StationsPage() {
           {/* All Stations Grid (if more than 1) */}
           {stations.length > 1 && (
             <div className="space-y-3">
-              <h2 className="text-sm font-bold text-stone-900">Other Network Hubs</h2>
+              <h2 className="text-sm font-bold text-[#17201D]">Other Network Hubs</h2>
               <div className="grid sm:grid-cols-2 gap-4">
                 {stations
                   .filter((s) => s.id !== mainStation?.id)
                   .map((st) => (
                     <div
                       key={st.id}
-                      className="bg-white border border-stone-200 rounded-2xl p-5 space-y-3 shadow-2xs"
+                      className="bg-white border border-[#E2E5E2] rounded-xl p-5 space-y-3 shadow-[0_1px_2px_rgba(0,0,0,0.02)]"
                     >
                       <div>
                         <div className="flex items-start justify-between gap-2">
-                          <h3 className="text-sm font-bold text-stone-900">{st.name}</h3>
-                          <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                          <h3 className="text-sm font-bold text-[#17201D]">{st.name}</h3>
+                          <span className="w-2 h-2 rounded-full bg-[#087F5B]" />
                         </div>
-                        <p className="text-xs text-stone-500 mt-0.5">{st.address}</p>
+                        <p className="text-xs text-[#68736F] mt-0.5">{st.address}</p>
                       </div>
 
-                      <p className="text-xs text-stone-600 leading-relaxed">{st.description}</p>
+                      <p className="text-xs text-[#17201D]/80 leading-relaxed">{st.description}</p>
 
-                      <div className="flex items-center justify-between text-xs text-stone-500 pt-2 border-t border-stone-100">
+                      <div className="flex items-center justify-between text-xs text-[#68736F] pt-2 border-t border-[#E2E5E2]/80">
                         <span className="flex items-center gap-1">
-                          <Clock className="w-3 h-3 text-stone-400" />
+                          <Clock className="w-3 h-3 text-[#68736F]" />
                           <span>{st.openingHours}</span>
                         </span>
                         <a
                           href={`https://www.google.com/maps/search/?api=1&query=${st.latitude},${st.longitude}`}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="text-emerald-700 font-bold hover:underline flex items-center gap-0.5"
+                          className="text-[#087F5B] font-bold hover:underline flex items-center gap-0.5"
                         >
                           <span>Directions</span>
                           <ChevronRight className="w-3 h-3" />
@@ -209,27 +209,27 @@ export default function StationsPage() {
           )}
 
           {/* Station Procedures Guide */}
-          <div className="bg-white border border-stone-200 rounded-2xl p-5 space-y-3 shadow-2xs">
-            <div className="flex items-center gap-2 text-stone-800">
-              <Info className="w-4 h-4 text-emerald-700" />
+          <div className="bg-white border border-[#E2E5E2] rounded-xl p-5 space-y-3 shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
+            <div className="flex items-center gap-2 text-[#17201D]">
+              <Info className="w-4 h-4 text-[#087F5B]" />
               <h3 className="text-xs font-bold uppercase tracking-wider">Station Pickup & Return Rules</h3>
             </div>
             <div className="grid sm:grid-cols-3 gap-3 text-xs">
-              <div className="space-y-1 bg-stone-50 p-3 rounded-xl">
-                <span className="font-bold text-stone-900 block">1. PIN Authorization</span>
-                <p className="text-stone-500 leading-relaxed text-[11px]">
+              <div className="space-y-1 bg-[#FDFBF7] border border-[#E2E5E2]/80 p-3 rounded-xl">
+                <span className="font-bold text-[#17201D] block">1. PIN Authorization</span>
+                <p className="text-[#68736F] leading-relaxed text-[11px]">
                   When you arrive at the hub, present your 4-digit PIN pass to the attendant to verify the reserved bike.
                 </p>
               </div>
-              <div className="space-y-1 bg-stone-50 p-3 rounded-xl">
-                <span className="font-bold text-stone-900 block">2. Quick Inspection</span>
-                <p className="text-stone-500 leading-relaxed text-[11px]">
+              <div className="space-y-1 bg-[#FDFBF7] border border-[#E2E5E2]/80 p-3 rounded-xl">
+                <span className="font-bold text-[#17201D] block">2. Quick Inspection</span>
+                <p className="text-[#68736F] leading-relaxed text-[11px]">
                   Check the brakes, saddle height, and tires before riding off. Staff will assist with any seat adjustment.
                 </p>
               </div>
-              <div className="space-y-1 bg-stone-50 p-3 rounded-xl">
-                <span className="font-bold text-stone-900 block">3. Desk Settlement</span>
-                <p className="text-stone-500 leading-relaxed text-[11px]">
+              <div className="space-y-1 bg-[#FDFBF7] border border-[#E2E5E2]/80 p-3 rounded-xl">
+                <span className="font-bold text-[#17201D] block">3. Desk Settlement</span>
+                <p className="text-[#68736F] leading-relaxed text-[11px]">
                   Return the bike to any hub within operating hours. Attendants finalize fare and confirm payment on the terminal.
                 </p>
               </div>

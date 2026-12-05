@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { useParams } from 'next/navigation';
+import { useAuth } from '@/context/AuthContext';
 import {
   Gift,
   Award,
@@ -77,6 +78,7 @@ const TIER_THRESHOLDS = [
 export default function LoyaltyPage() {
   const params = useParams();
   const slug = params.slug as string;
+  const { userProfile } = useAuth();
 
   const [customerPhone, setCustomerPhone] = useState('');
   const [phoneInput, setPhoneInput] = useState('');
@@ -108,6 +110,12 @@ export default function LoyaltyPage() {
   const [redeemSuccess, setRedeemSuccess] = useState<string | null>(null);
 
   useEffect(() => {
+    if (userProfile?.phone) {
+      setCustomerPhone(userProfile.phone);
+      setPhoneInput(userProfile.phone);
+      setSubmitted(true);
+      return;
+    }
     try {
       const saved = localStorage.getItem('cycleflow_customer');
       if (saved) {
@@ -115,12 +123,13 @@ export default function LoyaltyPage() {
         if (parsed.phone) {
           setCustomerPhone(parsed.phone);
           setPhoneInput(parsed.phone);
+          setSubmitted(true);
         }
       }
     } catch {
       // ignore
     }
-  }, []);
+  }, [userProfile?.phone]);
 
   const fetchLoyaltyData = async (phone: string, cursor: string | null = null) => {
     setLoading(true);

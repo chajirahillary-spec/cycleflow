@@ -58,18 +58,29 @@ export default function ShiftReconciliationModal({
     for (const b of completed) {
       const fare = getBookingGrossFare(b);
       expectedRevenue += fare;
-      if (b.paymentStatus === 'PAID') {
+      if (b.paymentStatus === 'PAID' || b.paymentStatus === 'PARTIAL') {
         const cashCollected = getBookingPaidCashAmount(b);
         paidRevenue += cashCollected;
-        if (b.paymentMethod === 'mpesa') {
+        const hasItemizedSplit =
+          Number(b.cashCollectedAmount || 0) > 0 ||
+          Number(b.mpesaAmountPaid || 0) > 0 ||
+          Number(b.walletAmountPaid || 0) > 0;
+        if (hasItemizedSplit) {
+          cashRevenue += Number(b.cashCollectedAmount || 0);
+          mpesaRevenue += Number(b.mpesaAmountPaid || 0);
+          // Digital Wallet settlements never enter physical cash drawer
+        } else if (b.paymentMethod === 'mpesa') {
           mpesaRevenue += cashCollected;
+        } else if (b.paymentMethod === 'wallet') {
+          // Digital Wallet only — exclude from physical cash drawer
         } else if (b.paymentMethod === 'mixed') {
           if (b.secondaryPaymentMethod === 'mpesa') mpesaRevenue += cashCollected;
-          else cashRevenue += cashCollected;
+          else if (b.secondaryPaymentMethod !== 'wallet') cashRevenue += cashCollected;
         } else if (b.paymentMethod !== 'loyalty_points') {
           cashRevenue += cashCollected;
         }
-      } else {
+      }
+      if (b.paymentStatus !== 'PAID') {
         unpaidPending += getBookingOutstandingBalance(b);
       }
     }

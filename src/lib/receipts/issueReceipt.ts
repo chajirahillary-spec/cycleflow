@@ -1,8 +1,8 @@
 import { DocumentReference, FieldValue, Transaction } from 'firebase-admin/firestore';
 import { adminDb } from '@/lib/firebase/admin';
-import { formatReceiptNumber, getEatYearMonth } from './format';
+import { formatReceiptNumber, formatWalletReceiptNumber, getEatYearMonth } from './format';
 
-export { formatReceiptNumber, getEatYearMonth };
+export { formatReceiptNumber, formatWalletReceiptNumber, getEatYearMonth };
 
 export interface ReceiptCounterState {
   businessId: string;
@@ -30,6 +30,12 @@ export interface IssueReceiptInput {
   mpesaCheckoutRequestId?: string | null;
   recordedBy: string;
   notes?: string | null;
+  walletAmount?: number;
+  cashAmount?: number;
+  mpesaAmount?: number;
+  loyaltyDiscountAmount?: number;
+  loyaltyPointsUsed?: number;
+  allocations?: Array<{ method: string; amount: number; reference?: string | null; status?: string }>;
 }
 
 export interface IssuedReceiptResult {
@@ -93,7 +99,14 @@ export function commitReceiptIssueInTx(
   if (!adminDb) throw new Error('Database not initialized');
 
   const seq = counterState.baseSeq + Math.max(1, seqOffset);
-  const receiptNumber = formatReceiptNumber(counterState.codePrefix, counterState.yearMonth, seq);
+  const isPureWallet =
+    input.method === 'wallet' &&
+    !(Number(input.cashAmount) > 0) &&
+    !(Number(input.mpesaAmount) > 0);
+  const receiptNumber =
+    isPureWallet
+      ? formatWalletReceiptNumber(counterState.codePrefix, counterState.yearMonth, seq)
+      : formatReceiptNumber(counterState.codePrefix, counterState.yearMonth, seq);
 
   const receiptId = input.paymentId ? `rcp_${input.paymentId}` : adminDb.collection('receipts').doc().id;
   const receiptRef = adminDb.collection('receipts').doc(receiptId);
@@ -124,6 +137,18 @@ export function commitReceiptIssueInTx(
     method: input.method,
     amount: Number(input.amount) || 0,
     discountSettled: Number(input.discountSettled) || 0,
+    ...(input.walletAmount !== undefined ? { walletAmount: Number(input.walletAmount) || 0 } : {}),
+    ...(input.cashAmount !== undefined ? { cashAmount: Number(input.cashAmount) || 0 } : {}),
+    ...(input.mpesaAmount !== undefined ? { mpesaAmount: Number(input.mpesaAmount) || 0 } : {}),
+    ...(input.loyaltyDiscountAmount !== undefined
+      ? { loyaltyDiscountAmount: Number(input.loyaltyDiscountAmount) || 0 }
+      : {}),
+    ...(input.loyaltyPointsUsed !== undefined
+      ? { loyaltyPointsUsed: Number(input.loyaltyPointsUsed) || 0 }
+      : {}),
+    ...(Array.isArray(input.allocations) && input.allocations.length > 0
+      ? { allocations: input.allocations }
+      : {}),
     currency: input.currency || 'KES',
     mpesaReceiptNumber: input.mpesaReceiptNumber || null,
     mpesaCheckoutRequestId: input.mpesaCheckoutRequestId || null,

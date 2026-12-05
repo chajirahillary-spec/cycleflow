@@ -1142,6 +1142,120 @@ export const DEFAULT_SETTINGS_CONTENT: EgertonSettingsContent = {
   secondaryColor: '#174D3A',
 };
 
+export const DEFAULT_NOT_FOUND_CONTENT = {
+  badge: 'Trailhead 404',
+  headline: 'Off the Mapped Trail',
+  description:
+    "This story, route, or destination could not be found on the Egerton Campus Cruisers map. Let's get you back onto clear singletrack.",
+  primaryButtonText: 'Back to Home',
+  primaryButtonUrl: '/egerton',
+  secondaryButtonText: 'Rides & Trails',
+  secondaryButtonUrl: '/egerton/rides',
+  portalButtonText: 'Explore Bikes',
+  portalButtonUrl: '/portal/egerton',
+};
+
+export const DEFAULT_PLATFORM_NAV_CONTENT = {
+  brandName: 'Cycleflow',
+  brandTag: 'Rental OS',
+  logoUrl: '',
+  links: [
+    {
+      label: 'Solutions',
+      href: '/bike-rental-management-software',
+      isVisible: true,
+      children: [
+        {
+          id: 'sol-1',
+          label: 'Rental Management Software',
+          description: 'All-in-one operations, bookings, fleet, and counter POS',
+          href: '/bike-rental-management-software',
+          isVisible: true,
+        },
+        {
+          id: 'sol-2',
+          label: 'Bike Fleet Management',
+          description: 'Wear tracking, rotation logic, and maintenance work orders',
+          href: '/bike-fleet-management',
+          isVisible: true,
+        },
+        {
+          id: 'sol-3',
+          label: 'Online Booking Engine',
+          description: 'Real-time inventory locks and self-service rider portals',
+          href: '/bike-rental-booking-software',
+          isVisible: true,
+        },
+      ],
+    },
+    { label: 'Features', href: '/features', isVisible: true },
+    { label: 'Pricing', href: '/pricing', isVisible: true },
+    { label: 'Guides & Blog', href: '/blog', isVisible: true },
+    { label: 'About', href: '/about', isVisible: true },
+    { label: 'Contact', href: '/contact', isVisible: true },
+  ],
+  loginText: 'Log In',
+  loginHref: '/login',
+  ctaText: 'Get Started',
+  ctaHref: '/signup',
+};
+
+export const DEFAULT_PLATFORM_FOOTER_CONTENT = {
+  brandName: 'Cycleflow',
+  logoUrl: '',
+  description:
+    'Cycleflow is modern bike rental management software engineered for fleet operators, rental shops, and community mobility hubs. Streamline bookings, maintain bikes, and run your counter point of sale from one unified platform.',
+  contactEmail: 'support@cycleflow.site',
+  locationText: 'Global Cloud Infrastructure • East Africa Operations',
+  columns: [
+    {
+      title: 'Solutions',
+      links: [
+        { label: 'Bike Rental Management', href: '/bike-rental-management-software' },
+        { label: 'Bike Fleet Management', href: '/bike-fleet-management' },
+        { label: 'Online Booking Software', href: '/bike-rental-booking-software' },
+        { label: 'Full Feature Index', href: '/features' },
+        { label: 'Pricing & Plans', href: '/pricing' },
+      ],
+    },
+    {
+      title: 'Rental Guides',
+      links: [
+        { label: 'All Guides & Articles', href: '/blog' },
+        { label: 'Managing a Rental Business', href: '/blog/how-to-manage-a-bike-rental-business' },
+        { label: 'Preventing Double Bookings', href: '/blog/how-to-prevent-double-bookings-in-bike-rentals' },
+        { label: 'Rental Pricing Strategies', href: '/blog/bike-rental-pricing-strategies' },
+      ],
+    },
+    {
+      title: 'Company',
+      links: [
+        { label: 'About Cycleflow', href: '/about' },
+        { label: 'Contact Us', href: '/contact' },
+        { label: 'Operator Login', href: '/login' },
+        { label: 'Create Account', href: '/signup' },
+      ],
+    },
+  ],
+  copyrightText: '© 2026 Cycleflow. All rights reserved.',
+  bottomNote: 'Engineered for modern rental fleets and outdoor mobility hubs.',
+};
+
+const EMPTY_PLATFORM_MARKETING_DEFAULT = {
+  heroBadge: 'Cycleflow Operating System',
+  heroHeadline: 'Purpose-built software for modern bike rental fleets',
+  heroDescription:
+    'Streamline reservations, fleet maintenance, loyalty programs, and M-Pesa / cash point-of-sale from one unified platform.',
+  heroPrimaryCtaText: 'Start Free 14-Day Trial',
+  heroPrimaryCtaLink: '/signup',
+  heroSecondaryCtaText: 'Explore Features',
+  heroSecondaryCtaLink: '/features',
+  contactEmail: 'support@cycleflow.site',
+  contactPhone: '+254 700 000 000',
+  contactLocation: 'Global Cloud Infrastructure • East Africa Operations',
+  contactHours: 'Mon–Sun: 07:00 – 20:00 EAT',
+};
+
 // ── UNIFIED CMS DEFAULT STORE ─────────────────────────────────────────────────
 
 export const DEFAULT_CMS_CONTENT_MAP: EgertonCmsDocMap = {
@@ -1154,6 +1268,47 @@ export const DEFAULT_CMS_CONTENT_MAP: EgertonCmsDocMap = {
   gallery: DEFAULT_GALLERY_CONTENT,
   blog: DEFAULT_BLOG_CONTENT,
   settings: DEFAULT_SETTINGS_CONTENT,
+  notFound: DEFAULT_NOT_FOUND_CONTENT,
+  platform_nav: DEFAULT_PLATFORM_NAV_CONTENT,
+  platform_footer: DEFAULT_PLATFORM_FOOTER_CONTENT,
+  platform_about: {
+    ...EMPTY_PLATFORM_MARKETING_DEFAULT,
+    heroBadge: 'Our Purpose & Engineering Philosophy',
+    heroHeadline: 'Software built by people who have actually worked at the rental counter',
+    heroDescription:
+      'We founded Cycleflow because generic scheduling tools and messy spreadsheets fail the moment a bike gets a flat tire 5 miles away or 30 walk-in tourists arrive all at once.',
+  },
+  platform_features: {
+    ...EMPTY_PLATFORM_MARKETING_DEFAULT,
+    heroBadge: 'Platform Capabilities',
+    heroHeadline: 'Every operational module your rental fleet needs',
+    heroDescription:
+      'Atomic inventory locks, real-time wear rotation, workshop tickets, customer loyalty, and M-Pesa/cash settlement.',
+  },
+  platform_pricing: {
+    ...EMPTY_PLATFORM_MARKETING_DEFAULT,
+    heroBadge: '0% Booking Commission',
+    heroHeadline: 'Simple, predictable plans that scale with your fleet',
+    heroDescription:
+      '0% booking fees, unlimited reservations, and a 14-day free trial on every plan.',
+  },
+  platform_contact: {
+    ...EMPTY_PLATFORM_MARKETING_DEFAULT,
+    heroBadge: 'Direct Support & Inquiries',
+    heroHeadline: 'Get in touch with the Cycleflow team',
+    heroDescription:
+      "Have questions about onboarding your fleet, custom hardware integrations, or enterprise multi-station deployments? We're here to help.",
+  },
+  platform_blog: {
+    ...EMPTY_PLATFORM_MARKETING_DEFAULT,
+    heroBadge: 'Editorial & Operational Knowledge',
+    heroHeadline: 'The Bike Rental Playbook',
+    heroDescription:
+      'Actionable operational strategies, fleet maintenance benchmarks, and pricing tactics written specifically for commercial bike rental businesses.',
+  },
+  platform_landing: {
+    ...EMPTY_PLATFORM_MARKETING_DEFAULT,
+  },
 };
 
 

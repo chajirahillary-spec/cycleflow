@@ -97,7 +97,7 @@ export default function OnboardingPage() {
 
       const data = await res.json();
       switchBusiness(data.businessId);
-      router.push('/fleet/register');
+      router.push('/settings?onboarding=pending');
     } catch (err: any) {
       console.error('Onboarding failed:', err);
       setError(err.message || 'Failed to set up organization.');
@@ -107,7 +107,7 @@ export default function OnboardingPage() {
   };
 
   return (
-    <AdminGuard>
+    <AdminGuard requiredRole="owner">
       <div className="min-h-screen bg-[#F8F7F3] flex flex-col justify-center py-12 sm:px-6 lg:px-8">
         <div className="sm:mx-auto sm:w-full sm:max-w-md text-center">
           <div className="inline-flex items-center justify-center w-12 h-12 rounded-xl bg-[#087F5B] text-white shadow-md mb-4">

@@ -1,17 +1,22 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
-import { collection, onSnapshot, query, where } from 'firebase/firestore';
+import { collection, doc, onSnapshot, query, where } from 'firebase/firestore';
 import {
   AlertTriangle,
   Banknote,
+  CalendarClock,
   CheckCircle2,
+  Clock,
   Lock,
+  Phone,
   QrCode,
   ShieldCheck,
+  Smartphone,
   Unlock,
   UserCheck,
+  Wrench,
   X,
   XCircle,
 } from 'lucide-react';
@@ -20,574 +25,1153 @@ import { useAuth } from '@/context/AuthContext';
 import { useTenant } from '@/context/TenantContext';
 import { useToast } from '@/context/ToastContext';
 import { useOperationalData } from '@/context/OperationalDataContext';
-import { Booking, GroupCheckout } from '@/lib/types';
+import { Booking, Bike, GroupCheckout, PaymentObligation } from '@/lib/types';
 import { calculateFare } from '@/lib/pricing';
 import { getFastIdToken } from '@/lib/swrCache';
-import { MPESA_RECEIPT_REGEX, normalizeMpesaReceipt } from '@/lib/mpesa/receipt';
-import { formatKenyaDateTime, getKenyaDateString, getKenyaTimeString, toKenyaISOString } from '@/lib/kenyaTime';
+import {
+  formatKenyaDateTime,
+  formatKenyaTime,
+  getKenyaDateString,
+  getKenyaTimeString,
+  toKenyaISOString,
+} from '@/lib/kenyaTime';
+import { addDaysToDateStr, toDateSafe } from '@/lib/orgTime';
 import TimeSelector, { getSameDayMinTime, validateTimeValue } from '@/components/common/TimeSelector';
 import { LEADER_PRESENT_WINDOW_MINUTES } from '@/lib/groupCheckout';
 
 const QRScannerModal = dynamic(() => import('@/components/common/QRScannerModal'), { ssr: false });
 
-const CONDITIONS = ['Good condition', 'Minor issue', 'Requires maintenance', 'Damaged'];
+const ACCESSORY_OPTIONS = ['Helmet', 'Lock', 'Lights', 'Reflective Vest', 'Key'];
+const CONDITIONS_BY_STATUS: Record<'RETURNED' | 'DAMAGED' | 'INSPECTION', string[]> = {
+  RETURNED: ['Good condition', 'Minor wear'],
+  INSPECTION: ['Under inspection', 'Requires maintenance', 'Brake / gear check needed'],
+  DAMAGED: ['Damaged - Needs Repair', 'Flat tire', 'Chain / Gear issue', 'Frame / wheel damage'],
+};
 
 interface RowState {
   checked: boolean;
+  outcome: 'RETURNED' | 'DAMAGED' | 'INSPECTION';
   condition: string;
+  missingAccessories: string[];
   notes: string;
   damageFee: string;
+  damageCategory: string;
+  damageSeverity: 'NON_CUSTOMER' | 'MINOR_ACCIDENTAL' | 'SIGNIFICANT' | 'SEVERE';
+  preExistingSuspected: boolean;
+  customerRelatedSuspected: boolean;
+  customReturnTime: string;
+  useCustomTime: boolean;
   scanned: boolean;
 }
 
-const emptyRow = (): RowState => ({ checked: false, condition: CONDITIONS[0], notes: '', damageFee: '', scanned: false });
-
-const inputCls =
-  'block w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#174A3A]/20 focus:border-[#174A3A] transition-all';
-
-function tsToMs(ts: any): number {
-  if (!ts) return 0;
-  if (typeof ts.toMillis === 'function') return ts.toMillis();
-  if (typeof ts.toDate === 'function') return ts.toDate().getTime();
-  return new Date(ts).getTime() || 0;
-}
+const emptyRow = (): RowState => ({
+  checked: false,
+  outcome: 'RETURNED',
+  condition: CONDITIONS_BY_STATUS.RETURNED[0],
+  missingAccessories: [],
+  notes: '',
+  damageFee: '',
+  damageCategory: 'Brake / Gear / Chain Issue',
+  damageSeverity: 'NON_CUSTOMER',
+  preExistingSuspected: false,
+  customerRelatedSuspected: false,
+  customReturnTime: '',
+  useCustomTime: false,
+  scanned: false,
+});
 
 interface GroupReturnModalProps {
   group: GroupCheckout;
   onClose: () => void;
 }
 
-/**
- * Group return & collateral release.
- *  1. Confirm the leader is physically present (ID/collateral shown for matching, headcount recorded).
- *  2. Tick each bike that came back (optional QR scan), record its condition, settle the combined payment.
- *  3. Hand back the collateral only after every bike is back and paid.
- */
 export default function GroupReturnModal({ group, onClose }: GroupReturnModalProps) {
   const { user } = useAuth();
-  const { currentBusiness, hasPerm, formatCurrency } = useTenant();
+  const { currentBusiness, formatCurrency, hasPerm } = useTenant();
   const { showSuccess, showError } = useToast();
-  const { bikes: allBikes } = useOperationalData();
+  const { bikes, applyOptimisticBookingPatch } = useOperationalData();
+  const tz = currentBusiness?.timezone;
 
-  const businessId = currentBusiness?.id || group.businessId;
+  // Live Firestore document states so updates reflect immediately without page reload!
+  const [liveGroup, setLiveGroup] = useState<GroupCheckout>(group);
+  const [childBookings, setChildBookings] = useState<Booking[]>([]);
+  const [obligations, setObligations] = useState<PaymentObligation[]>([]);
 
-  const [bookings, setBookings] = useState<Booking[]>([]);
-  const [rows, setRows] = useState<Record<string, RowState>>({});
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  // Step 1
+  // Step 1: Leader Presence & Arrival Time
   const [leaderVerified, setLeaderVerified] = useState(false);
-  const [headcount, setHeadcount] = useState('');
-  const [confirming, setConfirming] = useState(false);
+  const [headcount, setHeadcount] = useState(String(group.declaredHeadcount || group.bikeCount));
+  const [leaderArrivalTime, setLeaderArrivalTime] = useState(() => getKenyaTimeString(new Date(), tz));
+  const [confirmingLeader, setConfirmingLeader] = useState(false);
 
-  // Step 2
-  const [returnTime, setReturnTime] = useState(() => getKenyaTimeString());
-  const [payNow, setPayNow] = useState(true);
-  const [payMethod, setPayMethod] = useState<'cash' | 'mpesa'>('cash');
-  const [payRef, setPayRef] = useState('');
-  const [returning, setReturning] = useState(false);
+  // Return Extension Panel
+  const [extendOpen, setExtendOpen] = useState(false);
+  const [extendDate, setExtendDate] = useState(() => getKenyaDateString(new Date(), tz));
+  const [extendTime, setExtendTime] = useState(() => getKenyaTimeString(new Date(), tz));
+  const [extendReason, setExtendReason] = useState('');
+  const [extending, setExtending] = useState(false);
+
+  // Step 2: Interactive Check-In States
+  const [rows, setRows] = useState<Record<string, RowState>>({});
+  const [returnTime, setReturnTime] = useState(() => getKenyaTimeString(new Date(), tz));
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [returning, setReturning] = useState(false);
 
-  // Step 3
-  const [handed, setHanded] = useState<Record<string, boolean>>({});
-  const [handedInPerson, setHandedInPerson] = useState(false);
+  // Lost Bike Workflow
+  const [lostBookingId, setLostBookingId] = useState<string | null>(null);
+  const [lostNotes, setLostNotes] = useState('');
+  const [reportingLost, setReportingLost] = useState(false);
+
+  // Step 3: Flexible Payment Dashboard (STK Push + Cash per Obligation)
+  const [phoneInputs, setPhoneInputs] = useState<Record<string, string>>({});
+  const [cashAmounts, setCashAmounts] = useState<Record<string, string>>({});
+  const [payingObId, setPayingObId] = useState<string | null>(null);
+  const [stkStates, setStkStates] = useState<
+    Record<string, { checkoutRequestId: string; status: 'PENDING' | 'SUCCESS' | 'FAILED'; message?: string }>
+  >({});
+  const pollTimersRef = useRef<Record<string, ReturnType<typeof setInterval>>>({});
+
+  // Step 4: Collateral Release Gate
+  const [handedToLeader, setHandedToLeader] = useState(false);
+  const [ownerOverrideUnpaid, setOwnerOverrideUnpaid] = useState(false);
   const [releaseNotes, setReleaseNotes] = useState('');
   const [releasing, setReleasing] = useState(false);
-  const [settleMethod, setSettleMethod] = useState<'cash' | 'mpesa'>('cash');
-  const [settleRef, setSettleRef] = useState('');
-  const [settling, setSettling] = useState(false);
 
-  useEffect(() => {
-    const t = setInterval(() => setNowMs(Date.now()), 20000);
-    return () => clearInterval(t);
-  }, []);
+  const canReturn = hasPerm('GROUP_CHECKOUT_RETURN');
+  const canRelease = hasPerm('RELEASE_COLLATERAL');
+  const canReportLost = hasPerm('GROUP_CHECKOUT_REPORT_LOST');
+  const canExtend = hasPerm('UPDATE_BOOKING');
+  const isOwnerOrManager = hasPerm('MANAGE_BOOKINGS');
 
-  // Live bookings of this group (two equality filters: no composite index required, satisfies security rules)
+  // 1) Live listener on parent groupCheckouts doc (critical fix for Step 1 -> Step 2 transition!)
   useEffect(() => {
+    setLiveGroup(group);
+    if (!db || !group?.id) return;
+    const unsub = onSnapshot(doc(db, 'groupCheckouts', group.id), (snap) => {
+      if (snap.exists()) {
+        setLiveGroup({ id: snap.id, ...snap.data() } as GroupCheckout);
+      }
+    });
+    return () => unsub();
+  }, [group]);
+
+  // 2) Live listener on child bookings
+  useEffect(() => {
+    if (!db || !group?.id) return;
     const q = query(
       collection(db, 'bookings'),
       where('businessId', '==', group.businessId),
       where('groupCheckoutId', '==', group.id)
     );
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        const list: Booking[] = [];
-        snap.forEach((d) => list.push({ id: d.id, ...d.data() } as Booking));
-        list.sort((a, b) => String(a.bikeCode).localeCompare(String(b.bikeCode), undefined, { numeric: true }));
-        setBookings(list);
-      },
-      (err) => console.error('Group bookings listener error:', err)
-    );
+    const unsub = onSnapshot(q, (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as Booking));
+      setChildBookings(list);
+      setRows((prev) => {
+        const next: Record<string, RowState> = { ...prev };
+        for (const b of list) {
+          if (!next[b.id]) next[b.id] = emptyRow();
+        }
+        return next;
+      });
+    });
     return () => unsub();
   }, [group.id, group.businessId]);
 
-  const rowOf = (id: string): RowState => rows[id] || emptyRow();
-  const patchRow = (id: string, patch: Partial<RowState>) =>
-    setRows((prev) => ({ ...prev, [id]: { ...(prev[id] || emptyRow()), ...patch } }));
+  // 3) Live listener on paymentObligations
+  useEffect(() => {
+    if (!db || !group?.id) return;
+    const q = query(
+      collection(db, 'paymentObligations'),
+      where('businessId', '==', group.businessId),
+      where('groupCheckoutId', '==', group.id)
+    );
+    const unsub = onSnapshot(q, (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as PaymentObligation));
+      list.sort((a, b) => a.id.localeCompare(b.id));
+      setObligations(list);
+      setPhoneInputs((prev) => {
+        const next = { ...prev };
+        for (const ob of list) {
+          if (next[ob.id] === undefined) next[ob.id] = ob.payerPhone || '';
+        }
+        return next;
+      });
+      setCashAmounts((prev) => {
+        const next = { ...prev };
+        for (const ob of list) {
+          if (next[ob.id] === undefined && ob.balanceRemaining > 0) {
+            next[ob.id] = String(ob.balanceRemaining);
+          }
+        }
+        return next;
+      });
+    });
+    return () => unsub();
+  }, [group.id, group.businessId]);
 
-  const confirmedAtMs = tsToMs(group.leaderPresentConfirmedAt);
-  const presenceMinutesLeft = confirmedAtMs
-    ? Math.max(0, LEADER_PRESENT_WINDOW_MINUTES - Math.floor((nowMs - confirmedAtMs) / 60000))
-    : 0;
-  const leaderConfirmed = Boolean(confirmedAtMs) && presenceMinutesLeft > 0;
+  // Cleanup STK polling timers on unmount
+  useEffect(() => {
+    const timers = pollTimersRef.current;
+    return () => {
+      Object.values(timers).forEach(clearInterval);
+    };
+  }, []);
 
-  const outBookings = bookings.filter((b) => b.bookingStatus === 'ACTIVE');
-  const returnedBookings = bookings.filter((b) => b.bookingStatus === 'COMPLETED' || b.bookingStatus === 'PAYMENT_PENDING');
-  const lostBookingIds = new Set((group.returns || []).filter((r) => r.outcome === 'LOST').map((r) => r.bookingId));
-  const lostBookings = bookings.filter((b) => lostBookingIds.has(b.id));
-  const unpaidBookings = returnedBookings.filter((b) => b.paymentStatus !== 'PAID');
-  const startedAt = group.startedAt?.toDate ? group.startedAt.toDate() : new Date(tsToMs(group.startedAt));
-  const checkedOut = outBookings.filter((b) => rowOf(b.id).checked);
+  const startedAt = useMemo(() => toDateSafe(liveGroup.startedAt), [liveGroup.startedAt]);
+  const originalExpectedAt = useMemo(
+    () => toDateSafe(liveGroup.originalScheduledEndAt),
+    [liveGroup.originalScheduledEndAt]
+  );
+  const currentExpectedAt = useMemo(
+    () => toDateSafe(liveGroup.scheduledEndAt),
+    [liveGroup.scheduledEndAt]
+  );
+  const leaderArrivedDate = useMemo(
+    () => toDateSafe(liveGroup.leaderArrivedAt),
+    [liveGroup.leaderArrivedAt]
+  );
 
-  const returnDate = useMemo(() => new Date(toKenyaISOString(getKenyaDateString(), returnTime)), [returnTime]);
+  // Presence expiry ticker
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNowTick(Date.now()), 15_000);
+    return () => clearInterval(t);
+  }, []);
 
-  const estimateFor = (b: Booking): number => {
-    const start = b.actualStartAt?.toDate?.() ?? b.scheduledStartAt?.toDate?.() ?? startedAt;
+  const leaderConfirmedMs = toDateSafe(liveGroup.leaderPresentConfirmedAt)?.getTime() ?? 0;
+  const presenceRemainingMs =
+    leaderConfirmedMs > 0
+      ? Math.max(0, leaderConfirmedMs + LEADER_PRESENT_WINDOW_MINUTES * 60_000 - nowTick)
+      : 0;
+  const leaderConfirmed = presenceRemainingMs > 0;
+
+  const activeBookings = useMemo(
+    () => childBookings.filter((b) => b.bookingStatus === 'ACTIVE'),
+    [childBookings]
+  );
+  const returnedOrClosedBookings = useMemo(
+    () => childBookings.filter((b) => b.bookingStatus !== 'ACTIVE'),
+    [childBookings]
+  );
+  const lostBookingIds = useMemo(
+    () =>
+      new Set(
+        (liveGroup.returns || []).filter((r) => r.outcome === 'LOST').map((r) => r.bookingId)
+      ),
+    [liveGroup.returns]
+  );
+
+  const selectedBookings = activeBookings.filter((b) => rows[b.id]?.checked);
+
+  const batchReturnDate = useMemo(() => {
     try {
-      return calculateFare(start, returnDate, b.rentalType === 'daily').totalFare;
+      const today = getKenyaDateString(new Date(), tz);
+      return new Date(toKenyaISOString(today, returnTime, tz));
     } catch {
-      return 0;
+      return new Date();
     }
+  }, [returnTime, tz]);
+
+  const computeRowReturnDate = (row: RowState): Date => {
+    if (row.useCustomTime && row.customReturnTime) {
+      try {
+        const today = getKenyaDateString(new Date(), tz);
+        return new Date(toKenyaISOString(today, row.customReturnTime, tz));
+      } catch {
+        return batchReturnDate;
+      }
+    }
+    return batchReturnDate;
   };
 
-  const checkedTotal = checkedOut.reduce((sum, b) => sum + estimateFor(b) + (Number(rowOf(b.id).damageFee) || 0), 0);
-  const unpaidTotal = unpaidBookings.reduce((sum, b) => sum + (Number(b.totalFare) || Number(b.amountExpected) || 0), 0);
+  const selectedFares = useMemo(() => {
+    return selectedBookings.map((b) => {
+      const r = rows[b.id] || emptyRow();
+      const s = toDateSafe(b.actualStartAt || b.scheduledStartAt) || startedAt || new Date();
+      const endD = computeRowReturnDate(r);
+      const calc = calculateFare(s, endD, b.rentalType === 'daily');
+      const extra = Math.max(0, Number(r.damageFee) || 0);
+      return {
+        booking: b,
+        durationMinutes: calc.durationMinutes,
+        base: calc.totalFare,
+        extra,
+        total: Number((calc.totalFare + extra).toFixed(2)),
+      };
+    });
+  }, [selectedBookings, rows, batchReturnDate, startedAt, tz]);
 
-  const callGroup = async (action: string, payload: Record<string, any>) => {
-    if (!user) throw new Error('You are signed out. Please sign in again.');
+  const selectedCheckInTotal = useMemo(
+    () => selectedFares.reduce((s, f) => s + f.total, 0),
+    [selectedFares]
+  );
+
+  const unpaidObligations = useMemo(
+    () => obligations.filter((o) => o.status !== 'PAID' && o.status !== 'WAIVED'),
+    [obligations]
+  );
+  const unpaidBookings = useMemo(
+    () => childBookings.filter((b) => !lostBookingIds.has(b.id) && b.paymentStatus !== 'PAID'),
+    [childBookings, lostBookingIds]
+  );
+
+  const totalGroupFare = useMemo(() => {
+    if (liveGroup.paymentSummary?.totalFare) return liveGroup.paymentSummary.totalFare;
+    const sumB = childBookings
+      .filter((b) => !lostBookingIds.has(b.id))
+      .reduce((s, b) => s + (Number(b.totalFare) || 0), 0);
+    return sumB || obligations.reduce((s, o) => s + (Number(o.allocatedAmount) || 0), 0);
+  }, [liveGroup.paymentSummary, childBookings, lostBookingIds, obligations]);
+
+  const totalPaidAmount = useMemo(() => {
+    if (obligations.length > 0) {
+      return obligations.reduce((s, o) => s + (Number(o.paidAmount) || 0), 0);
+    }
+    return childBookings.reduce((s, b) => s + (Number(b.paidCashAmount) || 0), 0);
+  }, [obligations, childBookings]);
+
+  const totalOutstanding = Math.max(0, Number((totalGroupFare - totalPaidAmount).toFixed(2)));
+  const allAccountedFor = childBookings.length > 0 && activeBookings.length === 0;
+  const allPaymentsSettled =
+    obligations.length > 0 ? unpaidObligations.length === 0 : unpaidBookings.length === 0;
+
+  const canReleaseNow =
+    canRelease &&
+    allAccountedFor &&
+    (allPaymentsSettled || (isOwnerOrManager && ownerOverrideUnpaid && releaseNotes.trim().length > 0)) &&
+    (lostBookingIds.size === 0 || (isOwnerOrManager && releaseNotes.trim().length > 0)) &&
+    handedToLeader;
+
+  const callGroupApi = async (body: Record<string, any>) => {
+    if (!user) throw new Error('Please sign in first.');
     const token = await getFastIdToken(user);
-    const res = await fetch(`/api/group-checkouts/${group.id}`, {
+    const res = await fetch(`/api/group-checkouts/${liveGroup.id}`, {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
-        'x-business-id': businessId,
+        'x-business-id': liveGroup.businessId,
       },
-      body: JSON.stringify({ action, ...payload }),
+      body: JSON.stringify(body),
     });
     const data = await res.json().catch(() => ({}));
-    return { ok: res.ok, status: res.status, data };
+    if (!res.ok) throw new Error(data.error || 'Action failed.');
+    return data;
   };
 
-  // ── Step 1 ────────────────────────────────────────────────────────────────
   const handleConfirmLeader = async () => {
-    const people = Math.floor(Number(headcount));
-    if (!leaderVerified) return showError('Tick the box to confirm the leader is present and matches the ID.');
-    if (!Number.isFinite(people) || people < 0) return showError('Enter how many group members came back with the leader.');
-    setConfirming(true);
+    const err = validateTimeValue(leaderArrivalTime, {
+      kind: 'return',
+      min: getSameDayMinTime(startedAt, tz),
+      timezone: tz,
+    });
+    if (err) {
+      showError(err);
+      return;
+    }
+    setConfirmingLeader(true);
     try {
-      const { ok, data } = await callGroup('confirm-leader-present', { leaderVerified: true, headcount: people });
-      if (!ok) throw new Error(data.error || 'Could not confirm leader presence.');
-      showSuccess('Leader presence confirmed. You can now check bikes in.');
-    } catch (err: any) {
-      showError(err.message || 'Could not confirm leader presence.');
+      const today = getKenyaDateString(new Date(), tz);
+      await callGroupApi({
+        action: 'confirm-leader-present',
+        leaderVerified,
+        headcount: Number(headcount),
+        leaderArrivedAt: toKenyaISOString(today, leaderArrivalTime, tz),
+      });
+      showSuccess('Leader presence & arrival time confirmed. Bike check-in unlocked.');
+    } catch (e: any) {
+      showError(e.message || 'Could not confirm leader.');
     } finally {
-      setConfirming(false);
+      setConfirmingLeader(false);
     }
   };
 
-  // ── Step 2 ────────────────────────────────────────────────────────────────
-  const handleReturn = async () => {
-    if (checkedOut.length === 0) return showError('Tick the bikes that have been returned.');
-    const timeErr = validateTimeValue(returnTime, { min: getSameDayMinTime(startedAt) });
-    if (timeErr) return showError(timeErr);
-    for (const b of checkedOut) {
-      const r = rowOf(b.id);
-      if (r.condition !== CONDITIONS[0] && !r.notes.trim()) {
-        return showError(`Describe the condition issue for ${b.bikeCode}.`);
-      }
+  const handleExtendReturn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!extendTime || !extendDate) return;
+    setExtending(true);
+    try {
+      const newExpectedReturnAt = toKenyaISOString(extendDate, extendTime, tz);
+      await callGroupApi({
+        action: 'extend-return',
+        newExpectedReturnAt,
+        reason: extendReason.trim() || 'Authorized group ride extension',
+      });
+      showSuccess('Expected return time extended and audit trail recorded.');
+      setExtendOpen(false);
+      setExtendReason('');
+    } catch (e: any) {
+      showError(e.message || 'Failed to extend return time.');
+    } finally {
+      setExtending(false);
     }
-    let cleanPayRef = '';
-    if (payNow && payMethod === 'mpesa') {
-      const normalized = normalizeMpesaReceipt(payRef);
-      if (!normalized || !MPESA_RECEIPT_REGEX.test(normalized)) {
-        return showError('Enter the exact 10-character M-Pesa SMS receipt code (e.g. UA28K7XYZ1).');
+  };
+
+  const handleCheckInSelected = async () => {
+    if (selectedBookings.length === 0) {
+      showError('Select at least one bike to check in.');
+      return;
+    }
+    const batchTimeErr = validateTimeValue(returnTime, {
+      kind: 'return',
+      min: getSameDayMinTime(startedAt, tz),
+      timezone: tz,
+    });
+    if (batchTimeErr) {
+      showError(batchTimeErr);
+      return;
+    }
+
+    for (const b of selectedBookings) {
+      const r = rows[b.id] || emptyRow();
+      if (r.useCustomTime && r.customReturnTime) {
+        const bStart = toDateSafe(b.actualStartAt || b.scheduledStartAt) || startedAt;
+        const rowErr = validateTimeValue(r.customReturnTime, {
+          kind: 'return',
+          min: getSameDayMinTime(bStart, tz),
+          timezone: tz,
+        });
+        if (rowErr) {
+          showError(`${b.bikeCode}: ${rowErr}`);
+          return;
+        }
       }
-      cleanPayRef = normalized;
     }
 
     setReturning(true);
     try {
-      const { ok, data } = await callGroup('return', {
-        actualReturnAt: toKenyaISOString(getKenyaDateString(), returnTime),
-        paid: payNow,
-        paymentMethod: payMethod,
-        paymentReference: cleanPayRef,
-        items: checkedOut.map((b) => {
-          const r = rowOf(b.id);
-          return {
-            bookingId: b.id,
-            returnCondition: r.condition,
-            returnNotes: r.notes.trim(),
-            damageFee: Number(r.damageFee) || 0,
-          };
-        }),
-      });
-      const results: Array<{ bookingId: string; ok: boolean; error?: string }> = data.results || [];
-      const failed = results.filter((x) => !x.ok);
-      const succeeded = results.filter((x) => x.ok);
-      if (succeeded.length > 0) {
-        showSuccess(`${succeeded.length} bike${succeeded.length > 1 ? 's' : ''} returned successfully.`);
-        setRows((prev) => {
-          const next = { ...prev };
-          succeeded.forEach((s) => delete next[s.bookingId]);
-          return next;
+      const today = getKenyaDateString(new Date(), tz);
+      const batchIso = toKenyaISOString(today, returnTime, tz);
+
+      // Optimistically mark selected bikes in OperationalDataContext while API settles
+      selectedBookings.forEach((b) => {
+        applyOptimisticBookingPatch(b.id, {
+          bookingStatus: 'PAYMENT_PENDING',
+          paymentStatus: 'PENDING',
         });
-        setPayRef('');
+      });
+
+      const items = selectedBookings.map((b) => {
+        const r = rows[b.id] || emptyRow();
+        return {
+          bookingId: b.id,
+          outcome: r.outcome,
+          returnCondition: r.condition,
+          requiresMaintenance: r.outcome !== 'RETURNED',
+          missingAccessories: r.missingAccessories,
+          returnNotes: r.notes,
+          damageFee: Number(r.damageFee) || 0,
+          damageCategory: r.outcome !== 'RETURNED' ? r.damageCategory : undefined,
+          damageSeverity: r.outcome !== 'RETURNED' ? r.damageSeverity : undefined,
+          preExistingSuspected: r.outcome !== 'RETURNED' ? r.preExistingSuspected : false,
+          customerRelatedSuspected: r.outcome !== 'RETURNED' ? r.customerRelatedSuspected : false,
+          reportDamageIncident: r.outcome !== 'RETURNED',
+          actualReturnAt: r.useCustomTime && r.customReturnTime
+            ? toKenyaISOString(today, r.customReturnTime, tz)
+            : batchIso,
+        };
+      });
+
+      const res = await callGroupApi({
+        action: 'return',
+        actualReturnAt: batchIso,
+        paid: false,
+        items,
+      });
+
+      const okCount = (res.results || []).filter((x: any) => x.ok).length;
+      const failList = (res.results || []).filter((x: any) => !x.ok);
+
+      if (failList.length > 0 && okCount === 0) {
+        throw new Error(failList[0]?.error || 'Check-in failed.');
       }
-      if (failed.length > 0) {
-        const codeOf = (id: string) => bookings.find((b) => b.id === id)?.bikeCode || id;
-        showError(failed.map((f) => `${codeOf(f.bookingId)}: ${f.error}`).join(' • '));
+
+      // Sync obligations after check-in totals calculate
+      if (user) {
+        const token = await getFastIdToken(user);
+        await fetch(`/api/group-checkouts/${liveGroup.id}/obligations/sync`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'x-business-id': liveGroup.businessId,
+          },
+        }).catch(() => {});
       }
-      if (!ok && failed.length === 0) throw new Error(data.error || 'Return failed.');
-    } catch (err: any) {
-      showError(err.message || 'Return failed.');
+
+      showSuccess(
+        failList.length > 0
+          ? `Checked in ${okCount} bike(s). ${failList.length} failed: ${failList[0]?.error}`
+          : `Checked in ${okCount} bike(s). Proceed to payment settlement below.`
+      );
+    } catch (e: any) {
+      showError(e.message || 'Check-in failed.');
     } finally {
       setReturning(false);
     }
   };
 
-  const handleReportLost = async (b: Booking) => {
-    const notes = window.prompt(`Describe what happened to bike ${b.bikeCode} (it will be marked LOST and the collateral stays held):`);
-    if (!notes || !notes.trim()) return;
-    if (!window.confirm(`Mark ${b.bikeCode} as LOST under group ${group.groupCode}? This cancels its rental and flags the bike as lost.`)) return;
+  const handleReportLost = async () => {
+    if (!lostBookingId || !lostNotes.trim()) return;
+    setReportingLost(true);
     try {
-      const { ok, data } = await callGroup('report-lost', { bookingId: b.id, notes: notes.trim() });
-      if (!ok) throw new Error(data.error || 'Could not report the bike as lost.');
-      showSuccess(`${b.bikeCode} marked as lost. Collateral remains held.`);
-    } catch (err: any) {
-      showError(err.message);
+      await callGroupApi({ action: 'report-lost', bookingId: lostBookingId, notes: lostNotes.trim() });
+      showSuccess('Bike flagged missing/lost. Collateral stays held.');
+      setLostBookingId(null);
+      setLostNotes('');
+    } catch (e: any) {
+      showError(e.message || 'Failed to report missing bike.');
+    } finally {
+      setReportingLost(false);
     }
   };
 
-  const handleQrScanned = (bike: { id: string; bikeCode: string }) => {
-    const booking = outBookings.find((b) => b.bikeId === bike.id);
-    if (!booking) {
-      showError(`${bike.bikeCode} is not currently out under this group.`);
+  const handleSendStkPrompt = async (ob: PaymentObligation) => {
+    if (!user) return;
+    const phone = (phoneInputs[ob.id] ?? ob.payerPhone ?? '').trim();
+    if (!phone) {
+      showError(`Enter M-Pesa phone number for ${ob.payerName}.`);
       return;
     }
-    patchRow(booking.id, { checked: true, scanned: true });
-    showSuccess(`${bike.bikeCode} verified by QR and ticked.`);
-    setScannerOpen(false);
-  };
-
-  // ── Step 3 ────────────────────────────────────────────────────────────────
-  const handleSettlePayments = async () => {
-    let cleanSettleRef = '';
-    if (settleMethod === 'mpesa') {
-      const normalized = normalizeMpesaReceipt(settleRef);
-      if (!normalized || !MPESA_RECEIPT_REGEX.test(normalized)) {
-        return showError('Enter the exact 10-character M-Pesa SMS receipt code (e.g. UA28K7XYZ1).');
-      }
-      cleanSettleRef = normalized;
-    }
-    if (!user) return;
-    setSettling(true);
+    const slug = currentBusiness?.slug || liveGroup.businessId;
+    setPayingObId(ob.id);
     try {
       const token = await getFastIdToken(user);
-      const results = await Promise.all(
-        unpaidBookings.map(async (b) => {
-          const res = await fetch(`/api/bookings/${b.id}`, {
-            method: 'PATCH',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-              'x-business-id': businessId,
-            },
-            body: JSON.stringify({
-              action: 'confirm-payment',
-              paymentMethod: settleMethod,
-              paymentReference: cleanSettleRef,
-            }),
-          });
-          const d = await res.json().catch(() => ({}));
-          return { code: b.bikeCode, ok: res.ok, error: d.error };
-        })
-      );
-      const failed = results.filter((r) => !r.ok);
-      if (failed.length === 0) showSuccess('Group payment confirmed.');
-      else showError(failed.map((f) => `${f.code}: ${f.error || 'failed'}`).join(' • '));
-      setSettleRef('');
-    } catch (err: any) {
-      showError(err.message || 'Could not confirm payment.');
+      const res = await fetch(`/api/portal/${slug}/payments/mpesa`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'x-business-id': liveGroup.businessId,
+        },
+        body: JSON.stringify({
+          groupCheckoutId: liveGroup.id,
+          obligationId: ob.id,
+          phone,
+          amount: ob.balanceRemaining,
+          payerName: ob.payerName,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not initiate M-Pesa prompt.');
+
+      const checkoutRequestId = data.checkoutRequestId;
+      setStkStates((prev) => ({
+        ...prev,
+        [ob.id]: {
+          checkoutRequestId,
+          status: 'PENDING',
+          message: data.message || 'Prompt sent. Waiting for M-Pesa PIN...',
+        },
+      }));
+      showSuccess(`STK Push sent to ${phone} (${formatCurrency(data.amount ?? ob.balanceRemaining)}).`);
+
+      if (pollTimersRef.current[ob.id]) clearInterval(pollTimersRef.current[ob.id]);
+      pollTimersRef.current[ob.id] = setInterval(async () => {
+        try {
+          const pollRes = await fetch(`/api/portal/${slug}/payments/mpesa/${checkoutRequestId}`);
+          const pollData = await pollRes.json().catch(() => ({}));
+          if (pollData.status === 'SUCCESS') {
+            clearInterval(pollTimersRef.current[ob.id]);
+            delete pollTimersRef.current[ob.id];
+            setStkStates((prev) => ({
+              ...prev,
+              [ob.id]: {
+                checkoutRequestId,
+                status: 'SUCCESS',
+                message: `Paid! Receipt ${pollData.mpesaReceiptNumber || ''}`,
+              },
+            }));
+            showSuccess(`${ob.payerName}'s M-Pesa payment confirmed!`);
+          } else if (pollData.status === 'FAILED' || pollData.status === 'CANCELLED' || pollData.status === 'TIMEOUT') {
+            clearInterval(pollTimersRef.current[ob.id]);
+            delete pollTimersRef.current[ob.id];
+            setStkStates((prev) => ({
+              ...prev,
+              [ob.id]: {
+                checkoutRequestId,
+                status: 'FAILED',
+                message: pollData.customerMessage || pollData.resultDesc || 'Prompt did not complete.',
+              },
+            }));
+          }
+        } catch {
+          // keep polling
+        }
+      }, 3000);
+    } catch (e: any) {
+      showError(e.message || 'STK Push failed.');
     } finally {
-      setSettling(false);
+      setPayingObId(null);
     }
   };
 
-  const collateralChecklist = [
-    { key: 'id', label: `${group.collateral?.idType || 'ID'} — ${group.collateral?.idNumber || ''}` },
-    ...(group.collateral?.items || []).map((it, idx) => ({
-      key: `item-${idx}`,
-      label: `${it.description}${it.tag ? ` (tag ${it.tag})` : ''}`,
-    })),
-  ];
-  const allHanded = collateralChecklist.every((c) => handed[c.key]);
-  const bikesAllAccounted = bookings.length > 0 && outBookings.length === 0;
-  const canRelease = group.status === 'ACTIVE' && bikesAllAccounted && unpaidBookings.length === 0;
-  const hasLost = lostBookings.length > 0;
+  const handleRecordCashObligation = async (ob: PaymentObligation) => {
+    if (!user) return;
+    const amt = Number(cashAmounts[ob.id] ?? ob.balanceRemaining);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      showError('Enter a valid cash amount.');
+      return;
+    }
+    const slug = currentBusiness?.slug || liveGroup.businessId;
+    setPayingObId(ob.id);
+    try {
+      const token = await getFastIdToken(user);
+      const res = await fetch(`/api/portal/${slug}/payments/cash`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'x-business-id': liveGroup.businessId,
+        },
+        body: JSON.stringify({
+          groupCheckoutId: liveGroup.id,
+          obligationId: ob.id,
+          amount: amt,
+          payerName: ob.payerName,
+          payerPhone: phoneInputs[ob.id] || ob.payerPhone || undefined,
+          idempotencyKey: `gc_${ob.id}_${Date.now()}`,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not record cash payment.');
+      showSuccess(`Recorded ${formatCurrency(amt)} cash for ${ob.payerName} (${data.reference || 'Paid'}).`);
+    } catch (e: any) {
+      showError(e.message || 'Cash recording failed.');
+    } finally {
+      setPayingObId(null);
+    }
+  };
 
-  const handleRelease = async () => {
-    if (!allHanded) return showError('Tick every item as handed back to the leader.');
-    if (!handedInPerson) return showError('Confirm the items are handed to the leader in person.');
-    if (hasLost && !releaseNotes.trim()) return showError('Add a note explaining why the collateral is released with a bike unaccounted for.');
+  const handleReleaseCollateral = async () => {
     setReleasing(true);
     try {
-      const { ok, data } = await callGroup('release-collateral', { handedToLeader: true, notes: releaseNotes.trim() });
-      if (!ok) throw new Error(data.error || 'Could not release collateral.');
-      showSuccess(`Collateral released. Group ${group.groupCode} is closed.`);
+      await callGroupApi({
+        action: 'release-collateral',
+        handedToLeader: true,
+        ownerOverrideUnpaid,
+        notes: releaseNotes.trim(),
+      });
+      showSuccess(`Collateral released. ${liveGroup.groupCode} closed.`);
       onClose();
-    } catch (err: any) {
-      showError(err.message || 'Could not release collateral.');
+    } catch (e: any) {
+      showError(e.message || 'Could not release collateral.');
     } finally {
       setReleasing(false);
     }
   };
 
-  const declared = group.declaredHeadcount;
-  const confirmedHeadcount = group.leaderPresentHeadcount;
+  const handleScanBike = (bike: Bike) => {
+    const match = activeBookings.find((b) => b.bikeId === bike.id || b.bikeCode?.toUpperCase() === bike.bikeCode?.toUpperCase());
+    if (!match) {
+      showError(`Bike "${bike.bikeCode}" is not awaiting return in this group.`);
+      return;
+    }
+    setRows((prev) => ({
+      ...prev,
+      [match.id]: { ...(prev[match.id] || emptyRow()), checked: true, scanned: true },
+    }));
+    setScannerOpen(false);
+    showSuccess(`${match.bikeCode} selected for check-in.`);
+  };
+
+  const setRowField = (bookingId: string, patch: Partial<RowState>) => {
+    setRows((prev) => ({
+      ...prev,
+      [bookingId]: { ...(prev[bookingId] || emptyRow()), ...patch },
+    }));
+  };
+
+  const paymentModeLabel =
+    liveGroup.paymentMode === 'INDIVIDUAL_PAYS_OWN'
+      ? 'Individual Pays Own Bike'
+      : liveGroup.paymentMode === 'CUSTOM_SPLIT'
+      ? 'Custom Split Payment'
+      : 'Leader Pays All';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 overflow-hidden">
-      <div className="fixed inset-0 bg-stone-900/60 backdrop-blur-sm" onClick={() => { if (!returning && !releasing) onClose(); }} />
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl max-h-[94dvh] flex flex-col relative overflow-hidden border border-stone-200">
-        <div className="px-4 sm:px-6 py-3.5 border-b border-stone-100 bg-stone-50 flex items-center justify-between shrink-0">
+    <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+      <div className="bg-white rounded-2xl border border-stone-200 shadow-2xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden">
+        {/* Top Modal Header */}
+        <div className="px-6 py-4 border-b border-stone-200 flex items-center justify-between bg-[#FDFBF7] shrink-0">
           <div>
-            <h3 className="text-base sm:text-lg font-bold text-stone-900 font-heading">Group Return · {group.groupCode}</h3>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-base font-bold text-stone-900">
+                Group Return & Check-In — {liveGroup.groupCode}
+              </h2>
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800">
+                {returnedOrClosedBookings.length} / {childBookings.length || liveGroup.bikeCount} Accounted
+              </span>
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800">
+                {paymentModeLabel}
+              </span>
+            </div>
             <p className="text-xs text-stone-500 mt-0.5">
-              Leader <strong className="text-stone-700">{group.leader.name}</strong> · {group.leader.phone} · {group.bikeCount} bikes · started{' '}
-              {formatKenyaDateTime(startedAt)}
+              Leader: <strong className="text-stone-800">{liveGroup.leader?.name}</strong> ({liveGroup.leader?.phone}) · Collateral:{' '}
+              {liveGroup.collateral?.idType} {liveGroup.collateral?.idNumber}
             </p>
           </div>
-          <button onClick={onClose} className="p-1.5 rounded-full text-stone-400 hover:text-stone-600 hover:bg-stone-200 cursor-pointer" aria-label="Close">
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-2 rounded-lg text-stone-400 hover:text-stone-700 hover:bg-stone-200/60 transition-colors"
+          >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="p-4 sm:p-6 space-y-5 overflow-y-auto flex-1 custom-scrollbar">
-          {/* Step 1 — leader presence */}
-          <section className={`rounded-2xl border p-4 space-y-3 ${leaderConfirmed ? 'border-emerald-300 bg-emerald-50/50' : 'border-amber-300 bg-amber-50/50'}`}>
-            <div className="flex items-center gap-2">
-              <span className="w-6 h-6 rounded-full bg-[#174A3A] text-white text-xs font-bold inline-flex items-center justify-center">1</span>
-              <h4 className="text-sm font-bold text-stone-900">Confirm the leader is here</h4>
-              {leaderConfirmed && <CheckCircle2 className="w-4 h-4 text-emerald-700" />}
+        {/* Scrollable Body */}
+        <div className="flex-1 overflow-y-auto p-6 space-y-6">
+          {/* Timestamp & Extension Summary Strip */}
+          <div className="rounded-xl border border-stone-200 bg-stone-50 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-stone-600">
+                <Clock className="w-4 h-4 text-emerald-700" />
+                Ride Timeline & Expected Return
+              </div>
+              {canExtend && liveGroup.status === 'ACTIVE' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const baseDate = currentExpectedAt || new Date();
+                    const dStr = getKenyaDateString(baseDate, tz);
+                    setExtendDate(dStr || addDaysToDateStr(getKenyaDateString(new Date(), tz), 0));
+                    const plusHour = new Date(baseDate.getTime() + 60 * 60_000);
+                    setExtendTime(getKenyaTimeString(plusHour, tz));
+                    setExtendOpen((v) => !v);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-stone-300 text-xs font-bold text-stone-800 hover:border-[#174A3A] hover:text-[#174A3A] transition-colors"
+                >
+                  <CalendarClock className="w-3.5 h-3.5" />
+                  {extendOpen ? 'Hide Extension' : 'Extend Return Time'}
+                </button>
+              )}
             </div>
 
-            <div className="grid sm:grid-cols-2 gap-3 text-xs">
-              <div className="rounded-xl bg-white border border-stone-200 p-3 space-y-1">
-                <div className="text-[10px] font-bold text-stone-400 uppercase tracking-wider">Registered leader</div>
-                <div className="font-bold text-stone-900 text-sm">{group.leader.name}</div>
-                <div className="font-mono text-stone-600">{group.leader.phone}</div>
-                {group.leader.registrationNumber && <div className="font-mono text-stone-500">{group.leader.registrationNumber}</div>}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div className="bg-white rounded-lg border border-stone-200 p-2.5">
+                <p className="text-stone-500">Actual Checkout</p>
+                <p className="font-mono font-bold text-stone-900 mt-0.5">
+                  {startedAt ? formatKenyaDateTime(startedAt, tz) : '—'}
+                </p>
               </div>
-              <div className="rounded-xl bg-white border border-stone-200 p-3 space-y-1">
-                <div className="text-[10px] font-bold text-stone-400 uppercase tracking-wider flex items-center gap-1">
-                  <Lock className="w-3 h-3" /> Collateral held
-                </div>
-                <div className="text-stone-900">
-                  <strong>{group.collateral.idType}</strong> <span className="font-mono">{group.collateral.idNumber}</span>
-                </div>
-                <ul className="list-disc list-inside text-stone-600">
-                  {(group.collateral.items || []).map((it, i) => (
-                    <li key={i}>
-                      {it.description}
-                      {it.tag ? <span className="font-mono text-stone-400"> · tag {it.tag}</span> : null}
-                    </li>
-                  ))}
-                </ul>
+              <div className="bg-white rounded-lg border border-stone-200 p-2.5">
+                <p className="text-stone-500">Original Scheduled Return</p>
+                <p className="font-mono font-semibold text-stone-700 mt-0.5">
+                  {originalExpectedAt ? formatKenyaDateTime(originalExpectedAt, tz) : 'Not set'}
+                </p>
+              </div>
+              <div className="bg-white rounded-lg border border-stone-200 p-2.5">
+                <p className="text-stone-500">Updated Expected Return</p>
+                <p className="font-mono font-bold text-emerald-800 mt-0.5">
+                  {currentExpectedAt ? formatKenyaDateTime(currentExpectedAt, tz) : 'Open ended'}
+                </p>
+              </div>
+              <div className="bg-white rounded-lg border border-stone-200 p-2.5">
+                <p className="text-stone-500">Leader Arrived At</p>
+                <p className="font-mono font-bold text-stone-900 mt-0.5">
+                  {leaderArrivedDate ? formatKenyaDateTime(leaderArrivedDate, tz) : 'Awaiting arrival'}
+                </p>
               </div>
             </div>
 
-            {leaderConfirmed ? (
-              <div className="text-xs text-emerald-900 space-y-1">
-                <p className="font-semibold">
-                  Leader confirmed present at {formatKenyaDateTime(group.leaderPresentConfirmedAt?.toDate?.())} · valid for another {presenceMinutesLeft} min.
+            {extendOpen && (
+              <form onSubmit={handleExtendReturn} className="bg-white rounded-xl border border-amber-200 p-4 space-y-3">
+                <p className="text-xs font-bold text-stone-800">
+                  Authorize Group Expected Return Extension (Original timestamp will remain preserved)
                 </p>
-                <p>
-                  Members back with leader: <strong>{confirmedHeadcount ?? '—'}</strong> of <strong>{declared}</strong> who left.
-                  {typeof confirmedHeadcount === 'number' && confirmedHeadcount < declared && (
-                    <span className="text-amber-800 font-semibold"> Headcount is short — check every bike carefully.</span>
-                  )}
-                </p>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                <p className="text-xs text-amber-900">
-                  Bikes can only be checked in while the group leader is physically at the station. Compare the person in front of you with the ID held.
-                </p>
-                <label className="flex items-start gap-2.5 text-xs text-stone-800 cursor-pointer">
+                <TimeSelector
+                  kind="return"
+                  label="New Expected Return Time"
+                  value={extendTime}
+                  onChange={setExtendTime}
+                  dateValue={extendDate}
+                  onDateChange={setExtendDate}
+                  minDate={startedAt ? getKenyaDateString(startedAt, tz) : null}
+                  allowFuture
+                  timezone={tz}
+                  actualStartAt={startedAt}
+                />
+                <div className="flex flex-col sm:flex-row gap-2">
                   <input
-                    type="checkbox"
-                    checked={leaderVerified}
-                    onChange={(e) => setLeaderVerified(e.target.checked)}
-                    className="mt-0.5 w-5 h-5 rounded border-stone-300 text-[#174A3A] focus:ring-[#174A3A] cursor-pointer shrink-0"
+                    type="text"
+                    value={extendReason}
+                    onChange={(e) => setExtendReason(e.target.value)}
+                    placeholder="Reason for extension (e.g., customer called ahead to ride +1 hr)..."
+                    className="flex-1 px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs outline-none focus:border-[#174A3A]"
                   />
-                  <span>
-                    <UserCheck className="w-3.5 h-3.5 inline mr-1 text-emerald-700" />
-                    The group leader is physically present and matches the ID held as collateral.
-                  </span>
-                </label>
-                <div className="flex items-end gap-3">
-                  <div className="flex-1">
-                    <label className="block text-xs font-semibold text-stone-600 mb-1">
-                      Group members who came back with the leader (declared at departure: {declared})
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      value={headcount}
-                      onChange={(e) => setHeadcount(e.target.value)}
-                      className={`${inputCls} font-mono`}
-                    />
-                  </div>
                   <button
-                    type="button"
-                    disabled={confirming || !hasPerm('GROUP_CHECKOUT_RETURN')}
-                    onClick={handleConfirmLeader}
-                    className="min-h-[42px] px-4 rounded-lg bg-[#174A3A] hover:bg-[#123B30] text-white text-xs font-bold disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                    title={!hasPerm('GROUP_CHECKOUT_RETURN') ? 'Requires Check In Group Bikes permission' : undefined}
+                    type="submit"
+                    disabled={extending}
+                    className="px-4 py-2 rounded-lg bg-[#174A3A] text-white text-xs font-bold hover:bg-[#11382B] disabled:opacity-50"
                   >
-                    {confirming ? 'Confirming…' : 'Confirm leader present'}
+                    {extending ? 'Saving...' : 'Save Extension'}
                   </button>
                 </div>
-                {!hasPerm('GROUP_CHECKOUT_RETURN') && (
-                  <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
-                    Read-only view: your account doesn’t have permission to check in Group Check-Out bikes.
+              </form>
+            )}
+
+            {Array.isArray(liveGroup.extensionHistory) && liveGroup.extensionHistory.length > 0 && (
+              <div className="text-[11px] text-stone-600 bg-white rounded-lg border border-stone-200 p-2.5 space-y-1">
+                <p className="font-bold text-stone-700">Extension Audit History ({liveGroup.extensionHistory.length})</p>
+                {liveGroup.extensionHistory.map((ext, i) => (
+                  <p key={i} className="font-mono">
+                    {formatKenyaDateTime(toDateSafe(ext.extendedAt), tz)} · New expected:{' '}
+                    {formatKenyaDateTime(toDateSafe(ext.newExpectedReturnAt), tz)} ({ext.reason || 'Extension'})
                   </p>
-                )}
+                ))}
               </div>
             )}
-          </section>
+          </div>
 
-          {/* Step 2 — bikes */}
-          <section className={`rounded-2xl border border-stone-200 p-4 space-y-4 ${leaderConfirmed ? '' : 'opacity-60'}`}>
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-2">
-                <span className="w-6 h-6 rounded-full bg-[#174A3A] text-white text-xs font-bold inline-flex items-center justify-center">2</span>
-                <h4 className="text-sm font-bold text-stone-900">
-                  Check bikes in <span className="text-stone-400 font-normal">({outBookings.length} still out)</span>
-                </h4>
+          {/* STEP 1: Leader Presence & Arrival Timestamp */}
+          <div
+            className={`rounded-xl border p-4 space-y-3 ${
+              leaderConfirmed ? 'border-emerald-200 bg-emerald-50/50' : 'border-amber-300 bg-amber-50/40'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-stone-800">
+                <UserCheck className="w-4 h-4 text-emerald-700" />
+                Step 1: Group Leader Arrival Verification
               </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={!leaderConfirmed || outBookings.length === 0}
-                  onClick={() => outBookings.forEach((b) => patchRow(b.id, { checked: true }))}
-                  className="min-h-[36px] px-3 rounded-lg border border-stone-200 bg-white text-[11px] font-bold text-stone-700 hover:bg-stone-50 disabled:opacity-40 cursor-pointer"
-                >
-                  Tick all
-                </button>
-                <button
-                  type="button"
-                  disabled={!leaderConfirmed || outBookings.length === 0}
-                  onClick={() => setScannerOpen(true)}
-                  className="min-h-[36px] px-3 rounded-lg border border-emerald-200 bg-emerald-50 text-[11px] font-bold text-emerald-800 hover:bg-emerald-100 disabled:opacity-40 cursor-pointer inline-flex items-center gap-1"
-                >
-                  <QrCode className="w-3.5 h-3.5" /> Scan bike QR
-                </button>
-              </div>
+              {leaderConfirmed ? (
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700">
+                  <CheckCircle2 className="w-4 h-4" />
+                  Leader verified ({Math.ceil(presenceRemainingMs / 60_000)}m active window)
+                </span>
+              ) : (
+                <span className="text-xs font-semibold text-amber-800">
+                  Confirm leader identity before checking in bikes
+                </span>
+              )}
             </div>
 
-            <div className="space-y-2">
-              {bookings.length === 0 && <div className="text-xs text-stone-400 text-center py-4">Loading group bikes…</div>}
-              {bookings.map((b) => {
-                const isOut = b.bookingStatus === 'ACTIVE';
-                const isLost = lostBookingIds.has(b.id);
-                const r = rowOf(b.id);
-                if (!isOut) {
-                  return (
-                    <div key={b.id} className="flex items-center justify-between gap-2 rounded-xl border border-stone-200 bg-stone-50 px-3 py-2 text-xs">
-                      <div>
-                        <span className="font-mono font-bold text-stone-800">{b.bikeCode}</span>{' '}
-                        <span className="text-stone-500">{b.bikeName}</span>
-                      </div>
-                      {isLost ? (
-                        <span className="inline-flex items-center gap-1 font-bold text-red-700">
-                          <XCircle className="w-3.5 h-3.5" /> Reported lost
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-2">
-                          <span className="font-mono text-stone-600">{formatCurrency(Number(b.totalFare) || 0)}</span>
-                          <span
-                            className={`px-2 py-0.5 rounded-md font-bold border ${
-                              b.paymentStatus === 'PAID'
-                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                                : 'bg-pink-50 text-pink-800 border-pink-200'
-                            }`}
-                          >
-                            {b.paymentStatus === 'PAID' ? 'Returned · Paid' : 'Returned · Unpaid'}
-                          </span>
-                        </span>
-                      )}
+            {!leaderConfirmed && liveGroup.status === 'ACTIVE' && (
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-start">
+                  <div className="space-y-2.5 bg-white rounded-xl border border-stone-200 p-3">
+                    <label className="flex items-start gap-2.5 text-xs text-stone-800 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={leaderVerified}
+                        onChange={(e) => setLeaderVerified(e.target.checked)}
+                        className="mt-0.5 rounded border-stone-300 text-[#174A3A] focus:ring-[#174A3A]"
+                      />
+                      <span>
+                        I confirm <strong>{liveGroup.leader?.name}</strong> is physically at the station matching held ID ({liveGroup.collateral?.idType}{' '}
+                        <span className="font-mono">{liveGroup.collateral?.idNumber}</span>).
+                      </span>
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <label className="text-xs font-semibold text-stone-600">Returning riders present:</label>
+                      <input
+                        type="number"
+                        min="0"
+                        max="200"
+                        value={headcount}
+                        onChange={(e) => setHeadcount(e.target.value)}
+                        className="w-20 px-2.5 py-1 bg-stone-50 border border-stone-200 rounded-lg text-xs font-mono"
+                      />
                     </div>
-                  );
-                }
+                  </div>
+                  <TimeSelector
+                    kind="return"
+                    label="Actual Leader Arrival Time"
+                    value={leaderArrivalTime}
+                    onChange={setLeaderArrivalTime}
+                    min={getSameDayMinTime(startedAt, tz)}
+                    timezone={tz}
+                    actualStartAt={startedAt}
+                    canAdjust={canExtend}
+                  />
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={!leaderVerified || confirmingLeader || !canReturn}
+                    onClick={handleConfirmLeader}
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#174A3A] text-white text-xs font-bold hover:bg-[#11382B] disabled:opacity-50"
+                  >
+                    <UserCheck className="w-4 h-4" />
+                    {confirmingLeader ? 'Confirming Arrival...' : 'Confirm Leader Present & Unlock Check-In'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* STEP 2: Interactive Bike Check-In */}
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-stone-800">
+                <ShieldCheck className="w-4 h-4 text-emerald-700" />
+                Step 2: Individual Bike Check-In ({activeBookings.length} awaiting return · {returnedOrClosedBookings.length} processed)
+              </div>
+              {activeBookings.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!leaderConfirmed}
+                    onClick={() => {
+                      const allChecked = activeBookings.every((b) => rows[b.id]?.checked);
+                      setRows((prev) => {
+                        const next = { ...prev };
+                        for (const b of activeBookings) {
+                          next[b.id] = { ...(next[b.id] || emptyRow()), checked: !allChecked };
+                        }
+                        return next;
+                      });
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg border border-stone-300 bg-white text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
+                  >
+                    {activeBookings.every((b) => rows[b.id]?.checked) ? 'Deselect All' : 'Select All Remaining'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!leaderConfirmed}
+                    onClick={() => setScannerOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-stone-300 bg-white text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
+                  >
+                    <QrCode className="w-3.5 h-3.5" /> Scan QR
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {activeBookings.length > 0 && (
+              <TimeSelector
+                kind="return"
+                label="Default Check-In Time (can override per bike below)"
+                value={returnTime}
+                onChange={setReturnTime}
+                min={getSameDayMinTime(startedAt, tz)}
+                timezone={tz}
+                actualStartAt={startedAt}
+                canAdjust={canExtend}
+              />
+            )}
+
+            {/* Bike Cards Grid */}
+            <div className="space-y-2.5">
+              {childBookings.map((b) => {
+                const isActive = b.bookingStatus === 'ACTIVE';
+                const isLost = lostBookingIds.has(b.id);
+                const r = rows[b.id] || emptyRow();
+                const startD = toDateSafe(b.actualStartAt || b.scheduledStartAt) || startedAt || new Date();
+                const retD = isActive
+                  ? computeRowReturnDate(r)
+                  : toDateSafe(b.actualReturnAt) || new Date();
+                const fareCalc = calculateFare(startD, retD, b.rentalType === 'daily');
+                const displayFare = isActive
+                  ? Number((fareCalc.totalFare + (Number(r.damageFee) || 0)).toFixed(2))
+                  : Number(b.totalFare ?? fareCalc.totalFare);
+
+                const statusBadge = isActive
+                  ? { label: 'AWAITING RETURN', cls: 'bg-amber-100 text-amber-800 border-amber-200' }
+                  : isLost
+                  ? { label: 'MISSING / LOST', cls: 'bg-red-100 text-red-800 border-red-200' }
+                  : b.returnConditionStatus === 'DAMAGED'
+                  ? { label: 'DAMAGED → MAINT.', cls: 'bg-red-100 text-red-800 border-red-200' }
+                  : b.returnConditionStatus === 'INSPECTION'
+                  ? { label: 'UNDER INSPECTION', cls: 'bg-amber-100 text-amber-900 border-amber-300' }
+                  : { label: 'RETURNED', cls: 'bg-emerald-100 text-emerald-800 border-emerald-200' };
+
                 return (
                   <div
                     key={b.id}
-                    className={`rounded-xl border p-3 space-y-2 transition-colors ${r.checked ? 'border-emerald-500 bg-emerald-50/40' : 'border-stone-200 bg-white'}`}
+                    className={`rounded-xl border p-3.5 transition-all ${
+                      isActive && r.checked
+                        ? 'border-emerald-500 bg-emerald-50/40 ring-1 ring-emerald-500/30'
+                        : 'border-stone-200 bg-white'
+                    }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <label className="flex items-center gap-3 cursor-pointer min-h-[44px] flex-1">
-                        <input
-                          type="checkbox"
-                          disabled={!leaderConfirmed}
-                          checked={r.checked}
-                          onChange={(e) => patchRow(b.id, { checked: e.target.checked })}
-                          className="w-5 h-5 rounded border-stone-300 text-[#174A3A] focus:ring-[#174A3A] cursor-pointer shrink-0"
-                        />
-                        <span className="text-xs">
-                          <span className="font-mono font-bold text-stone-900 text-sm">{b.bikeCode}</span>{' '}
-                          <span className="text-stone-500">{b.bikeName}</span>
-                          {r.scanned && (
-                            <span className="ml-2 inline-flex items-center gap-0.5 text-[10px] font-bold text-emerald-700">
-                              <ShieldCheck className="w-3 h-3" /> QR verified
-                            </span>
-                          )}
-                        </span>
-                      </label>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span className="font-mono text-xs font-bold text-emerald-800">~{formatCurrency(estimateFor(b))}</span>
-                        {(hasPerm('GROUP_CHECKOUT_REPORT_LOST') || hasPerm('MANAGE_BOOKINGS')) && (
-                          <button
-                            type="button"
-                            onClick={() => handleReportLost(b)}
-                            className="text-[10px] font-bold text-red-600 hover:text-red-800 underline cursor-pointer"
-                          >
-                            Missing?
-                          </button>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-3">
+                        {isActive && (
+                          <input
+                            type="checkbox"
+                            disabled={!leaderConfirmed}
+                            checked={r.checked}
+                            onChange={(e) => setRowField(b.id, { checked: e.target.checked })}
+                            className="w-4 h-4 rounded border-stone-300 text-[#174A3A] focus:ring-[#174A3A] cursor-pointer disabled:cursor-not-allowed"
+                          />
                         )}
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono font-bold text-sm text-stone-900">{b.bikeCode}</span>
+                            <span className="text-xs text-stone-500">{b.bikeName}</span>
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${statusBadge.cls}`}>
+                              {statusBadge.label}
+                            </span>
+                            {b.paymentStatus === 'PAID' && (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-700 text-white">
+                                PAID
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-stone-500 mt-0.5">
+                            Participant: <strong className="text-stone-700">{b.participantName || b.customerName}</strong> · Out{' '}
+                            {formatKenyaTime(startD, tz)}
+                            {!isActive && b.actualReturnAt && ` · Checked in ${formatKenyaTime(toDateSafe(b.actualReturnAt), tz)}`}
+                            {' · '}
+                            <span className="font-mono font-semibold text-stone-800">
+                              {Math.floor(b.durationMinutes ?? fareCalc.durationMinutes)} min · {formatCurrency(displayFare)}
+                            </span>
+                          </p>
+                        </div>
                       </div>
+
+                      {isActive && canReportLost && leaderConfirmed && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLostBookingId(b.id);
+                            setLostNotes('');
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold text-red-700 hover:bg-red-50 border border-red-200"
+                        >
+                          <XCircle className="w-3.5 h-3.5" /> Report Missing
+                        </button>
+                      )}
                     </div>
 
-                    {r.checked && (
-                      <div className="grid grid-cols-5 gap-2">
-                        <select
-                          value={r.condition}
-                          onChange={(e) => patchRow(b.id, { condition: e.target.value })}
-                          className={`${inputCls} col-span-3 text-xs`}
-                        >
-                          {CONDITIONS.map((c) => (
-                            <option key={c}>{c}</option>
-                          ))}
-                        </select>
-                        <input
-                          type="number"
-                          min={0}
-                          value={r.damageFee}
-                          onChange={(e) => patchRow(b.id, { damageFee: e.target.value })}
-                          placeholder="Damage fee"
-                          className={`${inputCls} col-span-2 text-xs font-mono`}
-                        />
-                        {r.condition !== CONDITIONS[0] && (
+                    {/* Interactive condition & accessory controls when bike is ticked for check-in */}
+                    {isActive && r.checked && (
+                      <div className="mt-3 pt-3 border-t border-stone-200/80 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                        <div>
+                          <label className="block font-semibold text-stone-600 mb-1">Return Status</label>
+                          <select
+                            value={r.outcome}
+                            onChange={(e) => {
+                              const nextOut = e.target.value as 'RETURNED' | 'DAMAGED' | 'INSPECTION';
+                              setRowField(b.id, {
+                                outcome: nextOut,
+                                condition: CONDITIONS_BY_STATUS[nextOut][0],
+                              });
+                            }}
+                            className="w-full px-2.5 py-1.5 bg-white border border-stone-300 rounded-lg font-semibold"
+                          >
+                            <option value="RETURNED">Good / Returned (Available)</option>
+                            <option value="INSPECTION">Under Inspection (Maintenance)</option>
+                            <option value="DAMAGED">Damaged (Maintenance)</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-stone-600 mb-1">Condition / Notes</label>
                           <input
                             type="text"
                             value={r.notes}
-                            onChange={(e) => patchRow(b.id, { notes: e.target.value })}
-                            placeholder="Describe the issue…"
-                            className={`${inputCls} col-span-5 text-xs`}
+                            onChange={(e) => setRowField(b.id, { notes: e.target.value })}
+                            placeholder={r.condition}
+                            className="w-full px-2.5 py-1.5 bg-white border border-stone-300 rounded-lg"
                           />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-stone-600 mb-1">Damage Fee & Time Override</label>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="number"
+                              min="0"
+                              value={r.damageFee}
+                              onChange={(e) => setRowField(b.id, { damageFee: e.target.value })}
+                              placeholder="Fee 0"
+                              className="w-24 px-2 py-1.5 bg-white border border-stone-300 rounded-lg font-mono"
+                            />
+                            <input
+                              type="time"
+                              value={r.useCustomTime ? r.customReturnTime : returnTime}
+                              onChange={(e) =>
+                                setRowField(b.id, {
+                                  useCustomTime: true,
+                                  customReturnTime: e.target.value,
+                                })
+                              }
+                              className="flex-1 px-2 py-1.5 bg-white border border-stone-300 rounded-lg font-mono"
+                              title="Individual check-in time override"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="md:col-span-3 flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] font-semibold text-stone-500 mr-1">Missing accessories:</span>
+                          {ACCESSORY_OPTIONS.map((acc) => {
+                            const has = r.missingAccessories.includes(acc);
+                            return (
+                              <button
+                                key={acc}
+                                type="button"
+                                onClick={() =>
+                                  setRowField(b.id, {
+                                    missingAccessories: has
+                                      ? r.missingAccessories.filter((x) => x !== acc)
+                                      : [...r.missingAccessories, acc],
+                                  })
+                                }
+                                className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                                  has
+                                    ? 'bg-red-100 text-red-800 border-red-300'
+                                    : 'bg-white text-stone-600 border-stone-200 hover:bg-stone-50'
+                                }`}
+                              >
+                                {has ? `Missing: ${acc}` : acc}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {r.outcome !== 'RETURNED' && (
+                          <div className="md:col-span-3 rounded-lg border border-amber-200 bg-amber-50/70 p-2.5 grid grid-cols-1 sm:grid-cols-4 gap-2">
+                            <div>
+                              <label className="block text-[10px] font-bold uppercase text-amber-900 mb-1">Issue Category</label>
+                              <select
+                                value={r.damageCategory}
+                                onChange={(e) => setRowField(b.id, { damageCategory: e.target.value })}
+                                className="w-full px-2 py-1 bg-white border border-amber-300 rounded text-[11px]"
+                              >
+                                <option value="Brake / Gear / Chain Issue">Brake / Gear / Chain Issue</option>
+                                <option value="Flat Tire / Puncture">Flat Tire / Puncture</option>
+                                <option value="Wheel / Rim Damage">Wheel / Rim Damage</option>
+                                <option value="Frame / Fork Damage">Frame / Fork Damage</option>
+                                <option value="Saddle / Handlebar / Pedal Damage">Saddle / Handlebar / Pedal</option>
+                                <option value="Missing Accessory">Missing Accessory</option>
+                                <option value="Normal Wear & Tear">Normal Wear &amp; Tear</option>
+                                <option value="Pre-Existing Condition">Pre-Existing Condition</option>
+                                <option value="Mechanical Failure">Mechanical Failure</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-bold uppercase text-amber-900 mb-1">Suspected Severity</label>
+                              <select
+                                value={r.damageSeverity}
+                                onChange={(e) => setRowField(b.id, { damageSeverity: e.target.value as RowState['damageSeverity'] })}
+                                className="w-full px-2 py-1 bg-white border border-amber-300 rounded text-[11px]"
+                              >
+                                <option value="NON_CUSTOMER">Wear / Mechanical (No Penalty)</option>
+                                <option value="MINOR_ACCIDENTAL">Minor Accidental</option>
+                                <option value="SIGNIFICANT">Significant Damage</option>
+                                <option value="SEVERE">Severe Damage</option>
+                              </select>
+                            </div>
+                            <div className="sm:col-span-2 flex flex-wrap items-center gap-3 pt-3">
+                              <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-stone-700 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={r.preExistingSuspected}
+                                  onChange={(e) => setRowField(b.id, { preExistingSuspected: e.target.checked })}
+                                  className="rounded border-stone-300"
+                                />
+                                Pre-existing suspected
+                              </label>
+                              <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-stone-700 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={r.customerRelatedSuspected}
+                                  onChange={(e) => setRowField(b.id, { customerRelatedSuspected: e.target.checked })}
+                                  className="rounded border-stone-300"
+                                />
+                                Rider impact suspected
+                              </label>
+                            </div>
+                          </div>
                         )}
                       </div>
                     )}
@@ -596,188 +1180,275 @@ export default function GroupReturnModal({ group, onClose }: GroupReturnModalPro
               })}
             </div>
 
-            {outBookings.length > 0 && (
-              <div className="space-y-4 pt-1">
+            {selectedBookings.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-emerald-950 text-white px-4 py-3">
                 <div>
-                  <label className="block text-xs font-semibold text-stone-600 mb-1.5">Return Time *</label>
-                  <TimeSelector kind="return" value={returnTime} onChange={setReturnTime} min={getSameDayMinTime(startedAt)} />
+                  <p className="text-xs text-emerald-200">
+                    Ready to check in {selectedBookings.length} selected bike{selectedBookings.length > 1 ? 's' : ''} (partial returns supported)
+                  </p>
+                  <p className="text-base font-extrabold font-mono">{formatCurrency(selectedCheckInTotal)} total calculated fare</p>
                 </div>
-
-                <div className="rounded-xl border border-stone-200 bg-stone-50 p-3 space-y-3">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-stone-500">
-                      {checkedOut.length} bike{checkedOut.length === 1 ? '' : 's'} ticked · estimated total
-                    </span>
-                    <span className="font-mono font-bold text-stone-900 text-sm">{formatCurrency(checkedTotal)}</span>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    {[true, false].map((v) => (
-                      <button
-                        key={String(v)}
-                        type="button"
-                        onClick={() => setPayNow(v)}
-                        className={`min-h-[44px] rounded-lg border text-xs font-bold cursor-pointer ${
-                          payNow === v ? 'bg-[#174A3A] border-[#174A3A] text-white' : 'bg-white border-stone-200 text-stone-700 hover:bg-stone-50'
-                        }`}
-                      >
-                        {v ? 'Leader pays now' : 'Pay later'}
-                      </button>
-                    ))}
-                  </div>
-                  {payNow && (
-                    <div className="grid grid-cols-2 gap-2">
-                      {(['cash', 'mpesa'] as const).map((m) => (
-                        <button
-                          key={m}
-                          type="button"
-                          onClick={() => setPayMethod(m)}
-                          className={`min-h-[40px] rounded-lg border text-xs font-bold cursor-pointer ${
-                            payMethod === m ? 'border-emerald-600 bg-emerald-50 text-emerald-900 ring-1 ring-emerald-600' : 'border-stone-200 bg-white text-stone-600'
-                          }`}
-                        >
-                          {m === 'cash' ? 'Cash' : 'M-Pesa'}
-                        </button>
-                      ))}
-                      {payMethod === 'mpesa' && (
-                        <input
-                          type="text"
-                          value={payRef}
-                          maxLength={10}
-                          onChange={(e) => setPayRef(e.target.value.toUpperCase().replace(/\s+/g, ''))}
-                          placeholder="10-char SMS code e.g. UA28K7XYZ1"
-                          className={`${inputCls} col-span-2 font-mono uppercase`}
-                        />
-                      )}
-                    </div>
-                  )}
-                </div>
-
                 <button
                   type="button"
-                  disabled={!hasPerm('GROUP_CHECKOUT_RETURN') || !leaderConfirmed || returning || checkedOut.length === 0}
-                  onClick={handleReturn}
-                  className="w-full min-h-[48px] rounded-lg bg-[#174A3A] hover:bg-[#123B30] text-white text-sm font-bold disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                  title={!hasPerm('GROUP_CHECKOUT_RETURN') ? 'Requires Check In Group Bikes permission' : undefined}
+                  disabled={!leaderConfirmed || returning}
+                  onClick={handleCheckInSelected}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-500 text-emerald-950 font-bold text-xs hover:bg-emerald-400 disabled:opacity-50"
                 >
-                  {returning ? 'Returning…' : `Return ${checkedOut.length} bike${checkedOut.length === 1 ? '' : 's'}`}
+                  <CheckCircle2 className="w-4 h-4" />
+                  {returning ? 'Checking In...' : `Confirm Check-In (${selectedBookings.length})`}
                 </button>
               </div>
             )}
-          </section>
 
-          {/* Step 3 — payment settlement + collateral release */}
-          <section className={`rounded-2xl border p-4 space-y-4 ${canRelease ? 'border-emerald-300' : 'border-stone-200 opacity-80'}`}>
-            <div className="flex items-center gap-2">
-              <span className="w-6 h-6 rounded-full bg-[#174A3A] text-white text-xs font-bold inline-flex items-center justify-center">3</span>
-              <h4 className="text-sm font-bold text-stone-900">Release collateral</h4>
-              {group.status === 'CLOSED' && (
-                <span className="ml-1 text-[10px] font-bold px-2 py-0.5 rounded-md bg-stone-100 text-stone-600 border border-stone-200">CLOSED</span>
-              )}
-            </div>
-
-            {group.status === 'CLOSED' ? (
-              <p className="text-xs text-stone-600">
-                Collateral was released {group.collateral.releasedAt?.toDate ? `on ${formatKenyaDateTime(group.collateral.releasedAt.toDate())}` : ''}
-                {group.collateral.releasedByEmail ? ` by ${group.collateral.releasedByEmail}` : ''}.
-              </p>
-            ) : (
-              <>
-                {outBookings.length > 0 && (
-                  <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
-                    <AlertTriangle className="w-3.5 h-3.5 inline mr-1" />
-                    {outBookings.length} bike{outBookings.length > 1 ? 's are' : ' is'} still out ({outBookings.map((b) => b.bikeCode).join(', ')}). The collateral stays here until they are returned.
-                  </p>
-                )}
-
-                {unpaidBookings.length > 0 && (
-                  <div className="rounded-xl border border-pink-200 bg-pink-50/60 p-3 space-y-2">
-                    <p className="text-xs text-pink-900 font-semibold">
-                      <Banknote className="w-3.5 h-3.5 inline mr-1" />
-                      Payment pending for {unpaidBookings.length} bike{unpaidBookings.length > 1 ? 's' : ''}: {formatCurrency(unpaidTotal)}
-                    </p>
-                    <div className="grid grid-cols-2 gap-2">
-                      {(['cash', 'mpesa'] as const).map((m) => (
-                        <button
-                          key={m}
-                          type="button"
-                          onClick={() => setSettleMethod(m)}
-                          className={`min-h-[40px] rounded-lg border text-xs font-bold cursor-pointer ${
-                            settleMethod === m ? 'border-emerald-600 bg-emerald-50 text-emerald-900 ring-1 ring-emerald-600' : 'border-stone-200 bg-white text-stone-600'
-                          }`}
-                        >
-                          {m === 'cash' ? 'Cash' : 'M-Pesa'}
-                        </button>
-                      ))}
-                      {settleMethod === 'mpesa' && (
-                        <input
-                          type="text"
-                          value={settleRef}
-                          maxLength={10}
-                          onChange={(e) => setSettleRef(e.target.value.toUpperCase().replace(/\s+/g, ''))}
-                          placeholder="10-char SMS code e.g. UA28K7XYZ1"
-                          className={`${inputCls} col-span-2 font-mono uppercase`}
-                        />
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      disabled={settling || !hasPerm('RECORD_PAYMENT')}
-                      onClick={handleSettlePayments}
-                      className="w-full min-h-[44px] rounded-lg bg-pink-700 hover:bg-pink-800 text-white text-xs font-bold disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                      title={!hasPerm('RECORD_PAYMENT') ? 'Requires Collect & Confirm Payments permission' : undefined}
-                    >
-                      {settling ? 'Confirming…' : `Confirm group payment (${formatCurrency(unpaidTotal)})`}
-                    </button>
-                  </div>
-                )}
-
-                <div className={`space-y-2 ${canRelease ? '' : 'pointer-events-none opacity-50'}`}>
-                  <p className="text-[11px] font-bold text-stone-500 uppercase tracking-wider">Hand back to the leader</p>
-                  {collateralChecklist.map((c) => (
-                    <label key={c.key} className="flex items-center gap-3 min-h-[40px] cursor-pointer text-xs text-stone-800">
-                      <input
-                        type="checkbox"
-                        checked={Boolean(handed[c.key])}
-                        onChange={(e) => setHanded((prev) => ({ ...prev, [c.key]: e.target.checked }))}
-                        className="w-5 h-5 rounded border-stone-300 text-[#174A3A] focus:ring-[#174A3A] cursor-pointer shrink-0"
-                      />
-                      {c.label}
-                    </label>
-                  ))}
-                  <label className="flex items-center gap-3 min-h-[40px] cursor-pointer text-xs font-semibold text-stone-900">
-                    <input
-                      type="checkbox"
-                      checked={handedInPerson}
-                      onChange={(e) => setHandedInPerson(e.target.checked)}
-                      className="w-5 h-5 rounded border-stone-300 text-[#174A3A] focus:ring-[#174A3A] cursor-pointer shrink-0"
-                    />
-                    I am handing these to the group leader in person.
-                  </label>
-                  {hasLost && (
-                    <textarea
-                      value={releaseNotes}
-                      onChange={(e) => setReleaseNotes(e.target.value)}
-                      rows={2}
-                      placeholder="A bike in this group was reported lost — explain why the collateral is being released (owner only)…"
-                      className={inputCls}
-                    />
-                  )}
+            {lostBookingId && (
+              <div className="rounded-xl border border-red-300 bg-red-50 p-4 space-y-2.5">
+                <p className="text-xs font-bold text-red-900">Report Bike Missing / Unreturned</p>
+                <textarea
+                  rows={2}
+                  value={lostNotes}
+                  onChange={(e) => setLostNotes(e.target.value)}
+                  placeholder="Describe incident or why bike was not returned..."
+                  className="w-full px-3 py-2 bg-white border border-red-200 rounded-lg text-xs outline-none"
+                />
+                <div className="flex justify-end gap-2">
                   <button
                     type="button"
-                    disabled={!canRelease || releasing || !hasPerm('RELEASE_COLLATERAL')}
-                    onClick={handleRelease}
-                    className="w-full min-h-[48px] rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-sm font-bold disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer inline-flex items-center justify-center gap-2"
+                    onClick={() => setLostBookingId(null)}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-stone-600 hover:bg-stone-200"
                   >
-                    <Unlock className="w-4 h-4" />
-                    {releasing ? 'Releasing…' : 'Release collateral & close group'}
+                    Cancel
                   </button>
-                  {!hasPerm('RELEASE_COLLATERAL') && (
-                    <p className="text-[11px] text-stone-500">Your account doesn’t have permission to release collateral. Ask an owner.</p>
-                  )}
+                  <button
+                    type="button"
+                    disabled={reportingLost || !lostNotes.trim()}
+                    onClick={handleReportLost}
+                    className="px-3 py-1.5 rounded-lg bg-red-700 text-white text-xs font-bold hover:bg-red-800 disabled:opacity-50"
+                  >
+                    {reportingLost ? 'Recording...' : 'Confirm Missing'}
+                  </button>
                 </div>
-              </>
+              </div>
             )}
-          </section>
+          </div>
+
+          {/* STEP 3: Flexible Group Payment Dashboard */}
+          <div className="rounded-xl border border-stone-200 bg-stone-50/70 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-stone-800">
+                <Banknote className="w-4 h-4 text-emerald-700" />
+                Step 3: Group Payment Dashboard ({paymentModeLabel})
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="font-mono font-bold text-stone-800">Total: {formatCurrency(totalGroupFare)}</span>
+                <span className="font-mono font-bold text-emerald-700">Paid: {formatCurrency(totalPaidAmount)}</span>
+                <span className="font-mono font-bold text-amber-700">Balance: {formatCurrency(totalOutstanding)}</span>
+              </div>
+            </div>
+
+            {obligations.length > 0 ? (
+              <div className="space-y-2.5">
+                {obligations.map((ob) => {
+                  const isPaidOb = ob.status === 'PAID' || ob.balanceRemaining <= 0;
+                  const stk = stkStates[ob.id];
+                  const linkedBike = ob.bookingId
+                    ? childBookings.find((b) => b.id === ob.bookingId)
+                    : null;
+
+                  return (
+                    <div
+                      key={ob.id}
+                      className={`rounded-xl border p-3.5 bg-white ${
+                        isPaidOb ? 'border-emerald-200 bg-emerald-50/30' : 'border-stone-200'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="text-sm font-bold text-stone-900">{ob.payerName}</span>
+                            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-stone-100 text-stone-600">
+                              {ob.payerType}
+                            </span>
+                            {linkedBike && (
+                              <span className="font-mono text-xs font-semibold text-emerald-800">
+                                {linkedBike.bikeCode}
+                              </span>
+                            )}
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                isPaidOb
+                                  ? 'bg-emerald-700 text-white'
+                                  : ob.status === 'PARTIAL'
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : 'bg-stone-200 text-stone-700'
+                              }`}
+                            >
+                              {ob.status}
+                            </span>
+                          </div>
+                          <p className="text-xs text-stone-500 mt-0.5 font-mono">
+                            Due: {formatCurrency(ob.allocatedAmount)} · Paid: {formatCurrency(ob.paidAmount)} ·{' '}
+                            <strong className={isPaidOb ? 'text-emerald-700' : 'text-amber-700'}>
+                              Bal: {formatCurrency(ob.balanceRemaining)}
+                            </strong>
+                            {ob.receiptNumber && ` · Receipt: ${ob.receiptNumber}`}
+                          </p>
+                        </div>
+
+                        {!isPaidOb && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <div className="flex items-center gap-1 bg-stone-50 border border-stone-300 rounded-lg px-2 py-1">
+                              <Phone className="w-3 h-3 text-stone-400" />
+                              <input
+                                type="tel"
+                                value={phoneInputs[ob.id] ?? ''}
+                                onChange={(e) =>
+                                  setPhoneInputs((prev) => ({ ...prev, [ob.id]: e.target.value }))
+                                }
+                                placeholder="07XX XXX XXX"
+                                className="w-28 bg-transparent text-xs font-mono outline-none"
+                              />
+                            </div>
+                            <button
+                              type="button"
+                              disabled={payingObId === ob.id || stk?.status === 'PENDING'}
+                              onClick={() => handleSendStkPrompt(ob)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#174A3A] text-white text-xs font-bold hover:bg-[#11382B] disabled:opacity-50"
+                            >
+                              <Smartphone className="w-3.5 h-3.5" />
+                              {stk?.status === 'PENDING' ? 'Waiting PIN...' : 'M-Pesa STK'}
+                            </button>
+
+                            <div className="flex items-center gap-1">
+                              <input
+                                type="number"
+                                min="1"
+                                max={ob.balanceRemaining}
+                                value={cashAmounts[ob.id] ?? String(ob.balanceRemaining)}
+                                onChange={(e) =>
+                                  setCashAmounts((prev) => ({ ...prev, [ob.id]: e.target.value }))
+                                }
+                                className="w-20 px-2 py-1.5 bg-stone-50 border border-stone-300 rounded-lg text-xs font-mono"
+                              />
+                              <button
+                                type="button"
+                                disabled={payingObId === ob.id}
+                                onClick={() => handleRecordCashObligation(ob)}
+                                className="px-2.5 py-1.5 rounded-lg bg-stone-800 text-white text-xs font-bold hover:bg-stone-900 disabled:opacity-50"
+                              >
+                                Cash
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {stk && (
+                        <p
+                          className={`mt-2 text-xs font-semibold ${
+                            stk.status === 'SUCCESS'
+                              ? 'text-emerald-700'
+                              : stk.status === 'FAILED'
+                              ? 'text-red-700'
+                              : 'text-amber-700'
+                          }`}
+                        >
+                          {stk.message}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="text-xs text-stone-500">
+                Legacy group checkout — collect payment per bike or mark returned bikes paid from the booking list. Unpaid bikes: {unpaidBookings.length}.
+              </p>
+            )}
+          </div>
+
+          {/* STEP 4: Collateral Release Gate */}
+          {liveGroup.status === 'ACTIVE' && (
+            <div
+              className={`rounded-xl border p-4 space-y-3 ${
+                allAccountedFor && allPaymentsSettled
+                  ? 'border-emerald-300 bg-emerald-50/40'
+                  : 'border-stone-200 bg-stone-50'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-stone-800">
+                  {allAccountedFor && allPaymentsSettled ? (
+                    <Unlock className="w-4 h-4 text-emerald-700" />
+                  ) : (
+                    <Lock className="w-4 h-4 text-amber-600" />
+                  )}
+                  Step 4: Collateral Release ({liveGroup.collateral?.idType} {liveGroup.collateral?.idNumber})
+                </div>
+                {!allAccountedFor && (
+                  <span className="text-xs font-semibold text-amber-800">
+                    {activeBookings.length} bike(s) still awaiting check-in
+                  </span>
+                )}
+                {allAccountedFor && !allPaymentsSettled && (
+                  <span className="text-xs font-semibold text-amber-800">
+                    Balance {formatCurrency(totalOutstanding)} must be settled first
+                  </span>
+                )}
+              </div>
+
+              {(lostBookingIds.size > 0 || (allAccountedFor && !allPaymentsSettled && isOwnerOrManager)) && (
+                <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs">
+                  {allAccountedFor && !allPaymentsSettled && isOwnerOrManager && (
+                    <label className="flex items-center gap-2 font-semibold text-amber-900 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={ownerOverrideUnpaid}
+                        onChange={(e) => setOwnerOverrideUnpaid(e.target.checked)}
+                        className="rounded border-amber-400"
+                      />
+                      Owner Exception: Release collateral before full balance settlement
+                    </label>
+                  )}
+                  <textarea
+                    rows={2}
+                    value={releaseNotes}
+                    onChange={(e) => setReleaseNotes(e.target.value)}
+                    placeholder="Mandatory owner exception note..."
+                    className="w-full px-2.5 py-1.5 bg-white border border-amber-300 rounded-lg text-xs"
+                  />
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <label className="flex items-center gap-2 text-xs font-semibold text-stone-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={handedToLeader}
+                    onChange={(e) => setHandedToLeader(e.target.checked)}
+                    className="rounded border-stone-300 text-[#174A3A] focus:ring-[#174A3A]"
+                  />
+                  Handed ID and all collateral items back to {liveGroup.leader?.name} in person
+                </label>
+
+                <button
+                  type="button"
+                  disabled={!canReleaseNow || releasing}
+                  onClick={handleReleaseCollateral}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#174A3A] text-white text-xs font-bold hover:bg-[#11382B] disabled:opacity-40"
+                >
+                  <Unlock className="w-4 h-4" />
+                  {releasing ? 'Releasing...' : 'Release Collateral & Close Group'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {liveGroup.status === 'CLOSED' && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 flex items-center gap-3 text-emerald-900 text-xs font-semibold">
+              <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0" />
+              <span>This group check-out is CLOSED and collateral has been released.</span>
+            </div>
+          )}
         </div>
       </div>
 
@@ -785,9 +1456,9 @@ export default function GroupReturnModal({ group, onClose }: GroupReturnModalPro
         <QRScannerModal
           isOpen={scannerOpen}
           onClose={() => setScannerOpen(false)}
-          bikes={allBikes}
-          onSelectBikeForRental={(bike) => handleQrScanned(bike)}
-          onSelectBikeForReturn={(bike) => handleQrScanned(bike)}
+          bikes={bikes}
+          onSelectBikeForRental={handleScanBike}
+          onSelectBikeForReturn={handleScanBike}
         />
       )}
     </div>

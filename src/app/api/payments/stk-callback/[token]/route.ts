@@ -1,7 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getCallbackToken, getValidCallbackTokens, matchCallbackToken } from '@/lib/mpesa/config';
+import { FieldValue } from 'firebase-admin/firestore';
+import { adminDb } from '@/lib/firebase/admin';
+import { getCallbackToken, verifyScopedCallbackToken } from '@/lib/mpesa/config';
 import { applyStkResult, parseCallbackMetadata } from '@/lib/mpesa/settlement';
+import { isSafeDocId } from '@/lib/customers/searchPure';
 import { reportIssue } from '@/lib/diagnostics/server';
+import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -11,18 +15,45 @@ type RouteContext = { params: Promise<{ token: string }> };
 // Daraja expects this acknowledgement shape.
 const ACK = { ResultCode: 0, ResultDesc: 'Accepted' };
 
+function parseStrictResultCode(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw === 'boolean') return null;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) ? parsed : null;
+}
+
+function maskPhoneForAudit(phone: string | null): string | null {
+  if (!phone) return null;
+  const clean = phone.trim();
+  if (clean.length <= 6) return '••••';
+  return `${clean.slice(0, 4)}••••${clean.slice(-3)}`;
+}
+
 /**
  * POST /api/payments/stk-callback/[token]
  *
  * Lipa Na M-Pesa Online result callback from Safaricom.
  * NOTE: the path intentionally avoids words like "mpesa"/"safaricom" — Daraja rejects callback URLs
- * containing them. Daraja does not sign callbacks, so we authenticate with an unguessable path token
- * and only ever act on CheckoutRequestIDs we created ourselves.
+ * containing them. Daraja does not sign callbacks, so we authenticate with a constant-time
+ * tenant-scoped path token and only ever act on CheckoutRequestIDs created by CycleFlow.
  */
 export async function POST(req: NextRequest, ctx: RouteContext) {
+  const rl = rateLimit(req, { limit: 180, windowMs: 60_000, keyPrefix: 'stk-callback' });
+  if (!rl.success) return createRateLimitResponse(rl.reset);
+
   const { token } = await ctx.params;
 
-  let payload: any = null;
+  let payload: {
+    Body?: {
+      stkCallback?: {
+        CheckoutRequestID?: unknown;
+        MerchantRequestID?: unknown;
+        ResultCode?: unknown;
+        ResultDesc?: unknown;
+        CallbackMetadata?: { Item?: Array<{ Name: string; Value?: unknown }> };
+      };
+    };
+  } | null = null;
   let validJson = true;
   try {
     payload = await req.json();
@@ -30,39 +61,38 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
     validJson = false;
   }
 
-  const checkoutRequestIdHint = payload?.Body?.stkCallback?.CheckoutRequestID
-    ? String(payload.Body.stkCallback.CheckoutRequestID)
-    : undefined;
+  const rawCheckoutId = payload?.Body?.stkCallback?.CheckoutRequestID
+    ? String(payload.Body.stkCallback.CheckoutRequestID).trim()
+    : '';
+  const checkoutRequestIdHint = isSafeDocId(rawCheckoutId) ? rawCheckoutId : undefined;
 
-  let validTokens = await getValidCallbackTokens({ checkoutRequestId: checkoutRequestIdHint });
-  let authorized = matchCallbackToken(token, validTokens);
-  if (!authorized) {
-    // Bypass cache once in case the token was rotated or freshly provisioned in Firestore.
-    validTokens = await getValidCallbackTokens({
-      checkoutRequestId: checkoutRequestIdHint,
-      forceRefresh: true,
-    });
-    authorized = matchCallbackToken(token, validTokens);
-  }
+  const authorized = await verifyScopedCallbackToken({
+    presentedToken: token,
+    checkoutRequestId: checkoutRequestIdHint,
+  });
 
   if (!authorized) {
-    // Random scanners hit this path too. Only treat it as an incident when the body really looks
-    // like a Daraja callback — that means Safaricom is being rejected (token/config mismatch) and
-    // no payment will ever settle through the callback.
+    const probeRl = rateLimit(req, { limit: 10, windowMs: 60_000, keyPrefix: 'stk-callback-unauth' });
+    if (!probeRl.success) {
+      return NextResponse.json({ ResultCode: 1, ResultDesc: 'Unauthorized' }, { status: 429 });
+    }
     const probeCb = payload?.Body?.stkCallback;
-    if (probeCb?.CheckoutRequestID) {
+    const probeResultCode = parseStrictResultCode(probeCb?.ResultCode);
+    if (checkoutRequestIdHint) {
       await reportIssue({
         req,
         area: 'mpesa',
         routeKey: 'payments.stk-callback',
         code: 'MPESA_CALLBACK_TOKEN_MISMATCH',
         severity: 'P0',
-        message:
-          validTokens.length > 0 || getCallbackToken()
-            ? 'A Daraja-shaped callback was rejected: the callback URL token does not match configured callback tokens.'
-            : 'A Daraja-shaped callback was rejected: no callback token is configured on the server or gateway config.',
+        message: getCallbackToken()
+          ? 'A Daraja-shaped callback was rejected: the callback URL token does not match the organization verification token.'
+          : 'A Daraja-shaped callback was rejected: callback token validation failed.',
         status: 401,
-        mpesa: { checkoutRequestId: String(probeCb.CheckoutRequestID), resultCode: Number(probeCb.ResultCode) },
+        mpesa: {
+          checkoutRequestId: checkoutRequestIdHint,
+          ...(probeResultCode !== null ? { resultCode: probeResultCode } : {}),
+        },
       });
     }
     return NextResponse.json({ ResultCode: 1, ResultDesc: 'Unauthorized' }, { status: 401 });
@@ -73,29 +103,83 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
   }
 
   const cb = payload?.Body?.stkCallback;
-  if (!cb?.CheckoutRequestID) {
-    console.warn('[M-Pesa] Callback without stkCallback.CheckoutRequestID');
-    return NextResponse.json(ACK);
+  if (!cb?.CheckoutRequestID || !checkoutRequestIdHint) {
+    console.warn('[M-Pesa] Callback missing or invalid CheckoutRequestID');
+    return NextResponse.json({ ResultCode: 1, ResultDesc: 'Invalid CheckoutRequestID' }, { status: 400 });
+  }
+
+  const resultCode = parseStrictResultCode(cb.ResultCode);
+  if (resultCode === null) {
+    console.warn(`[M-Pesa] Callback ${checkoutRequestIdHint} rejected due to invalid ResultCode`);
+    return NextResponse.json({ ResultCode: 1, ResultDesc: 'Invalid ResultCode' }, { status: 400 });
   }
 
   try {
     const meta = parseCallbackMetadata(cb.CallbackMetadata?.Item);
+    const sanitizedSummary = {
+      checkoutRequestId: checkoutRequestIdHint,
+      merchantRequestId: cb.MerchantRequestID ? String(cb.MerchantRequestID).trim() : null,
+      resultCode,
+      resultDesc: String(cb.ResultDesc || '').slice(0, 200),
+      amount: meta.amount,
+      receiptNumber: meta.receiptNumber,
+      phoneMasked: maskPhoneForAudit(meta.phone),
+      transactionDate: meta.transactionDate,
+    };
+
     const outcome = await applyStkResult({
-      checkoutRequestId: String(cb.CheckoutRequestID),
-      resultCode: Number(cb.ResultCode),
-      resultDesc: String(cb.ResultDesc || ''),
+      checkoutRequestId: checkoutRequestIdHint,
+      merchantRequestId: sanitizedSummary.merchantRequestId,
+      resultCode,
+      resultDesc: sanitizedSummary.resultDesc,
       via: 'callback',
       receiptNumber: meta.receiptNumber,
       paidAmount: meta.amount,
       paidPhone: meta.phone,
       transactionDate: meta.transactionDate,
-      raw: payload,
+      raw: sanitizedSummary,
     });
-    console.info(`[M-Pesa] Callback ${cb.CheckoutRequestID} code=${cb.ResultCode} -> ${outcome}`);
+    console.info(`[M-Pesa] Callback ${checkoutRequestIdHint} code=${resultCode} -> ${outcome}`);
+    if (
+      outcome !== 'paid' &&
+      outcome !== 'receipt_backfilled' &&
+      resultCode === 0 &&
+      meta.receiptNumber &&
+      adminDb
+    ) {
+      await adminDb
+        .collection('mpesaCallbackLogs')
+        .add({
+          source: 'stk_callback_fallback',
+          checkoutRequestId: checkoutRequestIdHint,
+          merchantRequestId: sanitizedSummary.merchantRequestId,
+          resultCode,
+          resultDesc: sanitizedSummary.resultDesc,
+          receiptNumber: meta.receiptNumber,
+          amount: meta.amount,
+          outcome,
+          receivedAt: FieldValue.serverTimestamp(),
+        })
+        .catch(() => undefined);
+    }
   } catch (err) {
     // Still ACK: Safaricom doesn't retry usefully, and the status poller's STK Query will reconcile.
     console.error('[M-Pesa] Failed to process callback:', err);
-    // This used to be invisible: a payment may have succeeded without being recorded.
+    try {
+      const meta = parseCallbackMetadata(cb.CallbackMetadata?.Item);
+      if (resultCode === 0 && meta.receiptNumber && adminDb) {
+        await adminDb.collection('mpesaCallbackLogs').add({
+          source: 'stk_callback_error',
+          checkoutRequestId: checkoutRequestIdHint,
+          resultCode,
+          receiptNumber: meta.receiptNumber,
+          amount: meta.amount,
+          receivedAt: FieldValue.serverTimestamp(),
+        });
+      }
+    } catch {
+      /* ignore log failure */
+    }
     await reportIssue({
       req,
       error: err,
@@ -103,7 +187,7 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       routeKey: 'payments.stk-callback',
       code: 'MPESA_CALLBACK_PROCESSING_FAILED',
       severity: 'P0',
-      mpesa: { checkoutRequestId: String(cb.CheckoutRequestID), resultCode: Number(cb.ResultCode) },
+      mpesa: { checkoutRequestId: checkoutRequestIdHint, resultCode },
     });
   }
 

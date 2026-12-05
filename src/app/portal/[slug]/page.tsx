@@ -13,6 +13,7 @@ import {
   ShieldAlert,
   Flame,
   RefreshCw,
+  Heart,
 } from 'lucide-react';
 
 interface BikeItem {
@@ -30,7 +31,9 @@ interface BikeItem {
   availability: 'AVAILABLE' | 'RESERVED' | 'RENTED' | 'MAINTENANCE';
   totalRentals: number;
   isPopular?: boolean;
-  ratingAverage: number;
+  favoriteCount?: number;
+  performanceClass?: string;
+  ratingAverage: number | null;
   reviewCount: number;
   specifications: {
     gears?: string;
@@ -51,30 +54,30 @@ interface PortalConfig {
 const AVAILABILITY_CONFIG = {
   AVAILABLE: {
     label: 'Available',
-    dotClass: 'bg-emerald-500',
-    textClass: 'text-emerald-800 bg-emerald-50 border-emerald-200',
+    dotClass: 'bg-[#087F5B]',
+    textClass: 'text-[#087F5B] bg-[#EAF7F2] border-[#087F5B]/20',
   },
   RESERVED: {
     label: 'Reserved',
-    dotClass: 'bg-blue-500',
-    textClass: 'text-blue-800 bg-blue-50 border-blue-200',
+    dotClass: 'bg-[#2563A6]',
+    textClass: 'text-[#2563A6] bg-[#EEF4FA] border-[#2563A6]/20',
   },
   RENTED: {
     label: 'Rented',
-    dotClass: 'bg-amber-500',
-    textClass: 'text-amber-800 bg-amber-50 border-amber-200',
+    dotClass: 'bg-[#B7791F]',
+    textClass: 'text-[#B7791F] bg-[#FFF6E3] border-[#B7791F]/25',
   },
   MAINTENANCE: {
     label: 'Maintenance',
-    dotClass: 'bg-stone-400',
-    textClass: 'text-stone-700 bg-stone-100 border-stone-200',
+    dotClass: 'bg-[#68736F]',
+    textClass: 'text-[#68736F] bg-stone-100 border-[#E2E5E2]',
   },
 };
 
 // Shimmer skeleton card
 function BikeCardSkeleton() {
   return (
-    <div className="bg-white border border-stone-200 rounded-2xl overflow-hidden flex flex-col animate-pulse">
+    <div className="bg-white border border-[#E2E5E2] rounded-xl overflow-hidden flex flex-col animate-pulse">
       <div className="h-44 bg-stone-100" />
       <div className="p-4 space-y-2.5">
         <div className="h-4 bg-stone-100 rounded w-3/4" />
@@ -112,6 +115,16 @@ export default function FleetCatalogPage() {
 
   const [activeBookingId, setActiveBookingId] = useState<string | null>(null);
   const [activeBookingCode, setActiveBookingCode] = useState<string | null>(null);
+  const [favoriteIds, setFavoriteIds] = useState<string[]>([]);
+  const [recommendedBikes, setRecommendedBikes] = useState<Array<{
+    bikeId: string;
+    bikeCode: string;
+    bikeName: string;
+    category: string;
+    performanceClass: string;
+    matchReason: string;
+  }>>([]);
+  const [storedCustomer, setStoredCustomer] = useState<{ id?: string; phone?: string }>({});
 
   const sentinelRef = useRef<HTMLDivElement>(null);
   const observerRef = useRef<IntersectionObserver | null>(null);
@@ -179,9 +192,67 @@ export default function FleetCatalogPage() {
             setActiveBookingCode(parsed.bookingCode || null);
           }
         }
+        const savedCust = localStorage.getItem('cycleflow_customer');
+        if (savedCust) {
+          const c = JSON.parse(savedCust);
+          const custObj = { id: c.id || undefined, phone: c.phone || undefined };
+          setStoredCustomer(custObj);
+          if (custObj.id || custObj.phone) {
+            const q = new URLSearchParams();
+            if (custObj.id) q.set('customerId', custObj.id);
+            if (custObj.phone) q.set('phone', custObj.phone);
+            fetch(`/api/portal/${slug}/favorites?${q}`)
+              .then((r) => (r.ok ? r.json() : null))
+              .then((d) => {
+                if (d?.favoriteBikeIds) setFavoriteIds(d.favoriteBikeIds);
+              })
+              .catch(() => {});
+            fetch(`/api/portal/${slug}/recommendations?${q}`)
+              .then((r) => (r.ok ? r.json() : null))
+              .then((d) => {
+                if (Array.isArray(d?.recommendedBikes)) setRecommendedBikes(d.recommendedBikes);
+              })
+              .catch(() => {});
+          }
+        }
       } catch { /* ignore */ }
     }
   }, [slug]);
+
+  const handleToggleFavorite = async (e: React.MouseEvent, bikeId: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!storedCustomer.id && !storedCustomer.phone) return;
+    const isFav = favoriteIds.includes(bikeId);
+    setFavoriteIds((prev) => (isFav ? prev.filter((id) => id !== bikeId) : [...prev, bikeId]));
+    try {
+      await fetch(`/api/portal/${slug}/favorites`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          bikeId,
+          favorite: !isFav,
+          customerId: storedCustomer.id || null,
+          customerPhone: storedCustomer.phone || null,
+        }),
+      });
+    } catch {
+      setFavoriteIds((prev) => (isFav ? [...prev, bikeId] : prev.filter((id) => id !== bikeId)));
+    }
+  };
+
+  const recordUnavailableInterest = (bike: BikeItem) => {
+    if (bike.availability === 'AVAILABLE') return;
+    fetch(`/api/portal/${slug}/demand`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        bikeId: bike.id,
+        eventType: 'PORTAL_UNAVAILABLE_VIEW',
+        customerId: storedCustomer.id || null,
+      }),
+    }).catch(() => {});
+  };
 
   // Re-load when status filter changes (fetch from API)
   useEffect(() => {
@@ -328,6 +399,36 @@ export default function FleetCatalogPage() {
         </div>
       </div>
 
+      {/* Recommended Available Bikes For Returning Riders */}
+      {recommendedBikes.length > 0 && (
+        <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-900">
+              <Sparkles className="w-3.5 h-3.5 text-emerald-700" />
+              <span>Recommended Available Bikes For You</span>
+            </div>
+            <span className="text-[10px] font-medium text-emerald-700">Available for immediate pickup</span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {recommendedBikes.slice(0, 3).map((rec) => (
+              <Link
+                key={rec.bikeId}
+                href={`/portal/${slug}/bikes/${rec.bikeId}/reserve`}
+                className="flex items-center justify-between gap-2 bg-white border border-emerald-200 rounded-xl px-3 py-2.5 hover:border-emerald-400 transition-all"
+              >
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-stone-900 truncate">{rec.bikeName}</p>
+                  <p className="text-[10px] text-emerald-700 truncate">{rec.bikeCode} · {rec.matchReason}</p>
+                </div>
+                <span className="px-2.5 py-1 rounded-lg bg-emerald-700 text-white text-[10px] font-bold shrink-0">
+                  Reserve
+                </span>
+              </Link>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Bike Grid */}
       {loading ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
@@ -359,6 +460,7 @@ export default function FleetCatalogPage() {
             {filteredBikes.map((bike) => {
               const statusConfig = AVAILABILITY_CONFIG[bike.availability] || AVAILABILITY_CONFIG.AVAILABLE;
               const isAvailable = bike.availability === 'AVAILABLE';
+              const isFav = favoriteIds.includes(bike.id);
               return (
                 <div
                   key={bike.id}
@@ -366,6 +468,7 @@ export default function FleetCatalogPage() {
                 >
                   <Link
                     href={`/portal/${slug}/bikes/${bike.id}`}
+                    onClick={() => recordUnavailableInterest(bike)}
                     className="h-44 bg-stone-50 relative overflow-hidden flex items-center justify-center border-b border-stone-100 block"
                   >
                     {bike.imageUrl ? (
@@ -380,6 +483,18 @@ export default function FleetCatalogPage() {
                         <span className="text-[10px] text-stone-400">{bike.type}</span>
                       </div>
                     )}
+                    <button
+                      type="button"
+                      onClick={(e) => handleToggleFavorite(e, bike.id)}
+                      title={isFav ? 'Remove from favorites' : 'Save bike to favorites'}
+                      className={`absolute top-2.5 left-2.5 p-1.5 rounded-full border shadow-xs transition-all cursor-pointer ${
+                        isFav
+                          ? 'bg-rose-500 border-rose-500 text-white'
+                          : 'bg-white/90 border-stone-200 text-stone-400 hover:text-rose-500'
+                      }`}
+                    >
+                      <Heart className={`w-3.5 h-3.5 ${isFav ? 'fill-white' : ''}`} />
+                    </button>
                     <div className="absolute top-2.5 right-2.5 flex flex-col items-end gap-1">
                       <span className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold border shadow-xs ${statusConfig.textClass}`}>
                         <span className={`w-1.5 h-1.5 rounded-full ${statusConfig.dotClass} ${bike.availability === 'AVAILABLE' ? 'animate-pulse' : ''}`} />
@@ -392,7 +507,7 @@ export default function FleetCatalogPage() {
                         </span>
                       )}
                     </div>
-                    {bike.reviewCount > 0 && (
+                    {bike.reviewCount > 0 && bike.ratingAverage != null && (
                       <div className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded-md bg-stone-900/80 backdrop-blur-xs text-white text-[10px] font-bold flex items-center gap-1">
                         <Star className="w-2.5 h-2.5 fill-amber-300 text-amber-300" />
                         <span>{bike.ratingAverage}</span>

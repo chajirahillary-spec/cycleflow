@@ -23,6 +23,10 @@ const SENSITIVE_ENV_NAMES = [
   'MPESA_PASSKEY',
   'MPESA_CONSUMER_SECRET',
   'MPESA_CONSUMER_KEY',
+  'MPESA_VAULT_MASTER_KEY',
+  'MPESA_VAULT_PREVIOUS_KEYS',
+  'MPESA_INITIATOR_NAME',
+  'MPESA_SECURITY_CREDENTIAL',
   'FIREBASE_PRIVATE_KEY',
   'FIREBASE_CLIENT_EMAIL',
   'GEMINI_API_KEY',
@@ -100,6 +104,7 @@ export function redactPath(path: unknown): string {
   const [pathname, query] = p.split('?');
   const cleanPath = pathname
     .replace(/(\/stk-callback\/)[^/]+/i, '$1[token]')
+    .replace(/(\/tx-status-callback\/)[^/]+/i, '$1[token]')
     .replace(/(\/invites\/)[^/]+/i, '$1[token]')
     .replace(/(\/join\/)[^/]+/i, '$1[token]');
   let cleanQuery = '';

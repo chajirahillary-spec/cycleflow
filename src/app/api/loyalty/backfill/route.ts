@@ -7,7 +7,9 @@ import { generatePhoneLookupKeys } from '@/lib/phoneUtils';
 
 export async function POST(req: NextRequest) {
   try {
-    const { authContext, errorResponse } = await verifyApiAuth(req);
+    const { authContext, errorResponse } = await verifyApiAuth(req, {
+      requiredPermission: 'MANAGE_LOYALTY_POINTS',
+    });
     if (errorResponse) return errorResponse;
 
     const { businessId, isPlatformAdmin } = authContext!;
@@ -204,7 +206,7 @@ export async function POST(req: NextRequest) {
       if (b.customerId) {
         const directRef = adminDb.collection('customers').doc(b.customerId);
         const directSnap = await directRef.get();
-        if (directSnap.exists) {
+        if (directSnap.exists && directSnap.data()?.businessId === bBusinessId) {
           custDocRef = directRef;
         }
       }
@@ -246,7 +248,13 @@ export async function POST(req: NextRequest) {
               });
             }
           } else if (b.customerPhone) {
-            // Create customer profile if not existent
+            const { buildCustomerSearchFields, toKenyanPhoneForms } = await import('@/lib/customers/searchPure');
+            const phoneForms = toKenyanPhoneForms(b.customerPhone);
+            const canonicalPhone = phoneForms.isValid ? phoneForms.canonical : null;
+            const storedPhone = phoneForms.isValid ? phoneForms.local : String(b.customerPhone).trim();
+            const custName = b.customerName || 'Customer';
+            const regNo = b.registrationNumber || b.customerRegNumber || null;
+
             const newCustRef = adminDb!.collection('customers').doc();
             customerIdToUse = newCustRef.id;
             const newLifetime = pointsDue;
@@ -255,9 +263,17 @@ export async function POST(req: NextRequest) {
             t.set(newCustRef, {
               id: newCustRef.id,
               businessId: bBusinessId,
-              name: b.customerName || 'Customer',
-              phone: b.customerPhone,
-              registrationNumber: b.registrationNumber || b.customerRegNumber || null,
+              name: custName,
+              phone: storedPhone,
+              canonicalPhone,
+              registrationNumber: regNo,
+              status: 'ACTIVE',
+              ...buildCustomerSearchFields({
+                name: custName,
+                phone: storedPhone,
+                canonicalPhone,
+                registrationNumber: regNo,
+              }),
               totalRentals: 1,
               totalSpent: b.totalFare || 0,
               totalMinutesRidden: roundedMins,
@@ -268,6 +284,22 @@ export async function POST(req: NextRequest) {
               createdAt: FieldValue.serverTimestamp(),
               updatedAt: FieldValue.serverTimestamp(),
             });
+
+            if (canonicalPhone) {
+              const idxRef = adminDb!.collection('businesses').doc(bBusinessId).collection('phoneIndex').doc(canonicalPhone);
+              t.set(
+                idxRef,
+                {
+                  customerId: newCustRef.id,
+                  businessId: bBusinessId,
+                  canonicalPhone,
+                  phone: storedPhone,
+                  createdAt: FieldValue.serverTimestamp(),
+                  updatedAt: FieldValue.serverTimestamp(),
+                },
+                { merge: true }
+              );
+            }
           }
 
           // Write immutable ledger entry

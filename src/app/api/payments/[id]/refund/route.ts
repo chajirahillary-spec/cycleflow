@@ -6,6 +6,11 @@ import { verifyApiAuth } from '@/lib/firebase/authServer';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
 import { computeCanonicalBookingBalances } from '@/lib/payments/settleBooking';
 import { calculateTier } from '@/lib/loyaltyEngine';
+import { readWalletInTxOrDefault, walletDocRef } from '@/lib/wallet/accounts';
+import { accountCodeFor, commitLedgerAndJournalInTx, prepareLedgerPostingInTx } from '@/lib/wallet/ledger';
+import { buildPostingReference, minorToKes, parseKesToMinor } from '@/lib/wallet/money';
+import { walletPaymentsCollectionRef } from '@/lib/wallet/payments';
+import type { WalletPayment } from '@/lib/wallet/types';
 
 type RouteContext = { params: Promise<{ id: string }> };
 
@@ -55,9 +60,10 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       return NextResponse.json({ error: 'Forbidden: Tenant mismatch' }, { status: 403 });
     }
 
+    const prevRefundedPre = Number(prePay.refundedAmount) || 0;
     const refundKey = idempotencyKey
       ? createHash('sha1').update(`${paymentId}:${idempotencyKey}`).digest('hex')
-      : createHash('sha1').update(`${paymentId}:full_or_single_refund:${rawAmount ?? 'full'}`).digest('hex');
+      : createHash('sha1').update(`${paymentId}:refund_step:${prevRefundedPre}:${rawAmount ?? 'full'}`).digest('hex');
     const refundLedgerId = `refund_${refundKey}`;
 
     const result = await adminDb.runTransaction(async (tx) => {
@@ -69,14 +75,39 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       const receiptRef = prePay.receiptId ? adminDb!.collection('receipts').doc(prePay.receiptId) : null;
       const custRef = prePay.customerId ? adminDb!.collection('customers').doc(prePay.customerId) : null;
 
-      const [paySnap, refundMarkerSnap, bookingSnap, receiptSnap, custSnap, earnSnap] = await Promise.all([
-        tx.get(paymentRef),
-        tx.get(refundMarkerRef),
-        bookingRef ? tx.get(bookingRef) : Promise.resolve(null),
-        receiptRef ? tx.get(receiptRef) : Promise.resolve(null),
-        custRef ? tx.get(custRef) : Promise.resolve(null),
-        earnRef ? tx.get(earnRef) : Promise.resolve(null),
-      ]);
+      // Only reverse into Digital Wallet when THIS payment record itself included a wallet settlement
+      const hasWalletAllocation =
+        prePay.method === 'wallet' ||
+        Number(prePay.walletAmount) > 0;
+      const wpByPayQuery =
+        prePay.bookingId
+          ? walletPaymentsCollectionRef(businessId).where('paymentRecordId', '==', paymentId).limit(1)
+          : null;
+      const wpPreSnap = wpByPayQuery ? await tx.get(wpByPayQuery) : null;
+      const wpDoc = wpPreSnap && !wpPreSnap.empty ? (wpPreSnap.docs[0].data() as WalletPayment) : null;
+      const wpRef = wpPreSnap && !wpPreSnap.empty ? wpPreSnap.docs[0].ref : null;
+      const isWalletEligibleRefund = Boolean(wpDoc) || prePay.method === 'wallet';
+      const maxWalletRefundableKes = wpDoc
+        ? minorToKes(Number(wpDoc.amountMinor) || 0)
+        : Number(prePay.walletAmount ?? (prePay.method === 'wallet' ? prePay.amount : 0)) || 0;
+      const targetWalletId =
+        isWalletEligibleRefund && maxWalletRefundableKes > 0
+          ? wpDoc?.walletId || (prePay.customerId ? String(prePay.customerId) : '')
+          : '';
+      const wRef = targetWalletId ? walletDocRef(businessId, targetWalletId) : null;
+      const walletPostingRef = targetWalletId ? buildPostingReference('reversal', `${paymentId}:${refundKey}`) : '';
+
+      const [paySnap, refundMarkerSnap, bookingSnap, receiptSnap, custSnap, earnSnap, wSnap, preparedWalletRev] =
+        await Promise.all([
+          tx.get(paymentRef),
+          tx.get(refundMarkerRef),
+          bookingRef ? tx.get(bookingRef) : Promise.resolve(null),
+          receiptRef ? tx.get(receiptRef) : Promise.resolve(null),
+          custRef ? tx.get(custRef) : Promise.resolve(null),
+          earnRef ? tx.get(earnRef) : Promise.resolve(null),
+          wRef ? tx.get(wRef) : Promise.resolve(null),
+          walletPostingRef ? prepareLedgerPostingInTx(tx, businessId, walletPostingRef) : Promise.resolve(null),
+        ]);
 
       if (!paySnap.exists) throw new Error('Payment record not found');
       const pay = paySnap.data()!;
@@ -205,6 +236,61 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
         }
       }
 
+      // Atomic Digital Wallet Reversal Credit ONLY up to the wallet portion paid on this payment
+      let walletCreditedKes = 0;
+      const walletRefundCap = Math.max(0, Number(Math.min(refundAmount, maxWalletRefundableKes).toFixed(2)));
+      if (isWalletEligibleRefund && walletRefundCap > 0 && targetWalletId && wRef && wSnap && preparedWalletRev && walletPostingRef) {
+        const refundMinor = parseKesToMinor(walletRefundCap);
+        const { exists: walletExists, account: walletAccount } = readWalletInTxOrDefault(wSnap, {
+          businessId,
+          customerId: targetWalletId,
+          userId: wpDoc?.userId || null,
+          customerName: pay.customerName || 'Customer',
+          customerPhone: pay.customerPhone || '',
+          canonicalPhone: '',
+        });
+        const revRes = commitLedgerAndJournalInTx(tx, {
+          businessId,
+          wallet: walletAccount,
+          walletExists,
+          walletRef: wRef,
+          customerRef: custSnap?.exists ? custRef : null,
+          customerExists: Boolean(custSnap?.exists),
+          prepared: preparedWalletRev,
+          type: 'REVERSAL_CREDIT',
+          direction: 'CREDIT',
+          amountMinor: refundMinor,
+          sourceType: 'REVERSAL',
+          sourceId: paymentId,
+          postingReference: walletPostingRef,
+          originalJournalId: wpDoc?.journalId || null,
+          journalLines: [
+            {
+              accountType: 'RENTAL_SERVICE_REVENUE',
+              accountCode: accountCodeFor(businessId, 'RENTAL_SERVICE_REVENUE'),
+              direction: 'DEBIT',
+              amountMinor: refundMinor,
+            },
+            {
+              accountType: 'CUSTOMER_PREPAID_LIABILITY',
+              accountCode: accountCodeFor(businessId, 'CUSTOMER_PREPAID_LIABILITY'),
+              direction: 'CREDIT',
+              amountMinor: refundMinor,
+            },
+          ],
+          relatedBookingId: pay.bookingId || null,
+          relatedBookingCode: pay.bookingCode || null,
+          description: `Wallet refund reversal for ${pay.receiptNumber || paymentId}: ${reason}`,
+          actorUid: uid,
+          actorType: 'staff',
+        });
+        if (wpRef && isFullPaymentRefund) {
+          tx.update(wpRef, { status: 'REVERSED', updatedAt: FieldValue.serverTimestamp() });
+        }
+        walletCreditedKes = minorToKes(refundMinor);
+        void revRes;
+      }
+
       tx.set(refundMarkerRef, {
         id: refundMarkerRef.id,
         businessId,
@@ -219,6 +305,7 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
           receiptId: pay.receiptId || null,
           receiptNumber: pay.receiptNumber || null,
           refundAmount,
+          walletCreditedKes,
           newPayStatus,
           pointsReversed,
           reason,
@@ -230,14 +317,21 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       return {
         duplicate: false,
         refundAmount,
+        walletCreditedKes,
         pointsReversed,
         status: newPayStatus,
       };
     });
 
     return NextResponse.json({ success: true, ...result });
-  } catch (error: any) {
-    console.error('Payment refund error:', error);
-    return NextResponse.json({ error: error.message || 'Refund failed' }, { status: 400 });
+  } catch (error: unknown) {
+    console.error('Payment refund error:', error instanceof Error ? error.message : error);
+    const msg = error instanceof Error && (
+      error.message.includes('already been fully refunded') ||
+      error.message.includes('Refund amount must be')
+    )
+      ? error.message
+      : 'Refund could not be completed. Verify payment status before retrying.';
+    return NextResponse.json({ error: msg }, { status: 400 });
   }
 }

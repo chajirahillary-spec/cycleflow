@@ -39,6 +39,7 @@ import { useToast } from '@/context/ToastContext';
 import { useFinancialPrivacy } from '@/context/FinancialPrivacyContext';
 import { getCachedSWR, setCachedSWR, invalidateSWR, getFastIdToken } from '@/lib/swrCache';
 import StudentRiskBadge from '@/components/common/StudentRiskBadge';
+import CustomerReliabilityCard from '@/components/intelligence/CustomerReliabilityCard';
 
 // Unified Loyalty Tier helper (aligned with loyaltyEngine & Portal: Platinum 500+, Gold 250+, Silver 100+, Bronze <100)
 function getLoyaltyTier(pointsOrLifetime: number): { label: string; color: string } {
@@ -81,13 +82,13 @@ export default function CustomersPage() {
   const { currentBusiness, formatCurrency, hasPerm, currentRole } = useTenant();
   const { showSuccess, showError, showInfo } = useToast();
   const { isRevealed, mask } = useFinancialPrivacy();
-  const isStaff = currentRole === 'staff';
+  const isStaff = !hasPerm('VIEW_FINANCIAL_METRICS');
   const [customers, setCustomers] = useState<Customer[]>(() =>
-    currentBusiness?.id ? (getCachedSWR<Customer[]>(`loyalty:customers:${currentBusiness.id}`) || []) : []
+    currentBusiness?.id ? (getCachedSWR<Customer[]>(`customers:list:${currentBusiness.id}`) || []) : []
   );
   const [customerLimit, setCustomerLimit] = useState(200);
   const [loading, setLoading] = useState<boolean>(() =>
-    currentBusiness?.id ? !getCachedSWR(`loyalty:customers:${currentBusiness.id}`) : true
+    currentBusiness?.id ? !getCachedSWR(`customers:list:${currentBusiness.id}`) : true
   );
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -237,6 +238,31 @@ export default function CustomersPage() {
   };
 
   const [recalculatingCustomer, setRecalculatingCustomer] = useState(false);
+  const [syncingIntelligence, setSyncingIntelligence] = useState(false);
+
+  const handleSyncIntelligence = async () => {
+    if (!businessId || !auth.currentUser || syncingIntelligence) return;
+    setSyncingIntelligence(true);
+    try {
+      const token = await getFastIdToken(auth.currentUser);
+      const res = await fetch('/api/intelligence/backfill', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'x-business-id': businessId,
+        },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Sync failed');
+      showSuccess(
+        `Synced ${data.profilesRecomputed || 0} customer reliability profiles & ${data.preferencesRecomputed || 0} preference profiles (${data.importedDamageReports || 0} historical damage flags preserved unverified).`
+      );
+    } catch (err: any) {
+      showError(err.message || 'Could not sync intelligence data');
+    } finally {
+      setSyncingIntelligence(false);
+    }
+  };
 
   const handleRecalculateSelectedCustomer = async () => {
     if (!selectedCustomer) return;
@@ -289,7 +315,7 @@ export default function CustomersPage() {
   // Sync Customer records (scoped by businessId and bounded by customerLimit, with 0ms SWR cache)
   useEffect(() => {
     if (!businessId) return;
-    const swrKey = `loyalty:customers:${businessId}`;
+    const swrKey = `customers:list:${businessId}`;
     const cached = getCachedSWR<Customer[]>(swrKey);
     if (cached && cached.length > 0) {
       setCustomers(cached);
@@ -386,9 +412,9 @@ export default function CustomersPage() {
     fetchHistory();
   }, [selectedCustomer, businessId]);
 
-  // Debounced server search fallback if query has 3+ characters
+  // Debounced canonical server directory search when query has 2+ characters
   useEffect(() => {
-    if (!businessId || search.trim().length < 3) {
+    if (!businessId || search.trim().length < 2) {
       setServerMatchedCustomers([]);
       return;
     }
@@ -403,19 +429,46 @@ export default function CustomersPage() {
         if (businessId) headers['x-business-id'] = businessId;
 
         const res = await fetch(
-          `/api/customers/lookup?q=${encodeURIComponent(search.trim())}&businessId=${encodeURIComponent(businessId)}`,
+          `/api/customers/directory?module=customers&q=${encodeURIComponent(search.trim())}`,
           { headers, signal: abortController.signal }
         );
         if (res.ok) {
           const data = await res.json();
-          if (data.found && data.candidates?.length > 0) {
-            setServerMatchedCustomers(data.candidates as Customer[]);
-          } else {
-            setServerMatchedCustomers([]);
-          }
+          const list = Array.isArray(data.customers) ? data.customers : [];
+          setServerMatchedCustomers(
+            list.map((dc: {
+              customerId: string;
+              name: string;
+              phone: string;
+              registrationNumber?: string;
+              email?: string;
+              nationalId?: string;
+              nationalIdMasked?: string;
+              totalRentals?: number;
+              loyaltyPoints?: number;
+              membershipTier?: string;
+              lastRentalAt?: string | null;
+              status?: string;
+              wallet?: { availableBalanceKes?: number };
+            }) => ({
+              id: dc.customerId,
+              name: dc.name,
+              phone: dc.phone,
+              registrationNumber: dc.registrationNumber || undefined,
+              email: dc.email || undefined,
+              nationalId: dc.nationalId || dc.nationalIdMasked || undefined,
+              totalRentals: dc.totalRentals || 0,
+              totalSpent: 0,
+              loyaltyPoints: dc.loyaltyPoints || 0,
+              membershipTier: (dc.membershipTier as Customer['membershipTier']) || 'Bronze',
+              lastRentalAt: dc.lastRentalAt || undefined,
+              status: dc.status,
+              walletBalance: dc.wallet?.availableBalanceKes,
+            }))
+          );
         }
-      } catch (err: any) {
-        if (err?.name !== 'AbortError') {
+      } catch (err: unknown) {
+        if ((err as { name?: string })?.name !== 'AbortError') {
           console.error('Server customer search error:', err);
         }
       } finally {
@@ -423,7 +476,7 @@ export default function CustomersPage() {
           setServerSearching(false);
         }
       }
-    }, 350);
+    }, 300);
 
     return () => {
       clearTimeout(timer);
@@ -431,13 +484,18 @@ export default function CustomersPage() {
     };
   }, [search, businessId]);
 
-  // Merge loaded snapshot with server-found customers to break the 200 limit
+  const serverMatchedIds = useMemo(
+    () => new Set(serverMatchedCustomers.map((c) => c.id)),
+    [serverMatchedCustomers]
+  );
+
+  // Merge loaded snapshot with canonical directory search results to break the 200-doc client ceiling
   const mergedCustomers = useMemo(() => {
     if (serverMatchedCustomers.length === 0) return customers;
-    const existingIds = new Set(customers.map((c) => c.id));
+    const byId = new Map(customers.map((c) => [c.id, c]));
     const merged = [...customers];
     for (const sc of serverMatchedCustomers) {
-      if (!existingIds.has(sc.id)) {
+      if (!byId.has(sc.id)) {
         merged.push(sc);
       }
     }
@@ -447,7 +505,10 @@ export default function CustomersPage() {
   // Filtering & Pagination
   const filteredCustomers = useMemo(() => {
     return mergedCustomers.filter((c) => {
-      const matchesSearch = matchCustomerQuery(c, debouncedSearch);
+      const matchesSearch =
+        !debouncedSearch.trim() ||
+        serverMatchedIds.has(c.id) ||
+        matchCustomerQuery(c, debouncedSearch);
       if (!matchesSearch) return false;
 
       if (segmentTab === 'FREQUENT') return (c.totalRentals || 0) >= 10;
@@ -608,7 +669,19 @@ export default function CustomersPage() {
               <h1 className="text-[1.35rem] font-semibold text-[#17201D] mb-0.5">Customer Directory</h1>
               <p className="text-[13px] text-[#68736F]">View client profiles, track loyalty tiers, and audit rental histories.</p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {hasPerm('MANAGE_BIKE_CLASSIFICATIONS') && (
+                <button
+                  type="button"
+                  onClick={handleSyncIntelligence}
+                  disabled={syncingIntelligence}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#EAF7F2] hover:bg-emerald-100 text-[#087F5B] border border-[#087F5B]/20 rounded-xl text-xs font-bold transition-all shadow-xs cursor-pointer disabled:opacity-50"
+                  title="Recompute customer reliability profiles, preferences & import historical damage reports safely"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncingIntelligence ? 'animate-spin' : ''}`} />
+                  <span>{syncingIntelligence ? 'Syncing...' : 'Sync Intelligence'}</span>
+                </button>
+              )}
               <a
                 href="/loyalty?action=recalculate"
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-xl text-xs font-bold transition-all shadow-xs"
@@ -1080,6 +1153,13 @@ export default function CustomersPage() {
                 )}
               </div>
             </div>
+
+            {/* Bike-Care Reliability & Preferences */}
+            {businessId && (
+              <div className="px-6 py-4 border-b border-stone-100">
+                <CustomerReliabilityCard businessId={businessId} customerId={selectedCustomer.id} />
+              </div>
+            )}
 
             {/* Bookings History list */}
             <div className="flex-1 overflow-y-auto p-6 space-y-4 custom-scrollbar">

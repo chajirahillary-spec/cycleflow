@@ -19,6 +19,8 @@ export default function WebsiteInactiveState({
   const { content: settingsContent } = useEgertonPageCms('settings');
   const [logoLoadFailed, setLogoLoadFailed] = useState(false);
 
+  const brandTitle = settingsContent.brandTitle || 'Egerton Campus Cruisers';
+
   const crestSrc =
     settingsContent.alternateLogoUrl ||
     settingsContent.primaryLogoUrl ||
@@ -41,22 +43,24 @@ export default function WebsiteInactiveState({
             {crestSrc && !logoLoadFailed ? (
               <img
                 src={crestSrc}
-                alt="Egerton Campus Cruisers Logo"
+                alt={`${brandTitle} Logo`}
                 className="w-full h-full object-contain"
                 onError={() => setLogoLoadFailed(true)}
               />
             ) : (
-              <BrandCrest variant="light" title="Egerton Campus Cruisers Crest" />
+              <BrandCrest variant="light" title={`${brandTitle} Crest`} />
             )}
           </div>
           <div>
             <div className="font-bold text-base tracking-tight text-white flex items-center gap-2">
-              Egerton Campus Cruisers
+              {brandTitle}
               <span className="text-[10px] uppercase font-mono px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30">
                 Staging
               </span>
             </div>
-            <div className="text-xs text-[#E2EFE7]">Njoro Main Campus, Nakuru County</div>
+            <div className="text-xs text-[#E2EFE7]">
+              {settingsContent.brandSubtitle || 'Njoro Main Campus, Nakuru County'}
+            </div>
           </div>
         </div>
 

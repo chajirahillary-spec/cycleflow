@@ -19,6 +19,17 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const { action, bikeIds, reason } = body;
 
+    if (
+      action === 'DELETE' &&
+      !isPlatformAdmin &&
+      !(authContext!.effectivePermissions || []).includes('DELETE_BIKE')
+    ) {
+      return NextResponse.json(
+        { error: 'Forbidden: Missing DELETE_BIKE permission for bulk deletion.' },
+        { status: 403 }
+      );
+    }
+
     if (!Array.isArray(bikeIds) || bikeIds.length === 0) {
       return NextResponse.json({ error: 'Bad Request: bikeIds array is required and must not be empty.' }, { status: 400 });
     }

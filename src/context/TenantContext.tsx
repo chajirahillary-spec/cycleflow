@@ -5,6 +5,7 @@ import { doc, onSnapshot, getDoc } from 'firebase/firestore';
 import { db } from '@/lib/firebase/client';
 import { Business, BusinessMember, BusinessRole, BusinessSettings } from '@/lib/types';
 import { Permission, hasPermission, checkMemberPermission } from '@/lib/permissions';
+import { normalizeBusinessStatus, normalizeWalletEntitlement } from '@/lib/governancePure';
 
 export interface TenantContextType {
   currentBusiness: Business | null;
@@ -94,10 +95,13 @@ export const TenantProvider: React.FC<TenantProviderProps> = ({
   const [currentBusiness, setCurrentBusiness] = useState<Business | null>(null);
   const [loadingBusiness, setLoadingBusiness] = useState<boolean>(Boolean(activeBusinessId));
 
-  // Derive current membership from active business ID
+  // Derive exact membership matching activeBusinessId (never fall back to another org's membership!)
   const currentMembership = React.useMemo(() => {
-    if (!activeBusinessId || !memberships.length) return null;
-    return memberships.find((m) => m.businessId === activeBusinessId) || memberships[0] || null;
+    if (!memberships.length) return null;
+    if (activeBusinessId) {
+      return memberships.find((m) => m.businessId === activeBusinessId) || null;
+    }
+    return memberships[0] || null;
   }, [activeBusinessId, memberships]);
 
   // Super-Admins always possess Owner rights on any active organization
@@ -105,6 +109,7 @@ export const TenantProvider: React.FC<TenantProviderProps> = ({
 
   // Listen to active business document changes in Firestore
   useEffect(() => {
+    let cancelled = false;
     if (!activeBusinessId) {
       setCurrentBusiness(null);
       setLoadingBusiness(false);
@@ -125,8 +130,11 @@ export const TenantProvider: React.FC<TenantProviderProps> = ({
     const unsubscribe = onSnapshot(
       busRef,
       (docSnap) => {
+        if (cancelled) return;
         if (docSnap.exists()) {
           const data = docSnap.data();
+          const normalizedStatus = normalizeBusinessStatus(data.status);
+          const walletEntitlement = normalizeWalletEntitlement(data as Record<string, unknown>);
           const business: Business = {
             id: docSnap.id,
             name: data.name || 'CycleFlow Organization',
@@ -137,12 +145,17 @@ export const TenantProvider: React.FC<TenantProviderProps> = ({
             portalEnabled: data.portalEnabled ?? false,
             cmsApproved: Boolean(data.cmsApproved || data.settings?.modules?.websiteCms),
             groupCheckoutEnabled: Boolean(data.groupCheckoutEnabled || data.settings?.modules?.groupCheckout),
+            walletEnabled: Boolean(data.walletEnabled || data.settings?.modules?.digitalWallet),
+            walletEntitlement,
+            rejectedReason: data.rejectedReason || data.rejectionReason || undefined,
+            suspensionReason: data.suspensionReason || undefined,
+            deactivationReason: data.deactivationReason || undefined,
             phone: data.phone || '',
             email: data.email || '',
             location: data.location || 'Main Station',
             currency: data.currency || 'KES',
             timezone: data.timezone || 'Africa/Nairobi',
-            status: data.status || 'active',
+            status: normalizedStatus,
             subscriptionPlan: data.subscriptionPlan || 'starter',
             settings: {
               ...DEFAULT_SETTINGS,
@@ -164,7 +177,7 @@ export const TenantProvider: React.FC<TenantProviderProps> = ({
           setCurrentBusiness(business);
           writeCachedBusiness(activeBusinessId, business);
         } else {
-          // If the business doc doesn't exist yet, construct dynamic fallback
+          // If the business doc doesn't exist yet, construct unapproved fallback
           const fallbackName = activeBusinessId
             .split('-')
             .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
@@ -180,7 +193,7 @@ export const TenantProvider: React.FC<TenantProviderProps> = ({
             location: 'Main Station',
             currency: 'KES',
             timezone: 'Africa/Nairobi',
-            status: 'active',
+            status: 'PENDING_APPROVAL',
             subscriptionPlan: 'starter',
             portalEnabled: false,
             cmsApproved: false,
@@ -189,17 +202,22 @@ export const TenantProvider: React.FC<TenantProviderProps> = ({
             updatedAt: {} as any,
           };
           setCurrentBusiness(fallbackBusiness);
-          writeCachedBusiness(activeBusinessId, fallbackBusiness);
         }
-        setLoadingBusiness(false);
+        if (!cancelled) {
+          setLoadingBusiness(false);
+        }
       },
       (error) => {
+        if (cancelled) return;
         console.error('Error fetching business:', error);
         setLoadingBusiness(false);
       }
     );
 
-    return () => unsubscribe();
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
   }, [activeBusinessId]);
 
   const refreshBusiness = useCallback(async () => {
@@ -218,12 +236,17 @@ export const TenantProvider: React.FC<TenantProviderProps> = ({
           portalEnabled: data.portalEnabled ?? false,
           cmsApproved: Boolean(data.cmsApproved || data.settings?.modules?.websiteCms),
           groupCheckoutEnabled: Boolean(data.groupCheckoutEnabled || data.settings?.modules?.groupCheckout),
+          walletEnabled: Boolean(data.walletEnabled || data.settings?.modules?.digitalWallet),
+          walletEntitlement: normalizeWalletEntitlement(data as Record<string, unknown>),
+          rejectedReason: data.rejectedReason || data.rejectionReason || undefined,
+          suspensionReason: data.suspensionReason || undefined,
+          deactivationReason: data.deactivationReason || undefined,
           phone: data.phone,
           email: data.email,
           location: data.location,
           currency: data.currency || 'KES',
           timezone: data.timezone || 'Africa/Nairobi',
-          status: data.status || 'active',
+          status: normalizeBusinessStatus(data.status),
           subscriptionPlan: data.subscriptionPlan || 'starter',
           settings: {
             ...DEFAULT_SETTINGS,

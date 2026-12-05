@@ -4,8 +4,10 @@ import { useState, useEffect, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import AdminGuard from '@/components/layout/AdminGuard';
 import SidebarLayout from '@/components/layout/SidebarLayout';
+import { useAuth } from '@/context/AuthContext';
 import { useTenant } from '@/context/TenantContext';
 import { useToast } from '@/context/ToastContext';
+import { getFastIdToken } from '@/lib/swrCache';
 import {
   Users, Bike, Calendar, MapPin, Plus, Trash2,
   RefreshCw, ChevronDown, ChevronUp, Play, CheckCircle2,
@@ -57,9 +59,27 @@ function formatDate(iso: string) {
 }
 
 function AdminGroupRidesContent() {
-  const { currentBusiness } = useTenant();
+  const { user } = useAuth();
+  const { currentBusiness, hasPerm } = useTenant();
   const { showSuccess, showError } = useToast();
   const slug = currentBusiness?.slug || '';
+
+  const businessId = currentBusiness?.id || '';
+
+  const getAuthHeaders = useCallback(async (withJson = false): Promise<Record<string, string>> => {
+    const headers: Record<string, string> = {};
+    if (withJson) headers['Content-Type'] = 'application/json';
+    if (businessId) headers['x-business-id'] = businessId;
+    if (user) {
+      try {
+        const token = await getFastIdToken(user);
+        if (token) headers['Authorization'] = `Bearer ${token}`;
+      } catch {
+        // Ignore token errors
+      }
+    }
+    return headers;
+  }, [user, businessId]);
 
   const [rides, setRides] = useState<GroupRideAdmin[]>([]);
   const [loading, setLoading] = useState(true);
@@ -115,7 +135,8 @@ function AdminGroupRidesContent() {
     if (!confirm(`Delete "${ride.title}"? This cannot be undone.`)) return;
     setDeletingRideId(ride.id);
     try {
-      const res = await fetch(`/api/portal/${slug}/group-rides/${ride.id}`, { method: 'DELETE' });
+      const headers = await getAuthHeaders(false);
+      const res = await fetch(`/api/portal/${slug}/group-rides/${ride.id}`, { method: 'DELETE', headers });
       if (!res.ok) {
         const d = await res.json();
         throw new Error(d.error || 'Failed to delete');
@@ -138,9 +159,10 @@ function AdminGroupRidesContent() {
     }
     setUpdatingStatusId(rideId);
     try {
+      const headers = await getAuthHeaders(true);
       const res = await fetch(`/api/portal/${slug}/group-rides/${rideId}`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ action, adminOverride: true, cancellationReason: reason }),
       });
       if (!res.ok) throw new Error('Failed');
@@ -157,9 +179,10 @@ function AdminGroupRidesContent() {
     if (!addMemberPhone || !addMemberName) return;
     setAddingMember(true);
     try {
+      const headers = await getAuthHeaders(true);
       const res = await fetch(`/api/portal/${slug}/group-rides/${rideId}/join`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           customerPhone: addMemberPhone,
           customerName: addMemberName,
@@ -195,9 +218,10 @@ function AdminGroupRidesContent() {
   const handleRemoveMember = async (rideId: string, memberPhone: string, memberName: string) => {
     if (!confirm(`Remove ${memberName} from this ride?`)) return;
     try {
+      const headers = await getAuthHeaders(true);
       const res = await fetch(`/api/portal/${slug}/group-rides/${rideId}/leave`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ customerPhone: memberPhone, adminOverride: true }),
       });
       if (!res.ok) throw new Error('Failed');
@@ -308,7 +332,7 @@ function AdminGroupRidesContent() {
                     {/* Action buttons */}
                     <div className="flex items-center gap-2 flex-wrap shrink-0">
                       {/* Status actions */}
-                      {ride.status === 'PUBLISHED' && (
+                      {hasPerm('MANAGE_GROUP_RIDES') && ride.status === 'PUBLISHED' && (
                         <button
                           type="button"
                           onClick={() => handleStatusChange(ride.id, 'start')}
@@ -319,7 +343,7 @@ function AdminGroupRidesContent() {
                           Start
                         </button>
                       )}
-                      {ride.status === 'IN_PROGRESS' && (
+                      {hasPerm('MANAGE_GROUP_RIDES') && ride.status === 'IN_PROGRESS' && (
                         <button
                           type="button"
                           onClick={() => handleStatusChange(ride.id, 'complete')}
@@ -330,7 +354,7 @@ function AdminGroupRidesContent() {
                           Complete
                         </button>
                       )}
-                      {['PUBLISHED', 'FULL', 'IN_PROGRESS'].includes(ride.status) && (
+                      {hasPerm('MANAGE_GROUP_RIDES') && ['PUBLISHED', 'FULL', 'IN_PROGRESS'].includes(ride.status) && (
                         <button
                           type="button"
                           onClick={() => handleStatusChange(ride.id, 'cancel')}
@@ -341,15 +365,17 @@ function AdminGroupRidesContent() {
                           Cancel
                         </button>
                       )}
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteRide(ride)}
-                        disabled={deletingRideId === ride.id}
-                        className="flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold text-rose-600 border border-rose-200 hover:bg-rose-50 transition-colors cursor-pointer disabled:opacity-50"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        {deletingRideId === ride.id ? '...' : 'Delete'}
-                      </button>
+                      {hasPerm('MANAGE_GROUP_RIDES') && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteRide(ride)}
+                          disabled={deletingRideId === ride.id}
+                          className="flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold text-rose-600 border border-rose-200 hover:bg-rose-50 transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          {deletingRideId === ride.id ? '...' : 'Delete'}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => fetchMembers(ride.id)}

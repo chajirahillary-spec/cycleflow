@@ -48,8 +48,17 @@ export function calculateFare(
     };
   }
 
-  // Use Math.round to prevent sub-minute seconds offset discrepancies
-  const mins = Math.round(durationMinutes);
+  // Enforce full-minute billing (no charge for incomplete partial minutes)
+  const mins = Math.floor(durationMinutes);
+  if (mins <= 0) {
+    return {
+      durationMinutes: Number(durationMinutes.toFixed(2)),
+      billableHours: 0,
+      totalFare: 0,
+      rentalType: 'hourly' as const,
+      pricingTier: 'Under 1 full minute (KES 0)',
+    };
+  }
 
   let totalFare: number;
   let pricingTier: string;
@@ -85,7 +94,8 @@ export function calculateFareFromMinutes(
   if (isDaily) return { totalFare: 300, pricingTier: 'Daily flat rate (KES 300)' };
   if (durationMinutes <= 0) return { totalFare: 0, pricingTier: 'No duration' };
 
-  const mins = Math.round(durationMinutes);
+  const mins = Math.floor(durationMinutes);
+  if (mins <= 0) return { totalFare: 0, pricingTier: 'Under 1 full minute' };
   if (mins > 0 && mins % 60 === 0) {
     const hours = mins / 60;
     const fare = Math.min(300, hours * 50);

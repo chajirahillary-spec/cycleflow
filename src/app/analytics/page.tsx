@@ -41,8 +41,10 @@ import {
   BarChart3,
   Filter,
   Check,
-  RotateCcw
+  RotateCcw,
+  ShieldAlert,
 } from 'lucide-react';
+import IntelligenceDashboardTab from '@/components/intelligence/IntelligenceDashboardTab';
 import { 
   format, 
   startOfDay, 
@@ -127,7 +129,7 @@ export default function AnalyticsPage() {
   const [selectedDayOfWeek, setSelectedDayOfWeek] = useState<'ALL' | number>('ALL');
   const [customStartDate, setCustomStartDate] = useState<string>(() => format(subDays(now, 30), 'yyyy-MM-dd'));
   const [customEndDate, setCustomEndDate] = useState<string>(() => format(now, 'yyyy-MM-dd'));
-  const [activeTab, setActiveTab] = useState<'overview' | 'operations' | 'fleet' | 'all'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'operations' | 'fleet' | 'intelligence' | 'damage-queue' | 'all'>('overview');
 
   // Raw Data from Firestore (unfiltered by selectedDayOfWeek so day pills filter client-side)
   const [rawBookings, setRawBookings] = useState<Booking[]>([]);
@@ -970,7 +972,7 @@ export default function AnalyticsPage() {
           </div>
 
           {/* VIEW NAVIGATION TABS */}
-          <div className="flex items-center p-1 bg-stone-100/90 rounded-xl overflow-x-auto no-scrollbar gap-1 max-w-lg w-full">
+          <div className="flex items-center p-1 bg-stone-100/90 rounded-xl overflow-x-auto no-scrollbar gap-1 max-w-3xl w-full">
             <button
               type="button"
               onClick={() => setActiveTab('overview')}
@@ -1006,6 +1008,30 @@ export default function AnalyticsPage() {
             >
               <DollarSign className="w-3.5 h-3.5 text-blue-600" />
               <span>Fleet Yield</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('intelligence')}
+              className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                activeTab === 'intelligence'
+                  ? 'bg-white text-stone-900 shadow-xs'
+                  : 'text-stone-600 hover:text-stone-900'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
+              <span>Intelligence</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('damage-queue')}
+              className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                activeTab === 'damage-queue'
+                  ? 'bg-white text-stone-900 shadow-xs'
+                  : 'text-stone-600 hover:text-stone-900'
+              }`}
+            >
+              <ShieldAlert className="w-3.5 h-3.5 text-rose-600" />
+              <span>Damage Queue</span>
             </button>
             <button
               type="button"
@@ -1721,6 +1747,28 @@ export default function AnalyticsPage() {
                       </div>
                     </div>
                   </div>
+                </div>
+              )}
+
+              {/* TAB 4 & 5: INTELLIGENCE & DAMAGE REVIEW QUEUE */}
+              {(activeTab === 'intelligence' || activeTab === 'damage-queue' || activeTab === 'all') && businessId && (
+                <div className="space-y-6">
+                  {(activeTab === 'intelligence' || activeTab === 'all') && (
+                    <IntelligenceDashboardTab
+                      businessId={businessId}
+                      mode="intelligence"
+                      startDate={format(dateRangeMeta.startDate, 'yyyy-MM-dd')}
+                      endDate={format(dateRangeMeta.endDate, 'yyyy-MM-dd')}
+                    />
+                  )}
+                  {(activeTab === 'damage-queue' || activeTab === 'all') && (
+                    <IntelligenceDashboardTab
+                      businessId={businessId}
+                      mode="damage-queue"
+                      startDate={format(dateRangeMeta.startDate, 'yyyy-MM-dd')}
+                      endDate={format(dateRangeMeta.endDate, 'yyyy-MM-dd')}
+                    />
+                  )}
                 </div>
               )}
             </div>

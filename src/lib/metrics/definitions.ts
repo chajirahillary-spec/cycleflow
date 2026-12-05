@@ -80,3 +80,38 @@ export function getCanonicalTier(lifetimePoints: number): LoyaltyTierName {
   if (pts >= 100) return 'Silver';
   return 'Bronze';
 }
+
+/**
+ * Normalizes maintenance ticket costs across manual maintenance logs (`totalCost`)
+ * and return-created tickets (`cost`).
+ */
+export function getMaintenanceTicketCost(m: Record<string, any>): number {
+  const raw = m.totalCost ?? m.cost ?? ((Number(m.laborCost) || 0) + (Number(m.partsCost) || 0));
+  return Math.max(0, Number(raw) || 0);
+}
+
+/**
+ * Normalizes reported timestamp across manual (`dateReported`) and auto-created (`reportedAt`) tickets.
+ */
+export function getMaintenanceTicketDate(m: Record<string, any>): Date | null {
+  const raw = m.dateReported ?? m.reportedAt ?? m.createdAt;
+  if (!raw) return null;
+  if (typeof raw?.toDate === 'function') return raw.toDate();
+  if (typeof raw?.seconds === 'number') return new Date(raw.seconds * 1000);
+  const parsed = new Date(raw);
+  return isNaN(parsed.getTime()) ? null : parsed;
+}
+
+/**
+ * Checks whether a returned booking qualifies as a clean bike return (no damage or loss).
+ */
+export function isBookingCleanReturn(b: Record<string, any>): boolean {
+  const status = String(b.bookingStatus || '').toUpperCase();
+  if (status !== 'COMPLETED' && status !== 'PAYMENT_PENDING') return false;
+  const rcs = String(b.returnConditionStatus || '').toUpperCase();
+  if (rcs === 'DAMAGED' || rcs === 'MISSING') return false;
+  if (b.requiresMaintenance === true && rcs === 'INSPECTION') return false;
+  const cond = String(b.returnCondition || '').toLowerCase();
+  if (cond.includes('damage') || cond.includes('broken')) return false;
+  return true;
+}

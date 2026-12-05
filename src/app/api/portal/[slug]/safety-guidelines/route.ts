@@ -108,11 +108,20 @@ export async function GET(req: Request, ctx: { params: Promise<{ slug: string }>
 }
 
 export async function POST(req: NextRequest, ctx: { params: Promise<{ slug: string }> }) {
-  const { authContext, errorResponse } = await verifyApiAuth(req, { allowPlatformAdminOnly: true });
+  const { authContext, errorResponse } = await verifyApiAuth(req, {
+    requiredPermission: 'MANAGE_BUSINESS_SETTINGS',
+  });
   if (errorResponse) return errorResponse;
 
   const { slug } = await ctx.params;
   if (!adminDb) return NextResponse.json({ error: 'Server error' }, { status: 500 });
+  if (!authContext!.isPlatformAdmin) {
+    const bizSnap = await adminDb.collection('businesses').doc(authContext!.businessId).get();
+    const orgSlug = bizSnap.exists ? String(bizSnap.data()?.slug || authContext!.businessId) : authContext!.businessId;
+    if (orgSlug.toLowerCase() !== String(slug || '').toLowerCase() && authContext!.businessId !== slug) {
+      return NextResponse.json({ error: 'Forbidden: Tenant slug mismatch' }, { status: 403 });
+    }
+  }
 
   try {
     const body = await req.json();

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
+import { requireApprovedPortalBusiness } from '@/lib/mpesa/business';
 import { getKenyaDateString } from '@/lib/kenyaTime';
 
 type RouteContext = { params: Promise<{ slug: string }> };
@@ -20,26 +21,13 @@ export async function GET(req: NextRequest, ctx: RouteContext) {
       return NextResponse.json({ error: 'Database not initialized' }, { status: 500 });
     }
 
-    // Resolve business
-    let bizDoc = await adminDb.collection('businesses').doc(slug).get();
-    if (!bizDoc.exists) {
-      const snap = await adminDb.collection('businesses').where('slug', '==', slug).limit(1).get();
-      if (!snap.empty) {
-        bizDoc = snap.docs[0];
-      }
+    const portalCheck = await requireApprovedPortalBusiness(slug, 'PORTAL_PUBLIC');
+    if (portalCheck.errorResponse || !portalCheck.business) {
+      return portalCheck.errorResponse || NextResponse.json({ error: 'Public booking not enabled' }, { status: 403 });
     }
 
-    if (!bizDoc.exists) {
-      return NextResponse.json({ error: 'Organization not found' }, { status: 404 });
-    }
-
-    const bizData = bizDoc.data()!;
-    const isPortalAllowed = Boolean(bizData.portalEnabled || bizData.settings?.portal?.enabled);
-    if (!isPortalAllowed || bizData.status === 'suspended') {
-      return NextResponse.json({ error: 'Public booking not enabled' }, { status: 403 });
-    }
-
-    const businessId = bizDoc.id;
+    const businessId = portalCheck.business.id;
+    const bizData = portalCheck.business.raw;
 
     // Fetch fleet bikes, active bookings, and scheduled-date bookings in parallel
     const [bikesSnap, activeBookingsSnap, scheduledBookingsSnap, groupMembersSnap] = await Promise.all([
@@ -191,8 +179,10 @@ export async function GET(req: NextRequest, ctx: RouteContext) {
           scheduledDates: Array.isArray(d.scheduledDates) ? d.scheduledDates : [],
           totalRentals,
           isPopular: totalRentals >= 3 && availability === 'AVAILABLE',
-          ratingAverage: d.ratingAverage || 5.0,
+          ratingAverage: (Number(d.reviewCount) || 0) > 0 && d.ratingAverage ? d.ratingAverage : null,
           reviewCount: d.reviewCount || 0,
+          favoriteCount: Number(d.favoriteCount) || 0,
+          performanceClass: d.performanceClass || 'standard',
         };
       })
       .filter(Boolean) as any[];

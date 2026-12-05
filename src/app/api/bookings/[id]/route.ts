@@ -31,6 +31,7 @@ const SINGLE_ACTION_PERMISSION: Record<string, Permission> = {
   'confirm-payment': 'RECORD_PAYMENT',
   'attach-mpesa-receipt': 'RECORD_PAYMENT',
   'return-bike': 'RETURN_BOOKING',
+  'extend-return': 'UPDATE_BOOKING',
   'add-drinks': 'UPDATE_BOOKING',
   'cancel-swap': 'UPDATE_BOOKING',
   'cancel-booking': 'CANCEL_BOOKING',
@@ -42,6 +43,7 @@ const GROUP_LINKED_ACTION_PERMISSIONS: Record<string, Permission[]> = {
   'confirm-payment': ['GROUP_CHECKOUT_VIEW', 'RECORD_PAYMENT'],
   'attach-mpesa-receipt': ['GROUP_CHECKOUT_VIEW', 'RECORD_PAYMENT'],
   'return-bike': ['GROUP_CHECKOUT_VIEW', 'GROUP_CHECKOUT_RETURN'],
+  'extend-return': ['GROUP_CHECKOUT_VIEW', 'UPDATE_BOOKING'],
   'add-drinks': ['GROUP_CHECKOUT_VIEW', 'UPDATE_BOOKING'],
   'cancel-swap': ['GROUP_CHECKOUT_VIEW', 'UPDATE_BOOKING'],
   'cancel-booking': ['GROUP_CHECKOUT_VIEW', 'CANCEL_BOOKING'],
@@ -59,7 +61,13 @@ export async function PATCH(
     const rateCheck = rateLimit(req, { limit: 60, windowMs: 60000, keyPrefix: 'booking-patch' });
     if (!rateCheck.success) return createRateLimitResponse(rateCheck.reset);
 
-    const { authContext, errorResponse } = await verifyApiAuth(req);
+    const clonedBody = await req.clone().json().catch(() => ({}));
+    const preAction = typeof clonedBody?.action === 'string' ? clonedBody.action : '';
+    const isSettlementAction = ['confirm-payment', 'attach-mpesa-receipt', 'return-bike'].includes(preAction);
+
+    const { authContext, errorResponse } = await verifyApiAuth(req, {
+      orgAccessMode: isSettlementAction ? 'SETTLE_EXISTING_RENTAL' : 'OPERATION',
+    });
     if (errorResponse) return errorResponse;
 
     const { businessId: callerBusinessId, uid, email: callerEmail, isPlatformAdmin } = authContext!;
@@ -93,6 +101,20 @@ export async function PATCH(
     if (!isPlatformAdmin && preBookingBusinessId !== callerBusinessId) {
       return NextResponse.json(
         { error: 'Forbidden: You cannot modify bookings for another organization.' },
+        { status: 403 }
+      );
+    }
+
+    if (
+      authContext!.businessLifecycleStatus === 'SUSPENDED' &&
+      !isPlatformAdmin &&
+      !['ACTIVE', 'PAYMENT_PENDING'].includes(String(preBooking.bookingStatus || '').toUpperCase())
+    ) {
+      return NextResponse.json(
+        {
+          error: 'Organization is suspended. Only settlement or return of pre-existing active rentals is permitted.',
+          code: 'ORG_SUSPENDED',
+        },
         { status: 403 }
       );
     }
@@ -212,7 +234,7 @@ export async function PATCH(
       let loyaltyRules: { type: string; points: number }[] = [];
       let loyaltyRewards: any[] = [];
       try {
-        const config = await getLoyaltyConfig(callerBusinessId);
+        const config = await getLoyaltyConfig(preBookingBusinessId);
         loyaltyRules = config.rules;
         loyaltyRewards = config.rewards || [];
       } catch { /* loyalty config fetch failure should not block return */ }
@@ -243,7 +265,7 @@ export async function PATCH(
         }
 
         let groupCheckoutDocRef: FirebaseFirestore.DocumentReference | null = null;
-        let shouldUpdateGroupCheckout = false;
+        let existingGroupCheckoutData: FirebaseFirestore.DocumentData | null = null;
         if (booking.groupCheckoutId) {
           groupCheckoutDocRef = adminDb!.collection('groupCheckouts').doc(booking.groupCheckoutId);
           const groupSnap = await transaction.get(groupCheckoutDocRef);
@@ -255,7 +277,7 @@ export async function PATCH(
             throw new Error('Group booking: the group leader must be confirmed physically present at the station before this bike can be returned.');
           }
           if (groupSnap.exists) {
-            shouldUpdateGroupCheckout = true;
+            existingGroupCheckoutData = groupSnap.data() || null;
           }
         }
 
@@ -287,11 +309,44 @@ export async function PATCH(
 
         // Prioritize manual / edited final fare from admin if provided
         const manualCandidate = customFare ?? finalFare ?? rawTotalFare;
+        const isManualFareOverride =
+          manualCandidate !== undefined &&
+          manualCandidate !== null &&
+          manualCandidate !== '' &&
+          !isNaN(Number(manualCandidate)) &&
+          Number(manualCandidate) !== autoCalculatedFare;
+
+        if (isManualFareOverride && !hasAuthPermission(authContext!, 'OVERRIDE_FARE')) {
+          throw new Error("Forbidden: Missing required permission 'OVERRIDE_FARE' to override calculated fare.");
+        }
+
         const finalTotalFare = (manualCandidate !== undefined && manualCandidate !== null && manualCandidate !== '' && !isNaN(Number(manualCandidate)))
           ? Number(Number(manualCandidate).toFixed(2))
           : autoCalculatedFare;
 
         const isPaid = paid !== false; // defaults to true unless explicitly false
+
+        const rawReturnStatus = String(args.returnStatus || '').toUpperCase();
+        const condLower = String(returnCondition || '').toLowerCase();
+        const flaggedMaintenance =
+          args.requiresMaintenance === true ||
+          rawReturnStatus === 'DAMAGED' ||
+          rawReturnStatus === 'INSPECTION' ||
+          condLower.includes('damage') ||
+          condLower.includes('maintenance') ||
+          condLower.includes('flat') ||
+          condLower.includes('issue') ||
+          condLower.includes('broken') ||
+          condLower.includes('inspection');
+        const resolvedReturnConditionStatus: 'RETURNED' | 'DAMAGED' | 'INSPECTION' =
+          rawReturnStatus === 'DAMAGED' || condLower.includes('damage') || condLower.includes('broken')
+            ? 'DAMAGED'
+            : rawReturnStatus === 'INSPECTION' || flaggedMaintenance
+            ? 'INSPECTION'
+            : 'RETURNED';
+        const missingAccessories: string[] = Array.isArray(args.missingAccessories)
+          ? args.missingAccessories.map((x: any) => String(x).trim()).filter(Boolean)
+          : [];
 
         calculatedResult = {
           ...result,
@@ -300,7 +355,8 @@ export async function PATCH(
           extraFee,
           autoCalculatedFare,
           totalFare: finalTotalFare,
-          manuallyOverridden: manualCandidate !== undefined && manualCandidate !== null && Number(manualCandidate) !== autoCalculatedFare,
+          manuallyOverridden: isManualFareOverride,
+          returnStatus: resolvedReturnConditionStatus,
         };
 
         // 3. ALL WRITES AFTER READS
@@ -315,6 +371,9 @@ export async function PATCH(
           totalFare: finalTotalFare,
           grossFare: finalTotalFare,
           returnCondition: returnCondition || 'Good condition',
+          returnConditionStatus: resolvedReturnConditionStatus,
+          missingAccessories,
+          requiresMaintenance: flaggedMaintenance,
           returnNotes: returnNotes || '',
         };
 
@@ -352,18 +411,23 @@ export async function PATCH(
           calculatedResult.paymentId = settlementResult.paymentId;
           calculatedResult.loyaltyEarned = settlementResult.pointsEarned;
         } else {
-          // Unpaid return: record PAYMENT_PENDING and NEVER increment customer totalSpent/totalRentals or award loyalty points yet!
+          // Unpaid return: record PAYMENT_PENDING / PARTIAL while preserving any already-recorded cash or wallet payments!
           const existingDiscount = Number(booking.loyaltyDiscountAmount) || 0;
+          const existingCashPaid =
+            booking.paidCashAmount !== undefined && booking.paidCashAmount !== null
+              ? Number(booking.paidCashAmount) || 0
+              : Math.max(0, (Number(booking.amountPaid) || 0) - existingDiscount);
           const netCollectible = Math.max(0, Number((finalTotalFare - existingDiscount).toFixed(2)));
+          const remainingDue = Math.max(0, Number((netCollectible - existingCashPaid).toFixed(2)));
           transaction.update(bookingRef, {
             ...returnBookingCommon,
-            bookingStatus: 'PAYMENT_PENDING',
-            paymentStatus: 'PENDING',
+            bookingStatus: remainingDue <= 0.5 ? 'COMPLETED' : 'PAYMENT_PENDING',
+            paymentStatus: remainingDue <= 0.5 ? 'PAID' : existingCashPaid > 0 ? 'PARTIAL' : 'PENDING',
             netCollectibleAmount: netCollectible,
-            paidCashAmount: 0,
-            cashAmountPaid: 0,
-            outstandingBalance: netCollectible,
-            amountPaid: existingDiscount,
+            paidCashAmount: existingCashPaid,
+            cashAmountPaid: existingCashPaid,
+            outstandingBalance: remainingDue,
+            amountPaid: Number((existingCashPaid + existingDiscount).toFixed(2)),
             loyaltyPointsEarned: 0,
             rentalStatsCounted: false,
             totalRentalsIncremented: false,
@@ -395,8 +459,7 @@ export async function PATCH(
         // Update Bike
         if (bikeSnap.exists) {
           const bikeData = bikeSnap.data()!;
-          const isDamaged = returnCondition && returnCondition.toLowerCase().includes('damage');
-          const newStatus = isDamaged ? 'MAINTENANCE' : 'AVAILABLE';
+          const newStatus = flaggedMaintenance ? 'MAINTENANCE' : 'AVAILABLE';
 
           transaction.update(bikeRef, {
             status: newStatus,
@@ -407,27 +470,80 @@ export async function PATCH(
           });
         }
 
-        // Update Parent Group Checkout tallies & leader presence
-        if (groupCheckoutDocRef && shouldUpdateGroupCheckout) {
+        // Update Parent Group Checkout tallies, returns entry, & leader presence
+        if (groupCheckoutDocRef && existingGroupCheckoutData) {
+          const existingReturns: any[] = Array.isArray(existingGroupCheckoutData.returns)
+            ? existingGroupCheckoutData.returns
+            : [];
+          const filteredReturns = existingReturns.filter((r: any) => r.bookingId !== bookingId);
+          const nextReturns = [
+            ...filteredReturns,
+            {
+              bookingId,
+              bikeId: booking.bikeId,
+              bikeCode: booking.bikeCode,
+              participantId: booking.participantId || null,
+              participantName: booking.participantName || booking.customerName || null,
+              outcome: resolvedReturnConditionStatus,
+              condition: returnCondition || 'Good condition',
+              missingAccessories,
+              requiresMaintenance: flaggedMaintenance,
+              notes: returnNotes || null,
+              fare: finalTotalFare,
+              at: Timestamp.fromDate(returnDate),
+              verifiedBy: uid,
+            },
+          ];
+          const nonLostCount = nextReturns.filter((r: any) => r.outcome !== 'LOST').length;
+          const allAccountedFor =
+            Array.isArray(existingGroupCheckoutData.bookingIds) &&
+            existingGroupCheckoutData.bookingIds.length > 0 &&
+            nextReturns.length >= existingGroupCheckoutData.bookingIds.length;
+
           transaction.update(groupCheckoutDocRef, {
-            returnedCount: FieldValue.increment(1),
+            returns: nextReturns,
+            returnedCount: nonLostCount,
+            lostCount: nextReturns.filter((r: any) => r.outcome === 'LOST').length,
+            ...(allAccountedFor && !existingGroupCheckoutData.completedAt
+              ? { completedAt: FieldValue.serverTimestamp() }
+              : {}),
+            ...(existingGroupCheckoutData.leaderArrivedAt ? {} : { leaderArrivedAt: FieldValue.serverTimestamp() }),
             leaderPresentConfirmedAt: FieldValue.serverTimestamp(),
             leaderPresentConfirmedBy: uid,
             updatedAt: FieldValue.serverTimestamp(),
           });
         }
 
-        // 3.5 Generate Notification if damaged
-        if (returnCondition && returnCondition.toLowerCase().includes('damage')) {
+        // 3.5 Generate Maintenance Ticket & Notification if damaged / inspection / maintenance needed
+        if (flaggedMaintenance) {
+          const maintRef = adminDb!.collection('maintenance').doc();
+          transaction.set(maintRef, {
+            id: maintRef.id,
+            businessId: bookingBusinessId,
+            bikeId: booking.bikeId,
+            bikeCode: booking.bikeCode || null,
+            bikeName: booking.bikeName || null,
+            issueType: resolvedReturnConditionStatus === 'DAMAGED' ? 'Damage Report' : 'Post-Ride Inspection',
+            description: `${returnCondition || 'Inspection required'}${returnNotes ? ` — ${returnNotes}` : ''}${missingAccessories.length ? ` (Missing: ${missingAccessories.join(', ')})` : ''}`,
+            cost: extraFee || 0,
+            status: 'IN_PROGRESS',
+            priority: resolvedReturnConditionStatus === 'DAMAGED' ? 'HIGH' : 'MEDIUM',
+            reportedBy: uid,
+            bookingId,
+            reportedAt: FieldValue.serverTimestamp(),
+            createdAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+
           const notifRef = notificationsCollection.doc();
           transaction.set(notifRef, {
             id: notifRef.id,
             businessId: bookingBusinessId,
             type: 'BIKE_DAMAGED',
             priority: 'HIGH',
-            title: `Bike Returned with Damage: ${booking.bikeCode}`,
-            message: `Bike ${booking.bikeCode} returned with condition '${returnCondition}' by ${booking.customerName}. Placed in maintenance.`,
-            metadata: { bikeId: booking.bikeId, bookingId, customerId: booking.customerId },
+            title: `Bike Placed in Maintenance: ${booking.bikeCode}`,
+            message: `Bike ${booking.bikeCode} returned (${returnCondition || resolvedReturnConditionStatus}) by ${booking.customerName}. Routed to maintenance.`,
+            metadata: { bikeId: booking.bikeId, bookingId, maintenanceId: maintRef.id, customerId: booking.customerId },
             read: false,
             timestamp: FieldValue.serverTimestamp(),
             createdAt: FieldValue.serverTimestamp(),
@@ -461,7 +577,148 @@ export async function PATCH(
         }
       });
 
+      if (preBooking.groupCheckoutId) {
+        const { syncGroupObligationsAndSummary } = await import('@/lib/payments/groupObligations');
+        await syncGroupObligationsAndSummary(preBooking.groupCheckoutId).catch(() => {});
+      }
+
+      if (preBooking.bikeId) {
+        const { recordBikeStatusEvent, updateBikeDailyMetric } = await import('@/lib/analytics/bikeMetrics');
+        const { getOrgDateString } = await import('@/lib/orgTime');
+        const wasMaintenance =
+          calculatedResult?.returnStatus === 'DAMAGED' ||
+          calculatedResult?.returnStatus === 'INSPECTION';
+        await Promise.all([
+          recordBikeStatusEvent({
+            businessId: preBookingBusinessId,
+            bikeId: preBooking.bikeId,
+            bikeCode: preBooking.bikeCode || null,
+            previousStatus: 'RENTED',
+            newStatus: wasMaintenance ? 'MAINTENANCE' : 'AVAILABLE',
+            changedBy: uid,
+            reason: `Returned (${calculatedResult?.returnStatus || 'RETURNED'})`,
+            bookingId,
+          }).catch(() => {}),
+          updateBikeDailyMetric({
+            businessId: preBookingBusinessId,
+            bikeId: preBooking.bikeId,
+            dateStr: getOrgDateString(new Date()),
+            completedDelta: 1,
+            rentalMinutesDelta: Math.round(calculatedResult?.durationMinutes || 0),
+            collectedDelta: args.paid !== false ? Number(calculatedResult?.totalFare || 0) : 0,
+            mpesaDelta: args.paid !== false && args.paymentMethod === 'mpesa' ? Number(calculatedResult?.totalFare || 0) : 0,
+            cashDelta: args.paid !== false && args.paymentMethod !== 'mpesa' ? Number(calculatedResult?.totalFare || 0) : 0,
+            damageDelta: calculatedResult?.returnStatus === 'DAMAGED' ? 1 : 0,
+          }).catch(() => {}),
+        ]);
+      }
+
+      if (
+        calculatedResult?.returnStatus === 'DAMAGED' ||
+        calculatedResult?.returnStatus === 'INSPECTION' ||
+        args.reportDamageIncident === true
+      ) {
+        const { createDamageIncidentRecord } = await import('@/lib/intelligence/damageIncidents');
+        await createDamageIncidentRecord({
+          businessId: preBookingBusinessId,
+          bikeId: preBooking.bikeId,
+          bikeCode: preBooking.bikeCode || '',
+          bikeName: preBooking.bikeName || null,
+          bookingId,
+          bookingCode: preBooking.bookingCode || null,
+          customerId: preBooking.customerId || null,
+          customerName: preBooking.customerName || null,
+          customerPhone: preBooking.customerPhone || null,
+          category: String(args.damageCategory || (calculatedResult?.returnStatus === 'DAMAGED' ? 'Wheel / Rim Damage' : 'Brake / Gear / Chain Issue')),
+          severity: args.damageSeverity || (calculatedResult?.returnStatus === 'DAMAGED' ? 'MINOR_ACCIDENTAL' : 'NON_CUSTOMER'),
+          preCheckoutCondition: preBooking.preCheckoutCondition || null,
+          conditionAtReturn: String(args.returnCondition || calculatedResult?.returnStatus || 'Damaged'),
+          description: String(args.damageDescription || args.returnNotes || args.returnCondition || 'Reported at bike check-in'),
+          evidencePhotoUrls: Array.isArray(args.evidencePhotoUrls) ? args.evidencePhotoUrls : [],
+          preExistingSuspected: Boolean(args.preExistingSuspected),
+          customerRelatedSuspected: Boolean(args.customerRelatedSuspected),
+          assessedRepairCost: Number(args.damageFee) || 0,
+          reportedByUid: uid,
+          reportedByName: callerEmail || null,
+        }).catch(() => {});
+      }
+
+      if (preBooking.customerId) {
+        const { recalculateCustomerReliability } = await import('@/lib/intelligence/reliabilityEngine');
+        await recalculateCustomerReliability(preBookingBusinessId, preBooking.customerId).catch(() => {});
+      }
+
       return NextResponse.json({ success: true, result: calculatedResult });
+    }
+
+    // ── extend-return ───────────────────────────────────────────────────────────
+    if (action === 'extend-return') {
+      const { newExpectedReturnAt, reason } = args;
+      if (!newExpectedReturnAt) {
+        return NextResponse.json({ error: 'Bad Request: newExpectedReturnAt is required.' }, { status: 400 });
+      }
+      const nextExpectedDate = new Date(newExpectedReturnAt);
+      if (isNaN(nextExpectedDate.getTime())) {
+        return NextResponse.json({ error: 'Bad Request: Invalid expected return timestamp.' }, { status: 400 });
+      }
+
+      let extensionPayload: any = null;
+      await adminDb.runTransaction(async (transaction) => {
+        const bSnap = await transaction.get(bookingRef);
+        if (!bSnap.exists) throw new Error('Booking not found.');
+        const b = bSnap.data()!;
+        const bBizId = b.businessId || callerBusinessId;
+        if (!isPlatformAdmin && bBizId !== callerBusinessId) {
+          throw new Error('Forbidden: You cannot modify bookings for another organization.');
+        }
+        if (b.bookingStatus !== 'ACTIVE' && b.bookingStatus !== 'CONFIRMED' && b.bookingStatus !== 'RESERVED') {
+          throw new Error('Can only extend expected return time for active or upcoming rentals.');
+        }
+
+        const startDate = b.actualStartAt?.toDate ? b.actualStartAt.toDate() : b.scheduledStartAt?.toDate?.();
+        if (startDate && nextExpectedDate.getTime() <= startDate.getTime()) {
+          throw new Error('Expected return time must be after the rental start time.');
+        }
+
+        const prevExpectedTs = b.scheduledEndAt || b.originalScheduledEndAt || null;
+        const origScheduledEndAt = b.originalScheduledEndAt || b.scheduledEndAt || Timestamp.fromDate(nextExpectedDate);
+        const existingHistory: any[] = Array.isArray(b.extensionHistory) ? b.extensionHistory : [];
+        const historyEntry = {
+          previousExpectedReturnAt: prevExpectedTs ? (prevExpectedTs.toDate ? prevExpectedTs.toDate().toISOString() : prevExpectedTs) : null,
+          newExpectedReturnAt: nextExpectedDate.toISOString(),
+          extendedBy: uid,
+          extendedByName: callerEmail || null,
+          extendedAt: new Date().toISOString(),
+          reason: String(reason || 'Staff return extension').slice(0, 200),
+        };
+
+        transaction.update(bookingRef, {
+          originalScheduledEndAt: origScheduledEndAt,
+          scheduledEndAt: Timestamp.fromDate(nextExpectedDate),
+          extensionHistory: [...existingHistory, historyEntry],
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+
+        const auditRef = adminDb!.collection('auditLogs').doc();
+        transaction.set(auditRef, {
+          id: auditRef.id,
+          businessId: bBizId,
+          action: 'RETURN_EXTENSION',
+          performedByUid: uid,
+          performedByEmail: callerEmail || 'operator@cycleflow.com',
+          entityId: bookingId,
+          details: {
+            bookingCode: b.bookingCode,
+            previousExpectedReturnAt: historyEntry.previousExpectedReturnAt,
+            newExpectedReturnAt: historyEntry.newExpectedReturnAt,
+            reason: historyEntry.reason,
+          },
+          timestamp: FieldValue.serverTimestamp(),
+        });
+        extensionPayload = historyEntry;
+      });
+
+      return NextResponse.json({ success: true, action: 'extend-return', extension: extensionPayload });
     }
 
     // ── add-drinks ──────────────────────────────────────────────────────────────
@@ -693,6 +950,9 @@ export async function PATCH(
             throw new Error('Selected replacement bike does not exist.');
           }
           const replBikeData = replBikeSnap.data()!;
+          if (replBikeData.businessId && replBikeData.businessId !== bookingBusinessId) {
+            throw new Error('Forbidden: Selected replacement bike belongs to a different organization.');
+          }
           if (replBikeData.status !== 'AVAILABLE') {
             throw new Error(`Replacement bike ${replBikeData.bikeCode} is not available (current status: ${replBikeData.status}).`);
           }
@@ -1196,13 +1456,26 @@ export async function PATCH(
         );
       }
 
-      const [dupeTxSnap, dupeBookingSnap, linkedTxSnap, linkedPaySnap] = await Promise.all([
+      const [dupeTxSnap, dupeBookingSnap, walletDepositDupeSnap, linkedTxSnap, linkedPaySnap] = await Promise.all([
         adminDb.collection('mpesaTransactions').where('mpesaReceiptNumber', '==', receipt).limit(5).get(),
         bookingsCollection.where('mpesaReceiptNumber', '==', receipt).limit(5).get(),
+        adminDb
+          .collection('businesses')
+          .doc(preBookingBusinessId)
+          .collection('walletDeposits')
+          .where('mpesaReceiptNumber', '==', receipt)
+          .limit(1)
+          .get(),
         adminDb.collection('mpesaTransactions').where('bookingId', '==', bookingId).limit(20).get(),
         paymentsCollection.where('bookingId', '==', bookingId).limit(20).get(),
       ]);
 
+      if (!walletDepositDupeSnap.empty) {
+        return NextResponse.json(
+          { error: 'That M-Pesa receipt belongs to a Digital Wallet deposit and cannot be used for a booking.' },
+          { status: 409 }
+        );
+      }
       if (dupeTxSnap.docs.some((d) => d.data()?.bookingId !== bookingId)) {
         return NextResponse.json(
           { error: 'That M-Pesa code is already recorded against another payment.' },
@@ -1218,12 +1491,23 @@ export async function PATCH(
 
       let targetTxId: string | null = null;
       await adminDb.runTransaction(async (transaction) => {
-        const bookingSnap = await transaction.get(bookingRef);
+        const claimRef = adminDb!.collection('mpesaReceiptClaims').doc(receipt);
+        const [bookingSnap, claimSnap] = await Promise.all([
+          transaction.get(bookingRef),
+          transaction.get(claimRef),
+        ]);
         if (!bookingSnap.exists) throw new Error('Booking not found.');
         const booking = bookingSnap.data()!;
         const bookingBusinessId = booking.businessId || callerBusinessId;
         if (!isPlatformAdmin && bookingBusinessId !== callerBusinessId) {
           throw new Error('Forbidden: You cannot modify bookings for another organization.');
+        }
+
+        if (claimSnap.exists) {
+          const claimData = claimSnap.data()!;
+          if (claimData.bookingId && claimData.bookingId !== bookingId) {
+            throw new Error('RECEIPT_ALREADY_CLAIMED');
+          }
         }
 
         const existingGenuine = sanitizeMpesaReceipt(booking.mpesaReceiptNumber, booking.bookingCode);
@@ -1323,6 +1607,16 @@ export async function PATCH(
           timestamp: FieldValue.serverTimestamp(),
           createdAt: FieldValue.serverTimestamp(),
         });
+        if (!claimSnap.exists) {
+          transaction.set(claimRef, {
+            receipt,
+            businessId: bookingBusinessId,
+            bookingId,
+            checkoutRequestId: targetTxId || null,
+            purpose: 'BOOKING_PAYMENT',
+            claimedAt: FieldValue.serverTimestamp(),
+          });
+        }
       });
 
       return NextResponse.json({
@@ -1348,6 +1642,12 @@ export async function PATCH(
         { status: 409 }
       );
     }
+    if (msg === 'RECEIPT_ALREADY_CLAIMED') {
+      return NextResponse.json(
+        { error: 'That M-Pesa receipt code is already claimed by another payment.' },
+        { status: 409 }
+      );
+    }
     if (msg.startsWith('Forbidden:') || msg.startsWith('Security violation:')) {
       return NextResponse.json({ error: msg }, { status: 403 });
     }
@@ -1369,9 +1669,9 @@ export async function DELETE(
     const { authContext, errorResponse } = await verifyApiAuth(req);
     if (errorResponse) return errorResponse;
 
-    if (!hasAuthPermission(authContext!, 'MANAGE_BOOKINGS')) {
+    if (!hasAuthPermission(authContext!, 'DELETE_BOOKING')) {
       return NextResponse.json(
-        { error: "Forbidden: Missing required permission 'MANAGE_BOOKINGS'" },
+        { error: "Forbidden: Missing required permission 'DELETE_BOOKING'" },
         { status: 403 }
       );
     }

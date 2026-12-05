@@ -24,9 +24,11 @@ import {
   Zap,
 } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
+import { useTenant } from '@/context/TenantContext';
 import { useToast } from '@/context/ToastContext';
-import { Bike } from '@/lib/types';
+import { Bike, GroupPaymentMode } from '@/lib/types';
 import TimeSelector, { validateTimeValue } from '@/components/common/TimeSelector';
+import CustomerAllocationCard from '@/components/bookings/CustomerAllocationCard';
 import { getKenyaDateString, getKenyaTimeString, toKenyaISOString } from '@/lib/kenyaTime';
 import { getFastIdToken } from '@/lib/swrCache';
 import { normalizeKenyanPhone } from '@/lib/phoneUtils';
@@ -66,7 +68,10 @@ const inputCls =
  */
 export default function GroupCheckoutForm({ businessId, bikes, config, onSuccess, onCancel }: GroupCheckoutFormProps) {
   const { user } = useAuth();
+  const { currentBusiness, formatCurrency, hasPerm } = useTenant();
   const { showError } = useToast();
+  const tz = currentBusiness?.timezone;
+  const bizHourly = currentBusiness?.settings?.pricing?.hourlyRate || 50;
 
   // Leader
   const [phone, setPhone] = useState('');
@@ -83,10 +88,24 @@ export default function GroupCheckoutForm({ businessId, bikes, config, onSuccess
   const [bikeSearch, setBikeSearch] = useState('');
   const [autoPickCount, setAutoPickCount] = useState(3);
 
-  // Rental
+  // Rental & Time
   const [rentalType, setRentalType] = useState<'hourly' | 'daily'>('hourly');
-  const [startTime, setStartTime] = useState(() => getKenyaTimeString());
+  const [startTime, setStartTime] = useState(() => getKenyaTimeString(new Date(), tz));
+  const [hasExpectedReturn, setHasExpectedReturn] = useState(false);
+  const [expectedReturnTime, setExpectedReturnTime] = useState('');
   const [notes, setNotes] = useState('');
+
+  // Flexible Group Payment Arrangement
+  const [paymentMode, setPaymentMode] = useState<GroupPaymentMode>('LEADER_PAYS_ALL');
+  const [participantMap, setParticipantMap] = useState<
+    Record<string, { name: string; phone: string; isLeader: boolean }>
+  >({});
+  const [customSplits, setCustomSplits] = useState<
+    Array<{ payerType: 'LEADER' | 'PARTICIPANT' | 'CUSTOM_PAYER'; payerName: string; payerPhone: string; allocatedAmount: string }>
+  >([
+    { payerType: 'LEADER', payerName: 'Group Leader', payerPhone: '', allocatedAmount: '' },
+    { payerType: 'CUSTOM_PAYER', payerName: 'Co-Payer 2', payerPhone: '', allocatedAmount: '' },
+  ]);
 
   // Collateral
   const [idType, setIdType] = useState<string>(GROUP_ID_TYPES[0]);
@@ -100,6 +119,7 @@ export default function GroupCheckoutForm({ businessId, bikes, config, onSuccess
   const [ack, setAck] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [allocationOverrideReason, setAllocationOverrideReason] = useState('');
 
   // Drop selections for bikes that stopped being available (e.g. rented by another station terminal)
   useEffect(() => {
@@ -233,8 +253,29 @@ export default function GroupCheckoutForm({ businessId, bikes, config, onSuccess
     if (selectedIds.length > config.maxBikes) return setError(`A group can have at most ${config.maxBikes} bikes.`);
     const people = Math.floor(Number(headcount));
     if (!Number.isFinite(people) || people < 1) return setError('Enter how many people are in the group.');
-    const timeErr = validateTimeValue(startTime);
+    const timeErr = validateTimeValue(startTime, { timezone: tz });
     if (timeErr) return setError(timeErr);
+    if (hasExpectedReturn && expectedReturnTime) {
+      const expErr = validateTimeValue(expectedReturnTime, {
+        kind: 'return',
+        min: startTime,
+        timezone: tz,
+        allowFuture: true,
+      });
+      if (expErr) return setError(expErr);
+    }
+
+    const estimatedPerBike = rentalType === 'daily' ? 300 : bizHourly;
+    const estimatedTotal = Number((estimatedPerBike * selectedIds.length).toFixed(2));
+    if (paymentMode === 'CUSTOM_SPLIT') {
+      const splitSum = customSplits.reduce((s, r) => s + (Number(r.allocatedAmount) || 0), 0);
+      if (customSplits.length === 0 || Math.abs(splitSum - estimatedTotal) > 1) {
+        return setError(
+          `Custom split allocations (KES ${splitSum.toFixed(0)}) must equal estimated initial total (KES ${estimatedTotal.toFixed(0)}).`
+        );
+      }
+    }
+
     if (!idNumber.trim()) return setError('Record the leader’s ID document number — it is held as collateral.');
     if (allCollateralItems.length < config.minCollateralItems) {
       return setError(
@@ -247,6 +288,33 @@ export default function GroupCheckoutForm({ businessId, bikes, config, onSuccess
     setSubmitting(true);
     try {
       const token = await getFastIdToken(user);
+      const today = getKenyaDateString(new Date(), tz);
+      const scheduledStartAt = toKenyaISOString(today, startTime, tz);
+      const expectedReturnAt =
+        hasExpectedReturn && expectedReturnTime
+          ? toKenyaISOString(today, expectedReturnTime, tz)
+          : undefined;
+
+      const participantsPayload = selectedIds.map((id, idx) => {
+        const entry = participantMap[id];
+        return {
+          bikeId: id,
+          isLeader: entry ? entry.isLeader : idx === 0,
+          name: (entry?.name || (idx === 0 ? name.trim() : `Participant ${idx + 1}`)).trim(),
+          phone: (entry?.phone || (idx === 0 ? phoneNorm.local || phone.trim() : '')).trim() || null,
+        };
+      });
+
+      const customSplitsPayload =
+        paymentMode === 'CUSTOM_SPLIT'
+          ? customSplits.map((s) => ({
+              payerType: s.payerType,
+              payerName: s.payerName.trim() || 'Payer',
+              payerPhone: s.payerPhone.trim() || null,
+              allocatedAmount: Number(s.allocatedAmount) || 0,
+            }))
+          : undefined;
+
       const res = await fetch('/api/group-checkouts', {
         method: 'POST',
         headers: {
@@ -264,7 +332,12 @@ export default function GroupCheckoutForm({ businessId, bikes, config, onSuccess
           bikeIds: selectedIds,
           declaredHeadcount: people,
           rentalType,
-          scheduledStartAt: toKenyaISOString(getKenyaDateString(), startTime),
+          scheduledStartAt,
+          expectedReturnAt,
+          paymentMode,
+          participants: participantsPayload,
+          customSplits: customSplitsPayload,
+          allocationOverrideReason: allocationOverrideReason.trim() || undefined,
           collateral: {
             idType,
             idNumber: idNumber.trim(),
@@ -380,6 +453,14 @@ export default function GroupCheckoutForm({ businessId, bikes, config, onSuccess
             </span>
           </div>
 
+          <CustomerAllocationCard
+            businessId={businessId}
+            customerPhone={phone}
+            bikeIds={selectedIds}
+            overrideReason={allocationOverrideReason}
+            onOverrideReasonChange={setAllocationOverrideReason}
+          />
+
           <div className="flex gap-2">
             <div className="relative flex-1">
               <Search className="w-3.5 h-3.5 text-stone-400 absolute left-3 top-3" />
@@ -487,8 +568,204 @@ export default function GroupCheckoutForm({ businessId, bikes, config, onSuccess
           </div>
           <div>
             <label className="block text-xs font-semibold text-stone-600 mb-1.5">Start Time *</label>
-            <TimeSelector kind="start" value={startTime} onChange={setStartTime} />
+            <TimeSelector
+              kind="start"
+              value={startTime}
+              onChange={setStartTime}
+              timezone={tz}
+              canAdjust={hasPerm('UPDATE_BOOKING')}
+              showPresets={false}
+            />
           </div>
+        </div>
+
+        {/* Flexible Payment Arrangement */}
+        <div className="space-y-3 rounded-xl border border-stone-200 bg-stone-50/60 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-200 pb-2">
+            <div>
+              <h3 className="text-xs font-bold text-stone-800 uppercase tracking-wider flex items-center gap-1.5">
+                <Banknote className="w-3.5 h-3.5 text-emerald-700" />
+                Group Payment Arrangement
+              </h3>
+              <p className="text-[11px] text-stone-500 mt-0.5">
+                Choose who pays for this group rental. Collateral stays held until all obligations settle.
+              </p>
+            </div>
+            {selectedIds.length > 0 && (
+              <span className="text-xs font-mono font-bold text-emerald-800 bg-emerald-100 px-2.5 py-0.5 rounded-full">
+                Est. Total: {formatCurrency((rentalType === 'daily' ? 300 : bizHourly) * selectedIds.length)}
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            {([
+              { id: 'LEADER_PAYS_ALL', title: 'Leader Pays All', desc: 'Single bill for group leader' },
+              { id: 'INDIVIDUAL_PAYS_OWN', title: 'Individual Pays Own', desc: 'Each rider pays own bike' },
+              { id: 'CUSTOM_SPLIT', title: 'Custom Split', desc: 'Configure exact KES shares' },
+            ] as const).map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => setPaymentMode(m.id)}
+                className={`p-2.5 rounded-xl border text-left transition-all ${
+                  paymentMode === m.id
+                    ? 'border-[#174A3A] bg-emerald-50 ring-1 ring-[#174A3A]/30'
+                    : 'border-stone-200 bg-white hover:border-stone-300'
+                }`}
+              >
+                <p className="text-xs font-bold text-stone-900">{m.title}</p>
+                <p className="text-[11px] text-stone-500 mt-0.5">{m.desc}</p>
+              </button>
+            ))}
+          </div>
+
+          {paymentMode === 'INDIVIDUAL_PAYS_OWN' && selectedIds.length > 0 && (
+            <div className="space-y-2 pt-1">
+              <p className="text-[11px] font-semibold text-stone-600">
+                Assign participant names / M-Pesa phones per bike (optional — defaults to Participant 1..N):
+              </p>
+              <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                {selectedIds.map((id, idx) => {
+                  const bike = bikes.find((b) => b.id === id);
+                  const entry = participantMap[id] || {
+                    name: idx === 0 && name ? name : `Participant ${idx + 1}`,
+                    phone: idx === 0 && phone ? phone : '',
+                    isLeader: idx === 0,
+                  };
+                  return (
+                    <div key={id} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center bg-white p-2 rounded-lg border border-stone-200 text-xs">
+                      <span className="sm:col-span-3 font-mono font-bold text-stone-800">
+                        {bike?.bikeCode || id} {idx === 0 ? '(Leader)' : ''}
+                      </span>
+                      <input
+                        type="text"
+                        value={entry.name}
+                        onChange={(e) =>
+                          setParticipantMap((prev) => ({
+                            ...prev,
+                            [id]: { ...entry, name: e.target.value },
+                          }))
+                        }
+                        placeholder={`Participant ${idx + 1}`}
+                        className="sm:col-span-5 px-2.5 py-1.5 bg-stone-50 border border-stone-200 rounded-lg"
+                      />
+                      <input
+                        type="tel"
+                        value={entry.phone}
+                        onChange={(e) =>
+                          setParticipantMap((prev) => ({
+                            ...prev,
+                            [id]: { ...entry, phone: e.target.value },
+                          }))
+                        }
+                        placeholder="07XX XXX XXX (optional)"
+                        className="sm:col-span-4 px-2.5 py-1.5 bg-stone-50 border border-stone-200 rounded-lg font-mono"
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {paymentMode === 'CUSTOM_SPLIT' && (
+            <div className="space-y-2 pt-1">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[11px] font-semibold text-stone-600">
+                  Allocate estimated initial KES {(rentalType === 'daily' ? 300 : bizHourly) * Math.max(1, selectedIds.length)} across payers:
+                </p>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const total = (rentalType === 'daily' ? 300 : bizHourly) * Math.max(1, selectedIds.length);
+                      const count = Math.max(1, customSplits.length);
+                      const base = Math.floor(total / count);
+                      let rem = Math.round(total - base * count);
+                      setCustomSplits((prev) =>
+                        prev.map((row) => {
+                          const add = rem > 0 ? 1 : 0;
+                          if (rem > 0) rem -= 1;
+                          return { ...row, allocatedAmount: String(base + add) };
+                        })
+                      );
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-white border border-stone-300 text-[11px] font-bold text-stone-700 hover:bg-stone-100"
+                  >
+                    Split Evenly
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCustomSplits((prev) => [
+                        ...prev,
+                        {
+                          payerType: 'CUSTOM_PAYER',
+                          payerName: `Payer ${prev.length + 1}`,
+                          payerPhone: '',
+                          allocatedAmount: '0',
+                        },
+                      ])
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-emerald-700 text-white text-[11px] font-bold hover:bg-emerald-800"
+                  >
+                    + Add Payer
+                  </button>
+                </div>
+              </div>
+              <div className="space-y-2">
+                {customSplits.map((row, idx) => (
+                  <div key={idx} className="grid grid-cols-12 gap-2 items-center bg-white p-2 rounded-lg border border-stone-200 text-xs">
+                    <input
+                      type="text"
+                      value={row.payerName}
+                      onChange={(e) =>
+                        setCustomSplits((prev) =>
+                          prev.map((p, i) => (i === idx ? { ...p, payerName: e.target.value } : p))
+                        )
+                      }
+                      placeholder="Payer name"
+                      className="col-span-4 px-2 py-1.5 bg-stone-50 border border-stone-200 rounded-lg"
+                    />
+                    <input
+                      type="tel"
+                      value={row.payerPhone}
+                      onChange={(e) =>
+                        setCustomSplits((prev) =>
+                          prev.map((p, i) => (i === idx ? { ...p, payerPhone: e.target.value } : p))
+                        )
+                      }
+                      placeholder="07XX..."
+                      className="col-span-4 px-2 py-1.5 bg-stone-50 border border-stone-200 rounded-lg font-mono"
+                    />
+                    <input
+                      type="number"
+                      min="0"
+                      value={row.allocatedAmount}
+                      onChange={(e) =>
+                        setCustomSplits((prev) =>
+                          prev.map((p, i) => (i === idx ? { ...p, allocatedAmount: e.target.value } : p))
+                        )
+                      }
+                      placeholder="KES"
+                      className="col-span-3 px-2 py-1.5 bg-stone-50 border border-stone-200 rounded-lg font-mono"
+                    />
+                    {customSplits.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => setCustomSplits((prev) => prev.filter((_, i) => i !== idx))}
+                        className="col-span-1 text-red-600 hover:bg-red-50 rounded p-1 flex justify-center"
+                        aria-label="Remove payer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Collateral */}

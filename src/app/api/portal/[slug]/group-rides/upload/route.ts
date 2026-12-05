@@ -1,19 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { adminDb, getAdminStorageBucket } from '@/lib/firebase/admin';
+import { getAdminStorageBucket } from '@/lib/firebase/admin';
+import { verifyApiAuth } from '@/lib/firebase/authServer';
+import { requireApprovedPortalBusiness } from '@/lib/mpesa/business';
 import { buildFirebaseDownloadUrl } from '@/lib/firebase/storageConfig';
 import { v4 as uuidv4 } from 'uuid';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
-
-async function getBusinessId(slug: string): Promise<string | null> {
-  if (!adminDb) return null;
-  let doc = await adminDb.collection('businesses').doc(slug).get();
-  if (!doc.exists) {
-    const snap = await adminDb.collection('businesses').where('slug', '==', slug).limit(1).get();
-    if (snap.empty) return null;
-    doc = snap.docs[0];
-  }
-  return doc.id;
-}
 
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
@@ -22,8 +13,19 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ slug: stri
     const rateCheck = rateLimit(req, { limit: 10, windowMs: 5 * 60 * 1000, keyPrefix: 'group-ride-upload' });
     if (!rateCheck.success) return createRateLimitResponse(rateCheck.reset);
 
+    const { authContext, errorResponse } = await verifyApiAuth(req, {
+      skipBusinessCheck: true,
+    });
+    if (errorResponse || !authContext) {
+      return errorResponse || NextResponse.json({ error: 'Authentication required to upload group ride images.' }, { status: 401 });
+    }
+
     const { slug } = await ctx.params;
-    const businessId = (await getBusinessId(slug)) || slug;
+    const portalCheck = await requireApprovedPortalBusiness(slug, 'PORTAL_OPERATION');
+    if (portalCheck.errorResponse || !portalCheck.business) {
+      return portalCheck.errorResponse || NextResponse.json({ error: 'Organization not found or portal disabled' }, { status: 404 });
+    }
+    const businessId = portalCheck.business.id;
 
     const formData = await req.formData();
     const file = formData.get('file') as File | null;

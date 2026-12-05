@@ -2,27 +2,23 @@ import { NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { calculateDistanceKm, calculateGroupRidePoints, EGERTON_COORDINATES } from '@/lib/groupRides';
+import { requireApprovedPortalBusiness } from '@/lib/mpesa/business';
 import { GroupRideDifficulty, GroupRidePace } from '@/lib/types';
 
-async function getBusinessId(slug: string): Promise<string | null> {
-  if (!adminDb) return null;
-  let doc = await adminDb.collection('businesses').doc(slug).get();
-  if (!doc.exists) {
-    const snap = await adminDb.collection('businesses').where('slug', '==', slug).limit(1).get();
-    if (snap.empty) return null;
-    doc = snap.docs[0];
+async function getBusinessId(slug: string, mode: 'PORTAL_PUBLIC' | 'PORTAL_OPERATION' = 'PORTAL_PUBLIC'): Promise<{ businessId: string | null; errorResponse?: NextResponse }> {
+  const check = await requireApprovedPortalBusiness(slug, mode);
+  if (check.errorResponse || !check.business) {
+    return { businessId: null, errorResponse: check.errorResponse };
   }
-  const data = doc.data()!;
-  if (!data.portalEnabled && !data.settings?.portal?.enabled) return null;
-  return doc.id;
+  return { businessId: check.business.id };
 }
 
 export async function GET(req: Request, ctx: { params: Promise<{ slug: string }> }) {
   const { slug } = await ctx.params;
   if (!adminDb) return NextResponse.json({ error: 'Server error' }, { status: 500 });
 
-  const businessId = await getBusinessId(slug);
-  if (!businessId) return NextResponse.json({ error: 'Not found or portal disabled' }, { status: 404 });
+  const { businessId, errorResponse } = await getBusinessId(slug);
+  if (!businessId) return errorResponse || NextResponse.json({ error: 'Not found or portal disabled' }, { status: 404 });
 
   const { searchParams } = new URL(req.url);
   const radiusKm = Number(searchParams.get('radius')) || 50; // 50 km default geographic discovery radius
@@ -154,8 +150,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ slug: string }
   const { slug } = await ctx.params;
   if (!adminDb) return NextResponse.json({ error: 'Server error' }, { status: 500 });
 
-  const businessId = await getBusinessId(slug);
-  if (!businessId) return NextResponse.json({ error: 'Not found or portal disabled' }, { status: 404 });
+  const { businessId, errorResponse } = await getBusinessId(slug, 'PORTAL_OPERATION');
+  if (!businessId) return errorResponse || NextResponse.json({ error: 'Not found or portal disabled' }, { status: 404 });
 
   try {
     const body = await req.json();

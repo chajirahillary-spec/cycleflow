@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
+import { hasAuthPermission } from '@/lib/groupCheckoutAuth';
+import { requireApprovedPortalBusiness } from '@/lib/mpesa/business';
 import { isSameCanonicalPhone } from '@/lib/phoneUtils';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
 import { lookupCustomerByPhone } from '@/lib/customerResolver';
@@ -20,6 +22,12 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       return NextResponse.json({ error: 'Database not initialized' }, { status: 500 });
     }
 
+    const portalCheck = await requireApprovedPortalBusiness(slug, 'PORTAL_OPERATION');
+    if (portalCheck.errorResponse || !portalCheck.business) {
+      return portalCheck.errorResponse || NextResponse.json({ error: 'Organization not found or portal disabled' }, { status: 404 });
+    }
+    const businessId = portalCheck.business.id;
+
     const body = await req.json();
     const { bookingId, phone, points, voucherCode } = body;
 
@@ -27,20 +35,6 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       return NextResponse.json({ error: 'Missing bookingId' }, { status: 400 });
     }
 
-    // 1. Resolve Organization / Business
-    let bizDoc = await adminDb.collection('businesses').doc(slug).get();
-    if (!bizDoc.exists) {
-      const snap = await adminDb.collection('businesses').where('slug', '==', slug).limit(1).get();
-      if (!snap.empty) {
-        bizDoc = snap.docs[0];
-      }
-    }
-
-    if (!bizDoc.exists) {
-      return NextResponse.json({ error: 'Organization not found' }, { status: 404 });
-    }
-
-    const businessId = bizDoc.id;
     const bookingRef = adminDb.collection('bookings').doc(bookingId);
     const bookingPreSnap = await bookingRef.get();
     if (!bookingPreSnap.exists) {
@@ -54,12 +48,19 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
     const targetPhone = phone || bookingPreData.customerPhone || '';
 
     // 2. Security Gate: Must be authenticated business staff OR the verified customer owning this phone
-    const staffAuth = await verifyApiAuth(req, { requiredBusinessId: businessId }).catch(() => null);
-    const isStaff = Boolean(staffAuth && !staffAuth.errorResponse);
-    let actorLabel = staffAuth?.authContext?.email || staffAuth?.authContext?.uid || 'customer_self_service';
+    const callerAuth = await verifyApiAuth(req, { skipBusinessCheck: true }).catch(() => null);
+    const isStaff = Boolean(
+      callerAuth &&
+        !callerAuth.errorResponse &&
+        callerAuth.authContext &&
+        (callerAuth.authContext.isPlatformAdmin ||
+          (callerAuth.authContext.businessId === businessId &&
+            (hasAuthPermission(callerAuth.authContext, 'RECORD_PAYMENT') ||
+              hasAuthPermission(callerAuth.authContext, 'MANAGE_LOYALTY_POINTS'))))
+    );
+    let actorLabel = isStaff ? (callerAuth?.authContext?.email || callerAuth?.authContext?.uid || 'staff') : 'customer_self_service';
 
     if (!isStaff) {
-      const callerAuth = await verifyApiAuth(req, { skipBusinessCheck: true }).catch(() => null);
       if (!callerAuth || callerAuth.errorResponse || !callerAuth.authContext) {
         return NextResponse.json(
           { error: 'Authentication required: Please sign in with your verified rider account to redeem loyalty points or vouchers.' },
@@ -84,13 +85,14 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       actorLabel = `customer:${callerAuth.authContext.uid}`;
     }
 
-    // 3. Load Firestore-driven rewards configuration & customer records before transaction
-    const [{ rewards }, phoneLookup] = await Promise.all([
+    // 3. Load Firestore-driven rewards & conversion configuration & customer records before transaction
+    const [loyaltyConfig, phoneLookup] = await Promise.all([
       getLoyaltyConfig(businessId),
       targetPhone
         ? lookupCustomerByPhone(businessId, targetPhone)
         : Promise.resolve({ primaryDoc: null, allDocs: [], canonicalPhone: '' }),
     ]);
+    const { rewards, conversion } = loyaltyConfig;
 
     const cleanVoucher = typeof voucherCode === 'string' ? voucherCode.trim().toUpperCase() : '';
     let resultPayload: any = null;
@@ -252,19 +254,22 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
 
       const custData = custSnap.data()!;
       const currentPoints = Number(custData.loyaltyPoints) || 0;
-      const requestedMaxPts =
+      const requestedPts =
         points !== undefined && points !== null && Number(points) > 0
           ? Math.min(currentPoints, Math.floor(Number(points)))
-          : currentPoints;
+          : undefined;
 
       const redemption = calculateLoyaltyRedemption({
-        availablePoints: requestedMaxPts,
+        availablePoints: currentPoints,
         totalFare: remainingDue,
         baseRentalFare: Math.min(remainingDue, Number(booking.baseRentalFare ?? remainingDue)),
         durationMinutes: booking.durationMinutes ?? null,
         rentalType: booking.rentalType || 'hourly',
         hourlyRate: booking.hourlyRate || 50,
         rewards,
+        kesPerPoint: conversion.kesPerPoint,
+        minPointsToRedeem: conversion.minPointsToRedeem,
+        requestedPoints: requestedPts,
         redeemActive: true,
       });
 
@@ -282,7 +287,7 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       const isFullyPaid = newRemaining === 0;
 
       const newBalance = Math.max(0, currentPoints - pointsToRedeem);
-      const redemptionCostKES = Number((pointsToRedeem * 0.5).toFixed(2));
+      const redemptionCostKES = Number(appliedDiscount.toFixed(2));
       const currentRedemptionCost = Number(custData.loyaltyRedemptionCostKES) || 0;
       const currentTotalSpent = Number(custData.totalSpent) || 0;
       const newRedemptionCost = Number((currentRedemptionCost + redemptionCostKES).toFixed(2));
@@ -318,14 +323,19 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
         customerPhone: booking.customerPhone || custData.phone || targetPhone,
         type: 'REDEEM',
         points: -pointsToRedeem,
+        monetaryEquivalentKes: appliedDiscount,
+        conversionRateKesPerPoint: conversion.kesPerPoint,
         source: isStaff ? 'staff_assisted_redemption' : 'customer_portal_checkout',
         rideId: bookingId,
         bookingId,
         bookingCode: booking.bookingCode,
         idempotencyKey: ledgerDocId,
-        description: `Redeemed ${pointsToRedeem} pts (${redemption.appliedRewardLabel}, KES ${appliedDiscount} discount) on pass #${booking.bookingCode}`,
+        transactionRef: ledgerDocId,
+        description: `Redeemed ${pointsToRedeem} pts (${redemption.appliedRewardLabel}, KES ${appliedDiscount} at KES ${conversion.kesPerPoint}/pt) on pass #${booking.bookingCode}`,
         balanceBefore: currentPoints,
         balanceAfter: newBalance,
+        actorUid: callerAuth?.authContext?.uid ?? null,
+        actorEmail: callerAuth?.authContext?.email ?? null,
         createdBy: actorLabel,
         createdAt: FieldValue.serverTimestamp(),
       });

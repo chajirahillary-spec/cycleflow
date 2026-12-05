@@ -2,13 +2,22 @@ import { NextRequest, NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
+import { hasAuthPermission } from '@/lib/groupCheckoutAuth';
 
 export async function POST(req: NextRequest) {
   try {
-    const { authContext, errorResponse } = await verifyApiAuth(req, {
-      requiredPermission: 'MANAGE_MAINTENANCE',
-    });
+    const { authContext, errorResponse } = await verifyApiAuth(req);
     if (errorResponse) return errorResponse;
+
+    if (
+      !hasAuthPermission(authContext!, 'CREATE_MAINTENANCE') &&
+      !hasAuthPermission(authContext!, 'MANAGE_MAINTENANCE')
+    ) {
+      return NextResponse.json(
+        { error: 'Forbidden: Requires CREATE_MAINTENANCE or MANAGE_MAINTENANCE permission.' },
+        { status: 403 }
+      );
+    }
 
     const { businessId } = authContext!;
     if (!adminDb) {
@@ -53,16 +62,20 @@ export async function POST(req: NextRequest) {
         bikeCode: bike.bikeCode,
         bikeName: bike.name,
         issue,
+        issueType: issue,
         description,
         estimatedCompletionDate: estimatedCompletionDate || null,
         dateReported: FieldValue.serverTimestamp(),
+        reportedAt: FieldValue.serverTimestamp(),
         dateStarted: null,
         dateCompleted: null,
         status: 'OPEN',
         partsUsed: [],
+        partsConsumed: [],
         laborCost: 0,
         partsCost: 0,
         totalCost: 0,
+        cost: 0,
         notes: '',
         createdAt: FieldValue.serverTimestamp(),
         updatedAt: FieldValue.serverTimestamp(),
@@ -84,6 +97,21 @@ export async function POST(req: NextRequest) {
         createdAt: FieldValue.serverTimestamp(),
       });
     });
+
+    import('@/lib/analytics/bikeMetrics')
+      .then(({ recordBikeStatusEvent }) =>
+        recordBikeStatusEvent({
+          businessId,
+          bikeId,
+          bikeCode: bikeId,
+          previousStatus: 'AVAILABLE',
+          newStatus: 'MAINTENANCE',
+          changedBy: authContext!.uid,
+          maintenanceId,
+          reason: `Maintenance reported: ${issue || 'Service'}`,
+        })
+      )
+      .catch(() => {});
 
     return NextResponse.json({ success: true, maintenanceId, businessId });
   } catch (error: any) {
@@ -124,6 +152,17 @@ export async function PATCH(req: NextRequest) {
         condition: 'Good condition',
         updatedAt: FieldValue.serverTimestamp(),
       });
+
+      const { recordBikeStatusEvent } = await import('@/lib/analytics/bikeMetrics');
+      await recordBikeStatusEvent({
+        businessId: bike.businessId || businessId,
+        bikeId,
+        bikeCode: bike.bikeCode || null,
+        previousStatus: bike.status || 'MAINTENANCE',
+        newStatus: 'AVAILABLE',
+        changedBy: authContext!.uid,
+        reason: 'Released from maintenance',
+      }).catch(() => {});
 
       return NextResponse.json({ success: true, message: `Bike ${bike.bikeCode} restored to AVAILABLE status.` });
     }

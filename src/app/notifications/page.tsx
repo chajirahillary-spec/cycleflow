@@ -1,8 +1,8 @@
 'use client';
 
 import { useState, useEffect, useMemo } from 'react';
-import { collection, onSnapshot, query, where, orderBy, doc, updateDoc, deleteDoc, limit, writeBatch } from 'firebase/firestore';
-import { db } from '@/lib/firebase/client';
+import { collection, onSnapshot, query, where, orderBy, limit } from 'firebase/firestore';
+import { auth, db } from '@/lib/firebase/client';
 import { SystemNotification, NotificationType, NotificationPriority } from '@/lib/types';
 import AdminGuard from '@/components/layout/AdminGuard';
 import SidebarLayout from '@/components/layout/SidebarLayout';
@@ -32,7 +32,7 @@ const PRIORITY_COLORS: Record<NotificationPriority, { bg: string; text: string; 
 import { useTenant } from '@/context/TenantContext';
 
 export default function NotificationsPage() {
-  const { currentBusiness } = useTenant();
+  const { currentBusiness, hasPerm } = useTenant();
   const [notifications, setNotifications] = useState<SystemNotification[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<'ALL' | 'UNREAD'>('ALL');
@@ -77,8 +77,17 @@ export default function NotificationsPage() {
 
   const markAsRead = async (id: string) => {
     try {
-      const docRef = doc(db, 'notifications', id);
-      await updateDoc(docRef, { read: true });
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) return;
+      await fetch('/api/notifications', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          ...(businessId ? { 'x-business-id': businessId } : {}),
+        },
+        body: JSON.stringify({ id }),
+      });
     } catch (err) {
       console.error('Failed to mark notification as read:', err);
     }
@@ -86,8 +95,15 @@ export default function NotificationsPage() {
 
   const deleteNotification = async (id: string) => {
     try {
-      const docRef = doc(db, 'notifications', id);
-      await deleteDoc(docRef);
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) return;
+      await fetch(`/api/notifications?id=${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...(businessId ? { 'x-business-id': businessId } : {}),
+        },
+      });
     } catch (err) {
       console.error('Failed to delete notification:', err);
     }
@@ -97,11 +113,17 @@ export default function NotificationsPage() {
     const unread = notifications.filter(n => !n.read);
     if (unread.length === 0) return;
     try {
-      const batch = writeBatch(db);
-      unread.forEach((n) => {
-        batch.update(doc(db, 'notifications', n.id), { read: true });
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) return;
+      await fetch('/api/notifications', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          ...(businessId ? { 'x-business-id': businessId } : {}),
+        },
+        body: JSON.stringify({ markAllRead: true }),
       });
-      await batch.commit();
     } catch (err) {
       console.error('Failed to mark all as read:', err);
     }
@@ -122,24 +144,26 @@ export default function NotificationsPage() {
               <h1 className="text-2xl font-bold text-stone-900 font-heading">Operations Log & Notifications</h1>
               <p className="text-sm text-stone-500 font-mono">Real-time system warnings, upcoming bookings, and service logs.</p>
             </div>
-            <div className="flex gap-2">
-              <button
-                onClick={triggerAlarmCheck}
-                disabled={triggeringCron}
-                className="px-3 py-1.5 border border-stone-200 bg-white text-stone-600 hover:bg-stone-50 text-xs font-semibold rounded-md disabled:opacity-50 transition-colors cursor-pointer"
-              >
-                {triggeringCron ? 'Scanning...' : 'Scan For Alerts'}
-              </button>
-              {notifications.some(n => !n.read) && (
+            {hasPerm('MANAGE_NOTIFICATIONS') && (
+              <div className="flex gap-2">
                 <button
-                  onClick={markAllAsRead}
-                  className="px-3 py-1.5 border border-transparent bg-primary-brand hover:bg-primary-brand-dark text-white text-xs font-semibold rounded-md transition-colors flex items-center gap-1 cursor-pointer shadow-xs"
+                  onClick={triggerAlarmCheck}
+                  disabled={triggeringCron}
+                  className="px-3 py-1.5 border border-stone-200 bg-white text-stone-600 hover:bg-stone-50 text-xs font-semibold rounded-md disabled:opacity-50 transition-colors cursor-pointer"
                 >
-                  <Check className="w-3.5 h-3.5" />
-                  Mark All Read
+                  {triggeringCron ? 'Scanning...' : 'Scan For Alerts'}
                 </button>
-              )}
-            </div>
+                {notifications.some(n => !n.read) && (
+                  <button
+                    onClick={markAllAsRead}
+                    className="px-3 py-1.5 border border-transparent bg-primary-brand hover:bg-primary-brand-dark text-white text-xs font-semibold rounded-md transition-colors flex items-center gap-1 cursor-pointer shadow-xs"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    Mark All Read
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Filters Card */}
@@ -233,24 +257,26 @@ export default function NotificationsPage() {
                     </div>
 
                     {/* Actions */}
-                    <div className="flex items-center space-x-2 shrink-0 self-center">
-                      {!n.read && (
+                    {hasPerm('MANAGE_NOTIFICATIONS') && (
+                      <div className="flex items-center space-x-2 shrink-0 self-center">
+                        {!n.read && (
+                          <button
+                            onClick={() => markAsRead(n.id)}
+                            className="p-1 rounded hover:bg-emerald-50 hover:text-emerald-800 text-stone-400 transition-colors cursor-pointer"
+                            title="Mark as Read"
+                          >
+                            <Check className="w-4 h-4" />
+                          </button>
+                        )}
                         <button
-                          onClick={() => markAsRead(n.id)}
-                          className="p-1 rounded hover:bg-emerald-50 hover:text-emerald-800 text-stone-400 transition-colors cursor-pointer"
-                          title="Mark as Read"
+                          onClick={() => deleteNotification(n.id)}
+                          className="p-1 rounded hover:bg-red-50 hover:text-red-800 text-stone-400 transition-colors cursor-pointer"
+                          title="Delete"
                         >
-                          <Check className="w-4 h-4" />
+                          <Trash2 className="w-4 h-4" />
                         </button>
-                      )}
-                      <button
-                        onClick={() => deleteNotification(n.id)}
-                        className="p-1 rounded hover:bg-red-50 hover:text-red-800 text-stone-400 transition-colors cursor-pointer"
-                        title="Delete"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
+                      </div>
+                    )}
                   </div>
                 );
               })}

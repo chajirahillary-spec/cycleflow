@@ -8,6 +8,8 @@ export default function DynamicFavicon() {
   const [faviconUrl, setFaviconUrl] = useState<string | null>(null);
 
   useEffect(() => {
+    let cancelled = false;
+
     // 1. Fetch initially via public REST API (works reliably for public portal riders & admins alike)
     fetch('/api/platform/branding')
       .then((res) => {
@@ -15,7 +17,7 @@ export default function DynamicFavicon() {
         return res.json();
       })
       .then((data) => {
-        if (data?.faviconUrl) {
+        if (!cancelled && data?.faviconUrl) {
           setFaviconUrl(data.faviconUrl);
         }
       })
@@ -26,7 +28,7 @@ export default function DynamicFavicon() {
       const unsub = onSnapshot(
         doc(db, 'systemSettings', 'platformBranding'),
         (snap) => {
-          if (snap.exists()) {
+          if (!cancelled && snap.exists()) {
             const data = snap.data();
             if (data?.faviconUrl) {
               setFaviconUrl(data.faviconUrl);
@@ -37,9 +39,14 @@ export default function DynamicFavicon() {
           // Gracefully suppress permission-denied errors on public portal rider sessions
         }
       );
-      return () => unsub();
+      return () => {
+        cancelled = true;
+        unsub();
+      };
     } catch {
-      // Handled gracefully
+      return () => {
+        cancelled = true;
+      };
     }
   }, []);
 

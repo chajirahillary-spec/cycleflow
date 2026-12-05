@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback } from 'react';
 import { useAuth } from '@/context/AuthContext';
+import { useToast } from '@/context/ToastContext';
 import AdminGuard from '@/components/layout/AdminGuard';
 import SuperAdminLayout from '@/components/layout/SuperAdminLayout';
 import {
@@ -41,6 +42,7 @@ import { IssueDetailModal } from './_components/IssueDetailModal';
 
 export default function PlatformDiagnosticsPage() {
   const { user } = useAuth();
+  const { showSuccess, showError } = useToast();
   const [token, setToken] = useState<string>('');
 
   // Data states
@@ -139,11 +141,11 @@ export default function PlatformDiagnosticsPage() {
         const data = await res.json();
         setModalData(data);
       } else {
-        alert('Failed to load issue details');
+        showError('Failed to load issue details.');
         setSelectedIssueId(null);
       }
     } catch (err: any) {
-      alert(`Error loading issue: ${err.message}`);
+      showError(`Error loading issue: ${err.message}`);
       setSelectedIssueId(null);
     } finally {
       setModalLoading(false);
@@ -164,14 +166,14 @@ export default function PlatformDiagnosticsPage() {
       });
       const data = await res.json();
       if (data.success) {
-        alert(`Diagnostics detectors executed successfully! Scanned transactions, callbacks, and provider metrics.`);
+        showSuccess('Diagnostics detectors executed successfully. Metrics updated.');
         fetchHealth(token);
         fetchIssues(token);
       } else {
-        alert(data.error || 'Detector trigger failed');
+        showError(data.error || 'Detector trigger failed');
       }
     } catch (err: any) {
-      alert(`Detector execution error: ${err.message}`);
+      showError(`Detector execution error: ${err.message}`);
     } finally {
       setTriggeringDetectors(false);
     }
@@ -190,7 +192,7 @@ export default function PlatformDiagnosticsPage() {
         setSettingsOpen(true);
       }
     } catch (err: any) {
-      alert(`Failed to load settings: ${err.message}`);
+      showError(`Failed to load settings: ${err.message}`);
     }
   };
 
@@ -208,15 +210,15 @@ export default function PlatformDiagnosticsPage() {
         body: JSON.stringify(settings),
       });
       if (res.ok) {
-        alert('Diagnostics settings updated successfully!');
+        showSuccess('Diagnostics settings updated.');
         setSettingsOpen(false);
         fetchHealth(token);
       } else {
         const data = await res.json();
-        alert(data.error || 'Failed to save settings');
+        showError(data.error || 'Failed to save settings');
       }
     } catch (err: any) {
-      alert(`Save failed: ${err.message}`);
+      showError(`Save failed: ${err.message}`);
     } finally {
       setSavingSettings(false);
     }

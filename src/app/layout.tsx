@@ -1,5 +1,5 @@
 import type { Metadata } from 'next';
-import { Space_Grotesk, IBM_Plex_Sans, IBM_Plex_Mono } from 'next/font/google';
+import localFont from 'next/font/local';
 import './globals.css';
 import { AuthProvider } from '@/context/AuthContext';
 import { ToastProvider } from '@/context/ToastContext';
@@ -7,25 +7,38 @@ import { FinancialPrivacyProvider } from '@/context/FinancialPrivacyContext';
 import JsonLd from '@/components/seo/JsonLd';
 import { getOrganizationSchema, getWebSiteSchema, SITE_URL } from '@/lib/seo';
 
-const spaceGrotesk = Space_Grotesk({
+const spaceGrotesk = localFont({
   variable: '--font-space-grotesk',
-  subsets: ['latin'],
-  weight: ['400', '500', '600', '700'],
   display: 'swap',
+  src: [
+    { path: './fonts/space-grotesk-latin-400-normal.woff2', weight: '400', style: 'normal' },
+    { path: './fonts/space-grotesk-latin-500-normal.woff2', weight: '500', style: 'normal' },
+    { path: './fonts/space-grotesk-latin-600-normal.woff2', weight: '600', style: 'normal' },
+    { path: './fonts/space-grotesk-latin-700-normal.woff2', weight: '700', style: 'normal' },
+  ],
 });
 
-const ibmPlexSans = IBM_Plex_Sans({
+const ibmPlexSans = localFont({
   variable: '--font-ibm-plex-sans',
-  subsets: ['latin'],
-  weight: ['300', '400', '500', '600', '700'],
   display: 'swap',
+  src: [
+    { path: './fonts/ibm-plex-sans-latin-300-normal.woff2', weight: '300', style: 'normal' },
+    { path: './fonts/ibm-plex-sans-latin-400-normal.woff2', weight: '400', style: 'normal' },
+    { path: './fonts/ibm-plex-sans-latin-500-normal.woff2', weight: '500', style: 'normal' },
+    { path: './fonts/ibm-plex-sans-latin-600-normal.woff2', weight: '600', style: 'normal' },
+    { path: './fonts/ibm-plex-sans-latin-700-normal.woff2', weight: '700', style: 'normal' },
+  ],
 });
 
-const ibmPlexMono = IBM_Plex_Mono({
+const ibmPlexMono = localFont({
   variable: '--font-ibm-plex-mono',
-  subsets: ['latin'],
-  weight: ['400', '500', '600', '700'],
   display: 'swap',
+  src: [
+    { path: './fonts/ibm-plex-mono-latin-400-normal.woff2', weight: '400', style: 'normal' },
+    { path: './fonts/ibm-plex-mono-latin-500-normal.woff2', weight: '500', style: 'normal' },
+    { path: './fonts/ibm-plex-mono-latin-600-normal.woff2', weight: '600', style: 'normal' },
+    { path: './fonts/ibm-plex-mono-latin-700-normal.woff2', weight: '700', style: 'normal' },
+  ],
 });
 
 import PwaRegistration from '@/components/common/PwaRegistration';
@@ -84,12 +97,16 @@ export default function RootLayout({
   return (
     <html
       lang="en"
+      suppressHydrationWarning
       className={`${spaceGrotesk.variable} ${ibmPlexSans.variable} ${ibmPlexMono.variable} h-full antialiased`}
     >
       <head>
         <JsonLd data={[organizationSchema, webSiteSchema]} />
       </head>
-      <body className="min-h-full text-[#17201D] font-sans flex flex-col selection:bg-emerald-800 selection:text-white">
+      <body
+        suppressHydrationWarning
+        className="min-h-full text-[#17201D] font-sans flex flex-col selection:bg-emerald-800 selection:text-white"
+      >
         <PlatformBrandingProvider>
           <PwaRegistration />
           <DynamicFavicon />

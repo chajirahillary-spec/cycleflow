@@ -180,6 +180,7 @@ export async function POST(req: NextRequest) {
         storagePath: permanentStoragePath,
         hourlyRate: Number(hourlyRate) || 60,
         dailyRate: Number(dailyRate) || 300,
+        performanceClass: bikeData.performanceClass || 'STANDARD',
         status: 'AVAILABLE',
         totalRentals: 0,
         totalRevenue: 0,
@@ -187,6 +188,20 @@ export async function POST(req: NextRequest) {
         updatedAt: FieldValue.serverTimestamp(),
       });
     });
+
+    import('@/lib/analytics/bikeMetrics')
+      .then(({ recordBikeStatusEvent }) =>
+        recordBikeStatusEvent({
+          businessId,
+          bikeId: bikeDocId,
+          bikeCode: generatedBikeCode,
+          previousStatus: null,
+          newStatus: 'AVAILABLE',
+          changedBy: uid,
+          reason: 'Bike registered',
+        })
+      )
+      .catch(() => {});
 
     // Save image to Storage
     try {
@@ -247,7 +262,7 @@ export async function POST(req: NextRequest) {
 export async function DELETE(req: NextRequest) {
   try {
     const { authContext, errorResponse } = await verifyApiAuth(req, {
-      requiredPermission: 'MANAGE_FLEET',
+      requiredPermission: 'DELETE_BIKE',
     });
     if (errorResponse) return errorResponse;
 
@@ -287,9 +302,106 @@ export async function DELETE(req: NextRequest) {
     }
 
     await bikeRef.delete();
+    import('@/lib/analytics/bikeMetrics')
+      .then(({ recordBikeStatusEvent }) =>
+        recordBikeStatusEvent({
+          businessId: bikeBusinessId,
+          bikeId,
+          bikeCode: bike.bikeCode || bikeId,
+          previousStatus: bike.status || 'AVAILABLE',
+          newStatus: 'RETIRED',
+          changedBy: authContext!.uid,
+          reason: 'Bike removed from fleet',
+        })
+      )
+      .catch(() => {});
     return NextResponse.json({ success: true, message: 'Bike deleted successfully.' });
   } catch (error: any) {
     console.error('Delete bike error:', error);
     return NextResponse.json({ error: error.message || 'Failed to delete bike' }, { status: 500 });
+  }
+}
+
+export async function PATCH(req: NextRequest) {
+  try {
+    const { authContext, errorResponse } = await verifyApiAuth(req, {
+      requiredPermission: 'MANAGE_FLEET',
+    });
+    if (errorResponse) return errorResponse;
+
+    if (!adminDb) {
+      return NextResponse.json({ error: 'Database not initialized' }, { status: 500 });
+    }
+
+    const { businessId: callerBusinessId, uid, email, isPlatformAdmin } = authContext!;
+    const { hasAuthPermission } = await import('@/lib/groupCheckoutAuth');
+    const body = await req.json();
+    const bikeId = typeof body?.id === 'string' ? body.id.trim() : '';
+
+    if (!bikeId) {
+      return NextResponse.json({ error: 'Bad Request: Missing bike id' }, { status: 400 });
+    }
+
+    const bikeRef = adminDb.collection('bikes').doc(bikeId);
+    const bikeSnap = await bikeRef.get();
+    if (!bikeSnap.exists) {
+      return NextResponse.json({ error: 'Bike not found.' }, { status: 404 });
+    }
+
+    const bike = bikeSnap.data()!;
+    const bikeBusinessId = bike.businessId || callerBusinessId;
+    if (!isPlatformAdmin && bikeBusinessId !== callerBusinessId) {
+      return NextResponse.json(
+        { error: 'Forbidden: You cannot modify bikes from another organization.' },
+        { status: 403 }
+      );
+    }
+
+    const updates: Record<string, unknown> = {
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+    const stringFields = ['name', 'category', 'type', 'color', 'location', 'condition', 'status'] as const;
+    for (const key of stringFields) {
+      if (typeof body?.[key] === 'string' && body[key].trim()) {
+        updates[key] = body[key].trim();
+      }
+    }
+    if (body?.specifications && typeof body.specifications === 'object') {
+      updates.specifications = body.specifications;
+    }
+    if (body?.hourlyRate !== undefined) {
+      const hr = Number(body.hourlyRate);
+      if (Number.isFinite(hr) && hr >= 0) updates.hourlyRate = hr;
+    }
+    if (body?.dailyRate !== undefined) {
+      const dr = Number(body.dailyRate);
+      if (Number.isFinite(dr) && dr >= 0) updates.dailyRate = dr;
+    }
+    if (typeof body?.performanceClass === 'string' && body.performanceClass.trim()) {
+      if (isPlatformAdmin || hasAuthPermission(authContext!, 'MANAGE_BIKE_CLASSIFICATIONS')) {
+        updates.performanceClass = body.performanceClass.trim();
+      }
+    }
+
+    await bikeRef.update(updates);
+
+    await adminDb.collection('auditLogs').add({
+      businessId: bikeBusinessId,
+      action: 'BIKE_UPDATED',
+      performedByUid: uid,
+      performedByEmail: email || 'staff',
+      entityId: bikeId,
+      details: { updatedFields: Object.keys(updates).filter((k) => k !== 'updatedAt') },
+      timestamp: FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
+    });
+
+    return NextResponse.json({ success: true, id: bikeId });
+  } catch (error: unknown) {
+    console.error('Update bike route error:', error);
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : 'Failed to update bike details' },
+      { status: 500 }
+    );
   }
 }

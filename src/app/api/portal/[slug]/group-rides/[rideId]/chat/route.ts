@@ -1,26 +1,22 @@
 import { NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue } from 'firebase-admin/firestore';
-
-async function getBusinessId(slug: string): Promise<string | null> {
-  if (!adminDb) return null;
-  let doc = await adminDb.collection('businesses').doc(slug).get();
-  if (!doc.exists) {
-    const snap = await adminDb.collection('businesses').where('slug', '==', slug).limit(1).get();
-    if (snap.empty) return null;
-    doc = snap.docs[0];
-  }
-  const data = doc.data()!;
-  if (!data.portalEnabled && !data.settings?.portal?.enabled) return null;
-  return doc.id;
-}
+import { requireApprovedPortalBusiness } from '@/lib/mpesa/business';
 
 export async function GET(req: Request, ctx: { params: Promise<{ slug: string; rideId: string }> }) {
   const { slug, rideId } = await ctx.params;
   if (!adminDb) return NextResponse.json({ error: 'Server error' }, { status: 500 });
 
-  const businessId = await getBusinessId(slug);
-  if (!businessId) return NextResponse.json({ error: 'Not found or portal disabled' }, { status: 404 });
+  const portalCheck = await requireApprovedPortalBusiness(slug, 'PORTAL_PUBLIC');
+  if (portalCheck.errorResponse || !portalCheck.business) {
+    return portalCheck.errorResponse || NextResponse.json({ error: 'Not found or portal disabled' }, { status: 404 });
+  }
+  const businessId = portalCheck.business.id;
+
+  const rideSnap = await adminDb.collection('groupRides').doc(rideId).get();
+  if (!rideSnap.exists || rideSnap.data()?.businessId !== businessId) {
+    return NextResponse.json({ error: 'Ride not found' }, { status: 404 });
+  }
 
   try {
     let messagesSnap: FirebaseFirestore.QuerySnapshot;
@@ -62,8 +58,16 @@ export async function POST(req: Request, ctx: { params: Promise<{ slug: string; 
   const { slug, rideId } = await ctx.params;
   if (!adminDb) return NextResponse.json({ error: 'Server error' }, { status: 500 });
 
-  const businessId = await getBusinessId(slug);
-  if (!businessId) return NextResponse.json({ error: 'Not found or portal disabled' }, { status: 404 });
+  const portalCheck = await requireApprovedPortalBusiness(slug, 'PORTAL_OPERATION');
+  if (portalCheck.errorResponse || !portalCheck.business) {
+    return portalCheck.errorResponse || NextResponse.json({ error: 'Not found or portal disabled' }, { status: 404 });
+  }
+  const businessId = portalCheck.business.id;
+
+  const rideSnap = await adminDb.collection('groupRides').doc(rideId).get();
+  if (!rideSnap.exists || rideSnap.data()?.businessId !== businessId) {
+    return NextResponse.json({ error: 'Ride not found' }, { status: 404 });
+  }
 
   try {
     const body = await req.json();

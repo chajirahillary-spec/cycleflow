@@ -5,10 +5,17 @@ import { verifyApiAuth } from '@/lib/firebase/authServer';
 import { toCanonicalPhone } from '@/lib/phoneUtils';
 import { prepareCustomerResolutionInTx, commitCustomerResolutionInTx } from '@/lib/customerResolver';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
+import { checkBikeAvailabilityConflict } from '@/lib/conflictEngine';
+import { DEFAULT_ORG_TIMEZONE, resolveTimeZone } from '@/lib/orgTime';
+import { recordBikeStatusEvent, updateBikeDailyMetric } from '@/lib/analytics/bikeMetrics';
+import { getOrgDateString } from '@/lib/orgTime';
+import { evaluateCustomerBikeAllocation, recordBikeAllocationDecision } from '@/lib/intelligence/allocationEngine';
+import { hasAuthPermission } from '@/lib/groupCheckoutAuth';
+import { recomputeCustomerBikePreferences } from '@/lib/intelligence/preferences';
 
 const businessMetaCache = new Map<
   string,
-  { codePrefix: string; hourlyRate: number; expiresAt: number }
+  { codePrefix: string; hourlyRate: number; timezone: string; expiresAt: number }
 >();
 
 export async function POST(req: NextRequest) {
@@ -32,6 +39,9 @@ export async function POST(req: NextRequest) {
       customerRegNumber,
       bikeId, 
       scheduledStartAt, 
+      expectedReturnAt,
+      actualCheckoutAt,
+      timeAdjustmentReason,
       rentalType,
       notes 
     } = body;
@@ -47,7 +57,30 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Bad Request: Invalid start date' }, { status: 400 });
     }
 
-    // Cache business prefix/pricing for 5 minutes to avoid an extra pre-transaction Firestore read
+    if (newStart.getTime() > Date.now() + 5 * 60 * 1000) {
+      return NextResponse.json({ error: 'Bad Request: Booking start time cannot be in the future.' }, { status: 400 });
+    }
+
+    let expectedEnd: Date | null = null;
+    if (expectedReturnAt) {
+      expectedEnd = new Date(expectedReturnAt);
+      if (isNaN(expectedEnd.getTime())) {
+        return NextResponse.json({ error: 'Bad Request: Invalid expected return time.' }, { status: 400 });
+      }
+      if (expectedEnd.getTime() <= newStart.getTime()) {
+        return NextResponse.json({ error: 'Bad Request: Expected return time must be after start time.' }, { status: 400 });
+      }
+    }
+
+    let actualStart = newStart;
+    if (actualCheckoutAt) {
+      const parsedActual = new Date(actualCheckoutAt);
+      if (!isNaN(parsedActual.getTime())) {
+        actualStart = parsedActual;
+      }
+    }
+
+    // Cache business prefix/pricing/timezone for 5 minutes to avoid an extra pre-transaction Firestore read
     const nowMs = Date.now();
     let bizData = businessMetaCache.get(businessId);
     if (!bizData || bizData.expiresAt <= nowMs) {
@@ -56,11 +89,60 @@ export async function POST(req: NextRequest) {
       bizData = {
         codePrefix: rawBiz?.codePrefix || (businessId === 'swift-pedals' ? 'SP' : 'BK'),
         hourlyRate: rawBiz?.settings?.pricing?.hourlyRate || 50,
+        timezone: resolveTimeZone(rawBiz?.timezone || DEFAULT_ORG_TIMEZONE),
         expiresAt: nowMs + 5 * 60 * 1000,
       };
       businessMetaCache.set(businessId, bizData);
     }
     const codePrefix = bizData.codePrefix;
+
+    const conflictCheck = await checkBikeAvailabilityConflict(
+      businessId,
+      bikeId,
+      newStart.getTime(),
+      (expectedEnd || new Date(newStart.getTime() + 60 * 60 * 1000)).getTime()
+    );
+    if (conflictCheck.hasConflict) {
+      await adminDb.collection('bikeDemandEvents').add({
+        businessId,
+        bikeId,
+        eventType: 'CONFLICT_REJECTED',
+        source: 'staff',
+        dateStr: getOrgDateString(newStart, bizData.timezone),
+        createdAt: FieldValue.serverTimestamp(),
+      }).catch(() => {});
+      return NextResponse.json(
+        { error: conflictCheck.reason || 'Double-booking conflict: Bike has an overlapping booking or hold.' },
+        { status: 409 }
+      );
+    }
+
+    const allocationEval = await evaluateCustomerBikeAllocation({
+      businessId,
+      customerPhone,
+      bikeIds: [bikeId],
+    });
+    const bikeEval = allocationEval.evaluations[0];
+    const allocationOverrideReason = String(body?.allocationOverrideReason || '').trim();
+    let allocationOverridden = false;
+
+    if (bikeEval && !bikeEval.allowedWithoutOverride) {
+      if (!hasAuthPermission(authContext!, 'OVERRIDE_ALLOCATION_RESTRICTION')) {
+        return NextResponse.json(
+          { error: `Restricted Bike Allocation: ${bikeEval.reason} An authorized Owner/Manager must override.` },
+          { status: 403 }
+        );
+      }
+      if (allocationOverrideReason.length < 5) {
+        return NextResponse.json(
+          { error: `Override Reason Required: ${bikeEval.reason}` },
+          { status: 400 }
+        );
+      }
+      allocationOverridden = true;
+    }
+
+    const isTimeManuallyAdjusted = Math.abs(newStart.getTime() - nowMs) > 3 * 60 * 1000;
 
     const tenantCounterRef = adminDb.collection('businesses').doc(businessId).collection('settings').doc('counters');
     const bookingsCollection = adminDb.collection('bookings');
@@ -70,6 +152,8 @@ export async function POST(req: NextRequest) {
     let bookingId = '';
     const canonicalPhone = toCanonicalPhone(customerPhone);
 
+    let createdCustomerId = '';
+    let createdBikeCode = '';
     await adminDb.runTransaction(async (transaction) => {
       // 1. ALL READS BEFORE WRITES
       const bikeRef = bikesCollection.doc(bikeId);
@@ -100,8 +184,8 @@ export async function POST(req: NextRequest) {
         throw new Error(`This bike is currently ${bike.status} and cannot be rented.`);
       }
 
-      if (bike.status === 'RENTED' || !querySnap.empty) {
-        throw new Error('Double-booking Conflict: Bike is already actively rented out.');
+      if (['RENTED', 'RESERVED', 'GROUP_RIDE_RESERVED'].includes(bike.status) || !querySnap.empty) {
+        throw new Error(`Double-booking Conflict: Bike is currently ${bike.status || 'actively booked'}.`);
       }
 
       // 2. ALL WRITES
@@ -113,6 +197,8 @@ export async function POST(req: NextRequest) {
         registrationNumber: regNum,
       });
       const customerId = resolvedCustomer.customerId;
+      createdCustomerId = customerId;
+      createdBikeCode = bike.bikeCode || bikeId;
 
       let nextBookingCount = 1001;
       if (counterDoc.exists) {
@@ -139,8 +225,15 @@ export async function POST(req: NextRequest) {
         bikeCode: bike.bikeCode,
         bikeName: bike.name,
         scheduledStartAt: Timestamp.fromDate(newStart),
-        actualStartAt: Timestamp.fromDate(newStart),
+        actualStartAt: Timestamp.fromDate(actualStart),
+        originalScheduledEndAt: expectedEnd ? Timestamp.fromDate(expectedEnd) : null,
+        scheduledEndAt: expectedEnd ? Timestamp.fromDate(expectedEnd) : null,
         actualReturnAt: null,
+        timeAdjustedBy: isTimeManuallyAdjusted ? uid : null,
+        timeAdjustedAt: isTimeManuallyAdjusted ? FieldValue.serverTimestamp() : null,
+        timeAdjustmentReason: isTimeManuallyAdjusted
+          ? String(timeAdjustmentReason || 'Manual start time adjustment').slice(0, 200)
+          : null,
         bookingStatus: 'ACTIVE',
         paymentStatus: 'PENDING',
         hourlyRate: bike.hourlyRate || bizData.hourlyRate || 50,
@@ -164,7 +257,84 @@ export async function POST(req: NextRequest) {
       });
 
       transaction.set(tenantCounterRef, { bookings: nextBookingCount, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+
+      if (isTimeManuallyAdjusted) {
+        const auditRef = adminDb!.collection('auditLogs').doc();
+        transaction.set(auditRef, {
+          id: auditRef.id,
+          businessId,
+          action: 'TIME_ADJUSTMENT',
+          performedByUid: uid,
+          performedByEmail: email || 'operator@cycleflow.com',
+          entityId: bookingId,
+          details: {
+            bookingCode,
+            scheduledStartAt: newStart.toISOString(),
+            serverTimeAtCreation: new Date(nowMs).toISOString(),
+            reason: timeAdjustmentReason || 'Manual start time adjustment',
+          },
+          timestamp: FieldValue.serverTimestamp(),
+        });
+      }
     });
+
+    const eventDateStr = getOrgDateString(newStart, bizData.timezone);
+    await Promise.all([
+      recordBikeStatusEvent({
+        businessId,
+        bikeId,
+        previousStatus: 'AVAILABLE',
+        newStatus: 'RENTED',
+        changedBy: uid,
+        reason: 'Booking dispatched',
+        bookingId,
+      }).catch(() => {}),
+      updateBikeDailyMetric({
+        businessId,
+        bikeId,
+        dateStr: eventDateStr,
+        rentalsDelta: 1,
+        customerKey: canonicalPhone || customerPhone,
+      }).catch(() => {}),
+      ...(bikeEval && createdCustomerId
+        ? [
+            recordBikeAllocationDecision({
+              businessId,
+              bookingId,
+              customerId: createdCustomerId,
+              customerName,
+              bikeId,
+              bikeCode: createdBikeCode || bikeEval.bikeCode,
+              evaluation: bikeEval,
+              reliabilityTier: allocationEval.reliability.tier,
+              reliabilityScore: allocationEval.reliability.score,
+              wasOverridden: allocationOverridden,
+              overrideReason: allocationOverridden ? allocationOverrideReason : null,
+              performedByUid: uid,
+            }).catch(() => {}),
+            recomputeCustomerBikePreferences(businessId, createdCustomerId).catch(() => {}),
+          ]
+        : []),
+    ]);
+
+    if (allocationOverridden) {
+      await adminDb.collection('auditLogs').add({
+        businessId,
+        action: 'ALLOCATION_OVERRIDE',
+        performedByUid: uid,
+        performedByEmail: email || 'owner@cycleflow.com',
+        entityId: bookingId,
+        details: {
+          bookingCode,
+          customerId: createdCustomerId,
+          bikeId,
+          bikeCode: createdBikeCode,
+          reason: allocationOverrideReason,
+        },
+        timestamp: FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
+      }).catch(() => {});
+    }
 
     return NextResponse.json({ success: true, bookingId, bookingCode, businessId });
   } catch (error: any) {

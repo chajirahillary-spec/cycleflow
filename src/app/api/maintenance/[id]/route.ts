@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
+import { hasAuthPermission } from '@/lib/groupCheckoutAuth';
 import { getKenyaDateString } from '@/lib/kenyaTime';
 
 type RouteContext<T> = { params: Promise<{ id: string }> };
@@ -34,6 +35,9 @@ export async function PATCH(
 
     // ── start-work ────────────────────────────────────────────────────────────
     if (action === 'start-work') {
+      if (!hasAuthPermission(authContext!, 'MANAGE_MAINTENANCE')) {
+        return NextResponse.json({ error: 'Forbidden: Requires MANAGE_MAINTENANCE permission.' }, { status: 403 });
+      }
       await adminDb.runTransaction(async (transaction) => {
         const maintSnap = await transaction.get(maintRef);
         if (!maintSnap.exists) throw new Error('Maintenance record not found.');
@@ -61,7 +65,29 @@ export async function PATCH(
 
     // ── complete-work ─────────────────────────────────────────────────────────
     if (action === 'complete-work') {
+      if (
+        !hasAuthPermission(authContext!, 'CLOSE_MAINTENANCE') &&
+        !hasAuthPermission(authContext!, 'MANAGE_MAINTENANCE')
+      ) {
+        return NextResponse.json(
+          { error: 'Forbidden: Requires CLOSE_MAINTENANCE or MANAGE_MAINTENANCE permission.' },
+          { status: 403 }
+        );
+      }
       const { partsUsed, partsConsumed, laborCost, partsCost, isOutsideRepair, outsideVendor, notes } = args;
+      const estimatedExpense = (Number(laborCost) || 0) + (Array.isArray(partsConsumed) ? 0 : (Number(partsCost) || 0));
+      if (
+        Boolean(isOutsideRepair) &&
+        estimatedExpense > 0 &&
+        !hasAuthPermission(authContext!, 'APPROVE_MAINTENANCE_EXPENSE') &&
+        !hasAuthPermission(authContext!, 'MANAGE_MAINTENANCE') &&
+        !hasAuthPermission(authContext!, 'MANAGE_EXPENSES')
+      ) {
+        return NextResponse.json(
+          { error: 'Forbidden: Requires APPROVE_MAINTENANCE_EXPENSE, MANAGE_MAINTENANCE, or MANAGE_EXPENSES to record external repair expenses.' },
+          { status: 403 }
+        );
+      }
 
       await adminDb.runTransaction(async (transaction) => {
         const maintSnap = await transaction.get(maintRef);
@@ -119,11 +145,13 @@ export async function PATCH(
         transaction.update(maintRef, {
           status: 'COMPLETED',
           dateCompleted: FieldValue.serverTimestamp(),
+          resolvedAt: FieldValue.serverTimestamp(),
           partsUsed: partsArray,
           partsConsumed: structuredParts,
           laborCost: labor,
           partsCost: parts,
           totalCost: total,
+          cost: total,
           isOutsideRepair: Boolean(isOutsideRepair),
           outsideVendor: outsideVendor ? String(outsideVendor).trim() : null,
           notes: notes || '',
@@ -178,6 +206,22 @@ export async function PATCH(
           });
         }
       });
+
+      const completedSnap = await maintRef.get();
+      const compMaint = completedSnap.data();
+      if (compMaint?.bikeId) {
+        const { recordBikeStatusEvent } = await import('@/lib/analytics/bikeMetrics');
+        await recordBikeStatusEvent({
+          businessId: compMaint.businessId || callerBusinessId,
+          bikeId: compMaint.bikeId,
+          bikeCode: compMaint.bikeCode || null,
+          previousStatus: 'MAINTENANCE',
+          newStatus: 'AVAILABLE',
+          changedBy: authContext!.uid,
+          maintenanceId,
+          reason: 'Maintenance completed',
+        }).catch(() => {});
+      }
 
       return NextResponse.json({ success: true });
     }

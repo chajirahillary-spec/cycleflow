@@ -26,10 +26,14 @@ import {
   Lock,
   Share2,
   Shield,
-  Users
+  Users,
+  KeyRound
 } from 'lucide-react';
 import Link from 'next/link';
 import { compressImage } from '@/lib/imageCompressor';
+import IntelligencePolicyCard from '@/components/intelligence/IntelligencePolicyCard';
+import MpesaGatewayConfigModal from '@/components/platform/MpesaGatewayConfigModal';
+import type { SafeTenantGatewaySummary } from '@/lib/mpesa/tenantConfigPure';
 
 interface SettingsFormData {
   name: string;
@@ -72,7 +76,11 @@ const THEME_PRESETS = [
 
 export default function SettingsPage() {
   const { user, isPlatformAdmin } = useAuth();
-  const { currentBusiness, refreshBusiness } = useTenant();
+  const { currentBusiness, refreshBusiness, hasPerm } = useTenant();
+  const canManageGateway =
+    isPlatformAdmin ||
+    hasPerm('MANAGE_PAYMENT_GATEWAY') ||
+    hasPerm('MANAGE_BUSINESS_SETTINGS');
 
   const [form, setForm] = useState<SettingsFormData>({
     name: '',
@@ -108,6 +116,8 @@ export default function SettingsPage() {
   const [error, setError] = useState<string | null>(null);
   const [togglingMpesa, setTogglingMpesa] = useState(false);
   const [togglingGroupCheckout, setTogglingGroupCheckout] = useState(false);
+  const [gatewaySummary, setGatewaySummary] = useState<SafeTenantGatewaySummary | null>(null);
+  const [mpesaModalOpen, setMpesaModalOpen] = useState(false);
 
   // Logo upload state
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -149,9 +159,23 @@ export default function SettingsPage() {
       });
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
+        if (res.status === 409 && errData.code === 'MPESA_CREDENTIALS_REQUIRED') {
+          setMpesaModalOpen(true);
+        }
         throw new Error(errData.error || 'Failed to update M-Pesa integration status');
       }
       await refreshBusiness();
+      const gwRes = await fetch(
+        `/api/platform/mpesa?businessId=${encodeURIComponent(currentBusiness.id)}`,
+        {
+          headers: { Authorization: `Bearer ${token}`, 'x-business-id': currentBusiness.id },
+          cache: 'no-store',
+        }
+      ).catch(() => null);
+      if (gwRes?.ok) {
+        const gwJson = await gwRes.json().catch(() => null);
+        if (gwJson?.gateway) setGatewaySummary(gwJson.gateway);
+      }
     } catch (err: any) {
       setError(err.message || 'Failed to update M-Pesa integration status');
     } finally {
@@ -188,6 +212,30 @@ export default function SettingsPage() {
       setTogglingGroupCheckout(false);
     }
   };
+
+  useEffect(() => {
+    if (!currentBusiness?.id || !user) return;
+    let active = true;
+    user
+      .getIdToken()
+      .then((token) =>
+        fetch(`/api/platform/mpesa?businessId=${encodeURIComponent(currentBusiness.id)}`, {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'x-business-id': currentBusiness.id,
+          },
+          cache: 'no-store',
+        })
+      )
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json) => {
+        if (active && json?.gateway) setGatewaySummary(json.gateway as SafeTenantGatewaySummary);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [currentBusiness?.id, user]);
 
   useEffect(() => {
     if (currentBusiness) {
@@ -693,6 +741,14 @@ export default function SettingsPage() {
                           }`}
                         />
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => setMpesaModalOpen(true)}
+                        className="px-3 py-1.5 bg-[#087F5B] hover:bg-[#075E4A] text-white text-xs font-bold rounded-lg inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        <KeyRound className="w-3.5 h-3.5" />
+                        <span>{gatewaySummary?.configured ? 'Edit API Credentials' : 'Paste API Credentials'}</span>
+                      </button>
                       <Link
                         href="/platform"
                         className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-lg border border-slate-700 transition-colors"
@@ -703,7 +759,65 @@ export default function SettingsPage() {
                   </div>
                 )}
 
-                {isMpesaAllowed ? (
+                {gatewaySummary && (
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs bg-[#FDFBF7] border border-[#E2E5E2] rounded-xl p-3.5">
+                    <div>
+                      <span className="text-[10px] uppercase font-bold text-[#68736F] block">Credentials</span>
+                      <span className={`font-bold mt-0.5 inline-block ${gatewaySummary.configured ? 'text-emerald-700' : 'text-amber-700'}`}>
+                        {gatewaySummary.configured ? 'Configured (Encrypted)' : 'Not Configured Yet'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] uppercase font-bold text-[#68736F] block">API Keys</span>
+                      <span className="font-mono font-semibold text-[#17201D] mt-0.5 inline-block">
+                        {gatewaySummary.hasConsumerKey && gatewaySummary.hasConsumerSecret && gatewaySummary.hasPasskey
+                          ? 'Key • Secret • Passkey'
+                          : 'Incomplete'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] uppercase font-bold text-[#68736F] block">Channel</span>
+                      <span className="font-mono font-bold text-[#17201D] mt-0.5 inline-block">
+                        {gatewaySummary.transactionType === 'CustomerPayBillOnline' ? 'Paybill' : 'Buy Goods Till'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] uppercase font-bold text-[#68736F] block">Shortcode / Till</span>
+                      <span className="font-mono font-bold text-[#17201D] mt-0.5 inline-block">
+                        {gatewaySummary.configured ? (gatewaySummary.partyB || gatewaySummary.shortCode) : '—'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] uppercase font-bold text-[#68736F] block">Environment</span>
+                      <span className="font-mono font-bold uppercase text-[#17201D] mt-0.5 inline-block">
+                        {gatewaySummary.environment}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {!isPlatformAdmin && canManageGateway && currentBusiness && (
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-[#FDFBF7] border border-[#E2E5E2]">
+                    <div className="space-y-0.5">
+                      <p className="text-xs font-bold text-[#17201D]">
+                        Organization Daraja Credentials & Health Check
+                      </p>
+                      <p className="text-xs text-[#68736F]">
+                        Safely configure or test {currentBusiness.name}&apos;s isolated M-Pesa Consumer Key, Secret, Passkey, and Till/Paybill.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setMpesaModalOpen(true)}
+                      className="px-4 py-2 bg-[#174A3A] hover:bg-[#11382B] text-white text-xs font-bold rounded-xl inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 self-start sm:self-auto"
+                    >
+                      <KeyRound className="w-3.5 h-3.5" />
+                      <span>{gatewaySummary?.configured ? 'Manage Credentials & Test' : 'Configure M-Pesa API'}</span>
+                    </button>
+                  </div>
+                )}
+
+                {isMpesaAllowed && gatewaySummary?.configured !== false ? (
                   <div className="p-4 rounded-xl bg-emerald-50/70 border border-emerald-200 text-xs text-stone-700 space-y-2">
                     <div className="flex items-center justify-between flex-wrap gap-2">
                       <span className="font-bold text-emerald-900 flex items-center gap-1.5 text-sm">
@@ -711,20 +825,24 @@ export default function SettingsPage() {
                         Live M-Pesa Express (STK Push) Active
                       </span>
                       <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-white border border-emerald-200 text-emerald-800 font-semibold">
-                        CustomerBuyGoodsOnline • Production
+                        {(gatewaySummary?.transactionType || 'CustomerBuyGoodsOnline')} • {(gatewaySummary?.environment || 'production').toUpperCase()}
                       </span>
                     </div>
                     <p className="text-stone-600">
-                      Riders returning bikes on the Customer Portal can pay their exact computed fare directly via an M-Pesa PIN prompt on their phone. Verified Safaricom callbacks automatically record the M-Pesa receipt number, award PedalPoints, and reconcile shift totals.
+                      Riders returning bikes on the Customer Portal and staff at checkout can trigger automated M-Pesa prompts to this organization&apos;s dedicated account.
                     </p>
                   </div>
                 ) : (
-                  <div className="p-4 rounded-xl bg-stone-50 border border-stone-200 text-xs text-stone-600 space-y-1.5">
-                    <p className="font-semibold text-stone-800">
-                      M-Pesa STK Push is currently disabled for {currentBusiness?.name}.
+                  <div className="p-4 rounded-xl bg-amber-50/70 border border-amber-200 text-xs text-stone-700 space-y-1.5">
+                    <p className="font-semibold text-amber-950">
+                      {gatewaySummary?.configured === false
+                        ? `Daraja API credentials have not been pasted for ${currentBusiness?.name} yet.`
+                        : `M-Pesa STK Push is currently disabled for ${currentBusiness?.name}.`}
                     </p>
-                    <p>
-                      Customers and staff will use standard Cash / manual M-Pesa verification until a CycleFlow Super-Admin enables automated Daraja STK Push for this organization.
+                    <p className="text-amber-900/90">
+                      {gatewaySummary?.configured === false
+                        ? 'Customers and staff use Cash / Digital Wallet / manual reference recording until the CycleFlow Super-Admin pastes Daraja Consumer Key, Consumer Secret, Passkey, and Till/Paybill details.'
+                        : 'Customers and staff will use Cash / Digital Wallet / manual M-Pesa verification until a CycleFlow Super-Admin enables Daraja STK Push for this organization.'}
                     </p>
                   </div>
                 )}
@@ -1322,7 +1440,27 @@ export default function SettingsPage() {
               </div>
             </form>
           )}
+
+          {!loading && <IntelligencePolicyCard />}
         </div>
+
+        {canManageGateway && currentBusiness && (
+          <MpesaGatewayConfigModal
+            isOpen={mpesaModalOpen}
+            business={{
+              id: currentBusiness.id,
+              name: currentBusiness.name,
+              slug: currentBusiness.slug,
+              codePrefix: currentBusiness.codePrefix,
+            }}
+            initialGateway={gatewaySummary}
+            onClose={() => setMpesaModalOpen(false)}
+            onSaved={async (updatedGw) => {
+              setGatewaySummary(updatedGw);
+              await refreshBusiness();
+            }}
+          />
+        )}
       </SidebarLayout>
     </AdminGuard>
   );

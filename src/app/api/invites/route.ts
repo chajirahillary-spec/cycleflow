@@ -4,11 +4,18 @@ import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
 import { SITE_URL } from '@/lib/seo';
+import {
+  DEFAULT_ROLE_PERMISSIONS,
+  getStaffRoleTemplate,
+  normalizeBusinessRole,
+  validateDelegatedPermissions,
+} from '@/lib/permissions';
 
 export async function GET(req: NextRequest) {
   try {
     const { authContext, errorResponse } = await verifyApiAuth(req, {
-      requiredPermission: 'MANAGE_STAFF',
+      requiredAnyPermissions: ['MANAGE_STAFF', 'MANAGE_ACCESS_CONTROL'],
+      orgAccessMode: 'READ',
     });
     if (errorResponse) return errorResponse;
 
@@ -107,22 +114,49 @@ export async function POST(req: NextRequest) {
     });
     if (errorResponse) return errorResponse;
 
-    const { businessId, uid: callerUid, email: callerEmail } = authContext!;
+    const {
+      businessId,
+      uid: callerUid,
+      email: callerEmail,
+      role: callerRole,
+      roles: callerRoles,
+      effectivePermissions: callerPerms = [],
+      isPlatformAdmin,
+    } = authContext!;
+    const callerIsOwner =
+      callerRole === 'owner' || (Array.isArray(callerRoles) && callerRoles.includes('owner'));
     const body = await req.json();
     const {
       role = 'staff',
       roles,
+      roleTemplateId,
       customPermissions,
       useCustomPermissions,
       invitedEmail,
       expiresInDays = 7,
     } = body;
 
-    const validInviteRoles = ['owner', 'staff', 'rider'];
-
-    // Validate role
+    const validInviteRoles = ['owner', 'staff'];
     if (!validInviteRoles.includes(role)) {
       return NextResponse.json({ error: 'Invalid role specified. Must be owner or staff.' }, { status: 400 });
+    }
+
+    const template = getStaffRoleTemplate(typeof roleTemplateId === 'string' ? roleTemplateId : undefined);
+    const seedPerms: string[] = Array.isArray(customPermissions)
+      ? customPermissions
+      : template
+        ? template.permissions
+        : DEFAULT_ROLE_PERMISSIONS.staff;
+
+    const delegation = validateDelegatedPermissions({
+      actorIsOwner: callerIsOwner,
+      actorIsPlatformAdmin: isPlatformAdmin,
+      actorEffectivePermissions: callerPerms,
+      requestedRole: normalizeBusinessRole(role),
+      requestedPermissions: seedPerms,
+    });
+    if (!delegation.ok) {
+      return NextResponse.json({ error: delegation.error }, { status: 403 });
     }
 
     const normalizedRoles: string[] = Array.isArray(roles)
@@ -153,8 +187,19 @@ export async function POST(req: NextRequest) {
       businessSlug: bizData.slug || businessId,
       role,
       roles: normalizedRoles.length > 0 ? normalizedRoles : [role],
-      ...(Array.isArray(customPermissions) ? { customPermissions } : {}),
-      useCustomPermissions: Boolean(useCustomPermissions),
+      ...(template ? { roleTemplateId: template.id } : {}),
+      ...(role === 'staff'
+        ? (() => {
+            const useCustom =
+              typeof useCustomPermissions === 'boolean'
+                ? useCustomPermissions
+                : Boolean(template || Array.isArray(customPermissions));
+            return {
+              useCustomPermissions: useCustom,
+              customPermissions: useCustom ? delegation.sanitizedPermissions : [],
+            };
+          })()
+        : { useCustomPermissions: false, customPermissions: [] }),
       invitedEmail: invitedEmail ? String(invitedEmail).trim().toLowerCase() : null,
       invitedBy: callerUid,
       inviterName,
@@ -164,6 +209,22 @@ export async function POST(req: NextRequest) {
     };
 
     await adminDb!.collection('organizationInvites').doc(token).set(inviteDoc);
+
+    await adminDb!.collection('auditLogs').add({
+      businessId,
+      action: 'STAFF_INVITE_CREATED',
+      performedByUid: callerUid,
+      performedByEmail: callerEmail,
+      entityId: token,
+      details: {
+        role,
+        roleTemplateId: template?.id || null,
+        invitedEmail: inviteDoc.invitedEmail,
+        permissionsCount: delegation.sanitizedPermissions.length,
+      },
+      timestamp: FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
+    });
 
     const inviteUrl = `${SITE_URL}/join/${token}`;
 
@@ -177,5 +238,55 @@ export async function POST(req: NextRequest) {
   } catch (error: any) {
     console.error('Create invite error:', error);
     return NextResponse.json({ error: error.message || 'Failed to create organization invite' }, { status: 500 });
+  }
+}
+
+export async function DELETE(req: NextRequest) {
+  try {
+    const { authContext, errorResponse } = await verifyApiAuth(req, {
+      requiredPermission: 'REVOKE_STAFF_INVITE',
+    });
+    if (errorResponse) return errorResponse;
+
+    const { businessId, uid: callerUid, email: callerEmail } = authContext!;
+    const urlParams = new URL(req.url).searchParams;
+    const inviteId = (urlParams.get('inviteId') || urlParams.get('id') || '').trim();
+    if (!inviteId) {
+      return NextResponse.json({ error: 'Missing inviteId query parameter' }, { status: 400 });
+    }
+
+    const inviteRef = adminDb!.collection('organizationInvites').doc(inviteId);
+    const snap = await inviteRef.get();
+    if (!snap.exists || snap.data()?.businessId !== businessId) {
+      return NextResponse.json({ error: 'Invitation not found' }, { status: 404 });
+    }
+    if (snap.data()?.status !== 'pending') {
+      return NextResponse.json({ error: `Invitation is already '${snap.data()?.status}'.` }, { status: 409 });
+    }
+
+    await inviteRef.update({
+      status: 'revoked',
+      revokedByUid: callerUid,
+      revokedByEmail: callerEmail,
+      revokedAt: FieldValue.serverTimestamp(),
+    });
+
+    await adminDb!.collection('auditLogs').add({
+      businessId,
+      action: 'STAFF_INVITE_REVOKED',
+      performedByUid: callerUid,
+      performedByEmail: callerEmail,
+      entityId: inviteId,
+      details: { invitedEmail: snap.data()?.invitedEmail || null, role: snap.data()?.role || 'staff' },
+      timestamp: FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
+    });
+
+    return NextResponse.json({ success: true });
+  } catch (error: unknown) {
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : 'Failed to revoke invite' },
+      { status: 500 }
+    );
   }
 }

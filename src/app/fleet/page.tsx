@@ -37,6 +37,7 @@ import { useToast } from '@/context/ToastContext';
 
 const PrintableQRModal = dynamic(() => import('@/components/common/PrintableQRModal'), { ssr: false });
 const QRScannerModal = dynamic(() => import('@/components/common/QRScannerModal'), { ssr: false });
+const FleetIntelligencePanel = dynamic(() => import('@/components/fleet/FleetIntelligencePanel'), { ssr: false });
 
 const STATUS_FILTERS: { label: string; value: BikeStatus | 'ALL' | 'LOW_UTIL' }[] = [
   { label: 'All Fleet', value: 'ALL' },
@@ -58,10 +59,11 @@ export default function FleetPage() {
   const { bikes, bikesReady } = useOperationalData();
   const { showSuccess, showError } = useToast();
 
-  const isStaff = currentRole === 'staff';
+  const isStaff = !hasPerm('VIEW_FINANCIAL_METRICS');
   const { isRevealed, mask } = useFinancialPrivacy();
 
   const loading = !bikesReady && bikes.length === 0;
+  const [fleetView, setFleetView] = useState<'inventory' | 'intelligence'>('inventory');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<BikeStatus | 'ALL' | 'LOW_UTIL'>('ALL');
   const [sortBy, setSortBy] = useState<'bikeCode' | 'name' | 'totalRevenue' | 'totalRentals'>('bikeCode');
@@ -258,6 +260,39 @@ export default function FleetPage() {
             </div>
           </div>
 
+          {/* View Switcher (Inventory vs Fleet Intelligence) */}
+          {!isStaff && (
+            <div className="inline-flex items-center gap-1 p-1 bg-stone-100 rounded-xl border border-[#E2E5E2]">
+              <button
+                type="button"
+                onClick={() => setFleetView('inventory')}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                  fleetView === 'inventory'
+                    ? 'bg-white text-[#17201D] shadow-xs font-bold'
+                    : 'text-[#68736F] hover:text-[#17201D]'
+                }`}
+              >
+                Fleet Inventory ({totalFleetCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setFleetView('intelligence')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                  fleetView === 'intelligence'
+                    ? 'bg-white text-[#174A3A] shadow-xs font-bold'
+                    : 'text-[#68736F] hover:text-[#17201D]'
+                }`}
+              >
+                <TrendingUp className="w-3.5 h-3.5" />
+                Fleet Intelligence & Rankings
+              </button>
+            </div>
+          )}
+
+          {fleetView === 'intelligence' && !isStaff ? (
+            <FleetIntelligencePanel />
+          ) : (
+            <>
           {/* Quick Metrics Bar */}
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
             <div className="bg-white p-3.5 border border-[#E2E5E2] rounded-xl shadow-xs">
@@ -567,6 +602,8 @@ export default function FleetPage() {
                 </button>
               </div>
             </div>
+          )}
+            </>
           )}
 
           {/* Printable Fleet QR Stickers Modal */}

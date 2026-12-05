@@ -21,6 +21,7 @@ class HttpError extends Error {
 const ACTION_PERMISSION: Record<string, Permission> = {
   'confirm-leader-present': 'GROUP_CHECKOUT_RETURN',
   return: 'GROUP_CHECKOUT_RETURN',
+  'extend-return': 'UPDATE_BOOKING',
   'release-collateral': 'RELEASE_COLLATERAL',
   'report-lost': 'GROUP_CHECKOUT_REPORT_LOST',
 };
@@ -34,10 +35,11 @@ function isLeaderPresenceValid(group: DocumentData): boolean {
  * PATCH /api/group-checkouts/[id]
  *
  * Actions:
- *  - confirm-leader-present : station manager confirms the leader is physically here (and the ID matches).
- *  - return                 : returns the ticked bikes (only valid while the leader presence confirmation is fresh).
+ *  - confirm-leader-present : station manager confirms the leader is physically here (captures leaderArrivedAt).
+ *  - extend-return          : extends group & active child bookings expected return time with audit trail.
+ *  - return                 : returns the ticked bikes individually (supports partial returns, damaged/inspection/maintenance routing).
  *  - report-lost            : marks a bike as lost / unreturned and keeps the collateral held.
- *  - release-collateral     : hands the ID + items back once every bike is back and paid.
+ *  - release-collateral     : hands the ID + items back once every bike is accounted for and payment obligations are settled.
  */
 export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
   try {
@@ -46,7 +48,13 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
     const rateCheck = rateLimit(req, { limit: 60, windowMs: 60000, keyPrefix: 'group-checkout-patch' });
     if (!rateCheck.success) return createRateLimitResponse(rateCheck.reset);
 
-    const { authContext, errorResponse } = await verifyApiAuth(req);
+    const clonedBody = await req.clone().json().catch(() => ({}));
+    const preAction = typeof clonedBody?.action === 'string' ? clonedBody.action : '';
+    const isSettlementAction = ['confirm-leader-present', 'return', 'release-collateral', 'report-lost'].includes(preAction);
+
+    const { authContext, errorResponse } = await verifyApiAuth(req, {
+      orgAccessMode: isSettlementAction ? 'SETTLE_EXISTING_RENTAL' : 'OPERATION',
+    });
     if (errorResponse) return errorResponse;
 
     const body = await req.json();
@@ -98,13 +106,114 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
         throw new HttpError('Enter how many group members came back with the leader.', 400);
       }
 
+      let arrivedAtValue: FieldValue | Timestamp = FieldValue.serverTimestamp();
+      if (args.leaderArrivedAt) {
+        const parsedArrival = new Date(args.leaderArrivedAt);
+        if (isNaN(parsedArrival.getTime())) {
+          throw new HttpError('Invalid leader arrival timestamp.', 400);
+        }
+        if (parsedArrival.getTime() > Date.now() + 5 * 60 * 1000) {
+          throw new HttpError('Leader arrival time cannot be in the future.', 400);
+        }
+        arrivedAtValue = Timestamp.fromDate(parsedArrival);
+      }
+
       await groupRef.update({
         leaderPresentConfirmedBy: uid,
         leaderPresentConfirmedAt: FieldValue.serverTimestamp(),
+        leaderArrivedAt: group.leaderArrivedAt || arrivedAtValue,
         leaderPresentHeadcount: headcount,
         updatedAt: FieldValue.serverTimestamp(),
       });
       return NextResponse.json({ success: true, validForMinutes: LEADER_PRESENT_WINDOW_MINUTES });
+    }
+
+    // ── extend-return ─────────────────────────────────────────────────────────
+    if (action === 'extend-return') {
+      const group = await loadGroup();
+      if (group.status !== 'ACTIVE') {
+        throw new HttpError('Cannot extend expected return time for a closed group check-out.', 409);
+      }
+      if (!args.newExpectedReturnAt) {
+        throw new HttpError('Provide the new expected return date and time.', 400);
+      }
+      const nextExpected = new Date(args.newExpectedReturnAt);
+      if (isNaN(nextExpected.getTime())) {
+        throw new HttpError('Invalid expected return date and time.', 400);
+      }
+      const startedMs = group.startedAt?.toMillis?.() ?? 0;
+      if (startedMs && nextExpected.getTime() <= startedMs) {
+        throw new HttpError('New expected return time must be after group dispatch time.', 400);
+      }
+
+      const reason = String(args.reason || 'Authorized group return extension').trim().slice(0, 200);
+      const bookingIds: string[] = Array.isArray(group.bookingIds) ? group.bookingIds : [];
+
+      let extensionEntry: Record<string, any> | null = null;
+      await adminDb.runTransaction(async (transaction) => {
+        const freshGroupSnap = await transaction.get(groupRef);
+        const freshGroup = freshGroupSnap.data()!;
+        const bookingSnaps = await Promise.all(bookingIds.map((id) => transaction.get(bookingsCollection.doc(id))));
+
+        const prevTs = freshGroup.scheduledEndAt || freshGroup.originalScheduledEndAt || null;
+        const origTs =
+          freshGroup.originalScheduledEndAt ||
+          freshGroup.scheduledEndAt ||
+          Timestamp.fromDate(nextExpected);
+
+        extensionEntry = {
+          previousExpectedReturnAt: prevTs?.toDate ? prevTs.toDate().toISOString() : prevTs || null,
+          newExpectedReturnAt: nextExpected.toISOString(),
+          extendedBy: uid,
+          extendedByName: email || null,
+          extendedAt: new Date().toISOString(),
+          reason,
+        };
+
+        const groupHistory = Array.isArray(freshGroup.extensionHistory)
+          ? freshGroup.extensionHistory
+          : [];
+
+        transaction.update(groupRef, {
+          originalScheduledEndAt: origTs,
+          scheduledEndAt: Timestamp.fromDate(nextExpected),
+          extensionHistory: [...groupHistory, extensionEntry],
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+
+        for (const bSnap of bookingSnaps) {
+          if (!bSnap.exists) continue;
+          const bData = bSnap.data()!;
+          if (bData.bookingStatus !== 'ACTIVE') continue;
+          const bHistory = Array.isArray(bData.extensionHistory) ? bData.extensionHistory : [];
+          transaction.update(bSnap.ref, {
+            originalScheduledEndAt: bData.originalScheduledEndAt || origTs,
+            scheduledEndAt: Timestamp.fromDate(nextExpected),
+            extensionHistory: [...bHistory, extensionEntry],
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
+
+        const auditRef = adminDb!.collection('auditLogs').doc();
+        transaction.set(auditRef, {
+          id: auditRef.id,
+          businessId: freshGroup.businessId,
+          action: 'RETURN_EXTENSION',
+          performedByUid: uid,
+          performedByEmail: email || 'operator@cycleflow.com',
+          entityId: groupId,
+          details: {
+            groupCode: freshGroup.groupCode,
+            previousExpectedReturnAt: extensionEntry.previousExpectedReturnAt,
+            newExpectedReturnAt: extensionEntry.newExpectedReturnAt,
+            reason,
+          },
+          timestamp: FieldValue.serverTimestamp(),
+          createdAt: FieldValue.serverTimestamp(),
+        });
+      });
+
+      return NextResponse.json({ success: true, extension: extensionEntry });
     }
 
     // ── return ────────────────────────────────────────────────────────────────
@@ -119,7 +228,7 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
       }
 
       const items: any[] = Array.isArray(args.items) ? args.items : [];
-      if (items.length === 0) throw new HttpError('Tick at least one returned bike.', 400);
+      if (items.length === 0) throw new HttpError('Select at least one bike to check in.', 400);
       const groupBookingIds: string[] = group.bookingIds || [];
       const seen = new Set<string>();
       for (const it of items) {
@@ -136,13 +245,11 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
       if (paid && paymentMethod === 'mpesa' && !paymentReference) {
         throw new HttpError('Enter the M-Pesa transaction code for the group payment.', 400);
       }
-      const actualReturnAt = args.actualReturnAt || new Date().toISOString();
+      const fallbackReturnAt = args.actualReturnAt || new Date().toISOString();
 
-      // Reuse the battle-tested single-booking return logic (fare, payment ledger, bike status, customer stats).
       const authHeader = req.headers.get('authorization') || '';
       const businessHeader = req.headers.get('x-business-id') || callerBusinessId;
-      const results: Array<{ bookingId: string; ok: boolean; error?: string }> = [];
-      const entries: any[] = [];
+      const results: Array<{ bookingId: string; ok: boolean; error?: string; totalFare?: number }> = [];
 
       for (const it of items) {
         const bookingSnap = await bookingsCollection.doc(it.bookingId).get();
@@ -152,74 +259,88 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
           continue;
         }
 
+        const itemOutcome: 'RETURNED' | 'DAMAGED' | 'INSPECTION' =
+          it.outcome === 'DAMAGED'
+            ? 'DAMAGED'
+            : it.outcome === 'INSPECTION'
+            ? 'INSPECTION'
+            : 'RETURNED';
+        const itemReturnAt = it.actualReturnAt || fallbackReturnAt;
+
         const internalReq = new NextRequest(new URL(`/api/bookings/${it.bookingId}`, req.url), {
           method: 'PATCH',
           headers: {
             'Content-Type': 'application/json',
             Authorization: authHeader,
             'x-business-id': businessHeader,
-            // Separate rate-limit bucket per group so a large group can't exhaust the shared one.
             'x-forwarded-for': `group-return-${groupId}`,
           },
           body: JSON.stringify({
             action: 'return-bike',
-            returnCondition: it.returnCondition || 'Good condition',
+            returnCondition:
+              it.returnCondition ||
+              (itemOutcome === 'DAMAGED'
+                ? 'Damaged - Needs Repair'
+                : itemOutcome === 'INSPECTION'
+                ? 'Under Inspection'
+                : 'Good condition'),
+            returnStatus: itemOutcome,
+            requiresMaintenance:
+              it.requiresMaintenance === true ||
+              itemOutcome === 'DAMAGED' ||
+              itemOutcome === 'INSPECTION',
+            missingAccessories: Array.isArray(it.missingAccessories) ? it.missingAccessories : [],
             returnNotes: it.returnNotes || '',
-            actualReturnAt,
+            damageCategory: it.damageCategory || undefined,
+            damageSeverity: it.damageSeverity || undefined,
+            preExistingSuspected: Boolean(it.preExistingSuspected),
+            customerRelatedSuspected: Boolean(it.customerRelatedSuspected),
+            reportDamageIncident: itemOutcome !== 'RETURNED' || it.reportDamageIncident === true,
+            actualReturnAt: itemReturnAt,
             paid,
             damageFee: Number(it.damageFee) || 0,
             ...(paid ? { paymentMethod, paymentReference } : {}),
+            leaderPresentConfirmed: true,
           }),
         });
 
         const res = await bookingPatch(internalReq, { params: Promise.resolve({ id: it.bookingId }) } as any);
         const payload = await res.json().catch(() => ({}));
         if (res.ok) {
-          results.push({ bookingId: it.bookingId, ok: true });
-          entries.push({
+          results.push({
             bookingId: it.bookingId,
-            bikeId: booking.bikeId,
-            bikeCode: booking.bikeCode,
-            outcome: 'RETURNED',
-            condition: it.returnCondition || 'Good condition',
-            at: Timestamp.now(),
-            verifiedBy: uid,
+            ok: true,
+            totalFare: payload?.calculation?.totalFare ?? null,
           });
         } else {
           results.push({ bookingId: it.bookingId, ok: false, error: payload?.error || 'Return failed.' });
         }
       }
 
-      if (entries.length > 0) {
-        await adminDb.runTransaction(async (transaction) => {
-          const fresh = await transaction.get(groupRef);
-          const data = fresh.data()!;
-          const returns = [...(data.returns || []), ...entries];
-          transaction.update(groupRef, {
-            returns,
-            returnedCount: returns.filter((r: any) => r.outcome === 'RETURNED').length,
-            lostCount: returns.filter((r: any) => r.outcome === 'LOST').length,
-            updatedAt: FieldValue.serverTimestamp(),
-          });
-          const auditRef = adminDb!.collection('auditLogs').doc();
-          transaction.set(auditRef, {
+      const succeeded = results.filter((r) => r.ok);
+      if (succeeded.length > 0) {
+        const freshGroupSnap = await groupRef.get();
+        const freshGroup = freshGroupSnap.data();
+        if (freshGroup) {
+          const auditRef = adminDb.collection('auditLogs').doc();
+          await auditRef.set({
             id: auditRef.id,
-            businessId: data.businessId,
+            businessId: freshGroup.businessId,
             action: 'GROUP_CHECKOUT_RETURN',
             performedByUid: uid,
             performedByEmail: email || 'operator@cycleflow.com',
             entityId: groupId,
             details: {
-              groupCode: data.groupCode,
-              returnedBikeCodes: entries.map((e) => e.bikeCode),
-              headcountConfirmed: data.leaderPresentHeadcount ?? null,
+              groupCode: freshGroup.groupCode,
+              returnedBookingIds: succeeded.map((s) => s.bookingId),
+              headcountConfirmed: freshGroup.leaderPresentHeadcount ?? null,
               paid,
               paymentMethod: paid ? paymentMethod : null,
             },
             timestamp: FieldValue.serverTimestamp(),
             createdAt: FieldValue.serverTimestamp(),
           });
-        });
+        }
       }
 
       const failed = results.filter((r) => !r.ok);
@@ -246,27 +367,38 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
         const bikeRef = adminDb!.collection('bikes').doc(booking.bikeId);
         const data = groupSnap.data()!;
 
+        const existingReturns = (data.returns || []).filter((r: any) => r.bookingId !== args.bookingId);
         const returns = [
-          ...(data.returns || []),
+          ...existingReturns,
           {
             bookingId: args.bookingId,
             bikeId: booking.bikeId,
             bikeCode: booking.bikeCode,
+            participantId: booking.participantId || null,
+            participantName: booking.participantName || booking.customerName || null,
             outcome: 'LOST',
             condition: notes,
+            notes,
             at: Timestamp.now(),
             verifiedBy: uid,
           },
         ];
+        const allAccountedFor =
+          Array.isArray(data.bookingIds) &&
+          data.bookingIds.length > 0 &&
+          returns.length >= data.bookingIds.length;
+
         transaction.update(groupRef, {
           returns,
-          returnedCount: returns.filter((r: any) => r.outcome === 'RETURNED').length,
+          returnedCount: returns.filter((r: any) => r.outcome !== 'LOST').length,
           lostCount: returns.filter((r: any) => r.outcome === 'LOST').length,
+          ...(allAccountedFor && !data.completedAt ? { completedAt: FieldValue.serverTimestamp() } : {}),
           updatedAt: FieldValue.serverTimestamp(),
         });
         transaction.update(bookingRef, {
           bookingStatus: 'CANCELLED',
           cancellationType: 'admin_cancel',
+          returnConditionStatus: 'MISSING',
           returnNotes: `Reported lost under group ${data.groupCode}: ${notes}`,
           updatedAt: FieldValue.serverTimestamp(),
         });
@@ -296,7 +428,11 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
         throw new HttpError('Confirm the ID and items are being handed to the group leader in person.', 400);
       }
 
-      const bookingSnaps = await Promise.all((group.bookingIds || []).map((id: string) => bookingsCollection.doc(id).get()));
+      const [bookingSnaps, obligationsSnap] = await Promise.all([
+        Promise.all((group.bookingIds || []).map((id: string) => bookingsCollection.doc(id).get())),
+        adminDb.collection('paymentObligations').where('groupCheckoutId', '==', groupId).get(),
+      ]);
+
       const bookings = bookingSnaps.map((s) => s.data()).filter(Boolean) as DocumentData[];
       const lostEntries = (group.returns || []).filter((r: any) => r.outcome === 'LOST');
       const lostBookingIds = new Set(lostEntries.map((r: any) => r.bookingId));
@@ -306,40 +442,49 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
         throw new HttpError(
           `${stillOut.length} bike${stillOut.length > 1 ? 's are' : ' is'} still out (${stillOut
             .map((b) => b.bikeCode)
-            .join(', ')}). Collateral cannot be released.`,
-          409
-        );
-      }
-      const unpaid = bookings.filter((b) => !lostBookingIds.has(b.id) && b.paymentStatus !== 'PAID');
-      if (unpaid.length > 0) {
-        throw new HttpError(
-          `Payment is not settled for ${unpaid.length} bike${unpaid.length > 1 ? 's' : ''} (${unpaid
-            .map((b) => b.bikeCode)
-            .join(', ')}). Collateral cannot be released yet.`,
+            .join(', ')}). Check in or report missing bikes first.`,
           409
         );
       }
 
       const releaseNotes = String(args.notes || '').trim();
-      if (lostEntries.length > 0) {
-        // Releasing collateral while a bike is unaccounted for is an owner-level decision.
-        if (!hasAuthPermission(authContext!, 'MANAGE_BOOKINGS')) {
-          await logGroupCheckoutDenied(group.businessId || callerBusinessId, authContext!, {
-            permission: 'MANAGE_BOOKINGS',
-            action: 'release-collateral-with-lost-bikes',
-            groupCheckoutId: groupId,
-          });
-          throw new HttpError(
-            'A bike in this group was reported lost. Only an owner/manager can release the collateral.',
-            403
-          );
-        }
-        if (!releaseNotes) throw new HttpError('Add a note explaining why the collateral is being released.', 400);
+      const obligations = obligationsSnap.docs.map((d) => d.data());
+      const unpaidObligations = obligations.filter(
+        (ob) => ob.status !== 'PAID' && ob.status !== 'WAIVED'
+      );
+      const unpaidBookings = bookings.filter((b) => !lostBookingIds.has(b.id) && b.paymentStatus !== 'PAID');
+
+      const hasUnpaid = obligations.length > 0 ? unpaidObligations.length > 0 : unpaidBookings.length > 0;
+      if (hasUnpaid && !args.ownerOverrideUnpaid) {
+        const msg =
+          obligations.length > 0
+            ? `${unpaidObligations.length} payment obligation(s) still have unpaid balances. Settle all group obligations before releasing collateral.`
+            : `Payment is not settled for ${unpaidBookings.length} bike${unpaidBookings.length > 1 ? 's' : ''} (${unpaidBookings
+                .map((b) => b.bikeCode)
+                .join(', ')}). Collateral cannot be released yet.`;
+        throw new HttpError(msg, 409);
+      }
+
+      if ((lostEntries.length > 0 || (hasUnpaid && args.ownerOverrideUnpaid)) && !hasAuthPermission(authContext!, 'MANAGE_BOOKINGS')) {
+        await logGroupCheckoutDenied(group.businessId || callerBusinessId, authContext!, {
+          permission: 'MANAGE_BOOKINGS',
+          action: 'release-collateral-exception',
+          groupCheckoutId: groupId,
+        });
+        throw new HttpError(
+          'Only an owner/manager can authorize collateral release with missing bikes or unpaid balances.',
+          403
+        );
+      }
+
+      if ((lostEntries.length > 0 || (hasUnpaid && args.ownerOverrideUnpaid)) && !releaseNotes) {
+        throw new HttpError('Add an exception note explaining why collateral is being released early.', 400);
       }
 
       await adminDb.runTransaction(async (transaction) => {
         transaction.update(groupRef, {
           status: 'CLOSED',
+          completedAt: group.completedAt || FieldValue.serverTimestamp(),
           'collateral.releasedAt': FieldValue.serverTimestamp(),
           'collateral.releasedBy': uid,
           'collateral.releasedByEmail': email || null,
@@ -347,7 +492,6 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
           updatedAt: FieldValue.serverTimestamp(),
         });
 
-        // Also update all linked bookings with groupStatus: 'CLOSED' and collateralReleased: true
         for (const snap of bookingSnaps) {
           if (snap.exists) {
             transaction.update(snap.ref, {
@@ -387,16 +531,15 @@ export async function PATCH(req: NextRequest, ctx: { params: Promise<{ id: strin
       return NextResponse.json({ error: error.message }, { status: error.status });
     }
     console.error('Group checkout PATCH error:', error);
-    return NextResponse.json({ error: error.message || 'Group check-out action failed' }, { status: 500 });
+    return NextResponse.json({ error: error.message || 'Group checkout action failed' }, { status: 500 });
   }
 }
 
 /**
  * DELETE /api/group-checkouts/[id]
  *
- * Deletes a completed/closed group check-out record and its linked child bookings.
- * Requires MANAGE_BOOKINGS permission.
- * Cannot delete while any bike is still ACTIVE.
+ * Deletes an unsettled group check-out record and its linked child bookings.
+ * Requires DELETE_BOOKING permission and forbids removing financially settled/closed groups.
  */
 export async function DELETE(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
   try {
@@ -405,7 +548,13 @@ export async function DELETE(req: NextRequest, ctx: { params: Promise<{ id: stri
     const rateCheck = rateLimit(req, { limit: 30, windowMs: 60000, keyPrefix: 'group-checkout-delete' });
     if (!rateCheck.success) return createRateLimitResponse(rateCheck.reset);
 
-    const { authContext, errorResponse } = await verifyApiAuth(req);
+    const clonedBody = await req.clone().json().catch(() => ({}));
+    const preAction = typeof clonedBody?.action === 'string' ? clonedBody.action : '';
+    const isSettlementAction = ['confirm-leader-present', 'return', 'release-collateral', 'report-lost'].includes(preAction);
+
+    const { authContext, errorResponse } = await verifyApiAuth(req, {
+      orgAccessMode: isSettlementAction ? 'SETTLE_EXISTING_RENTAL' : 'OPERATION',
+    });
     if (errorResponse) return errorResponse;
 
     const viewDenied = await assertGroupPermissionOrLog(authContext!, 'GROUP_CHECKOUT_VIEW', {
@@ -414,7 +563,7 @@ export async function DELETE(req: NextRequest, ctx: { params: Promise<{ id: stri
     });
     if (viewDenied) return viewDenied;
 
-    const deleteDenied = await assertGroupPermissionOrLog(authContext!, 'MANAGE_BOOKINGS', {
+    const deleteDenied = await assertGroupPermissionOrLog(authContext!, 'DELETE_BOOKING', {
       action: 'delete-group-checkout',
       groupCheckoutId: groupId,
     });
@@ -437,7 +586,10 @@ export async function DELETE(req: NextRequest, ctx: { params: Promise<{ id: stri
     }
 
     const bookingsCollection = adminDb.collection('bookings');
-    const bookingSnaps = await Promise.all((group.bookingIds || []).map((id: string) => bookingsCollection.doc(id).get()));
+    const [bookingSnaps, obligationsSnap] = await Promise.all([
+      Promise.all((group.bookingIds || []).map((id: string) => bookingsCollection.doc(id).get())),
+      adminDb.collection('paymentObligations').where('groupCheckoutId', '==', groupId).get(),
+    ]);
     const bookings = bookingSnaps.map((s) => s.data()).filter(Boolean) as DocumentData[];
 
     const activeBikes = bookings.filter((b) => b.bookingStatus === 'ACTIVE');
@@ -448,7 +600,23 @@ export async function DELETE(req: NextRequest, ctx: { params: Promise<{ id: stri
       );
     }
 
-    // Delete group document and all linked child bookings in a batch
+    const hasFinancialActivity =
+      bookings.some(
+        (b) =>
+          b.paymentStatus === 'PAID' ||
+          b.bookingStatus === 'COMPLETED' ||
+          Number(b.paidCashAmount ?? b.cashAmountPaid ?? 0) > 0 ||
+          (Array.isArray(b.receiptIds) && b.receiptIds.length > 0)
+      ) ||
+      obligationsSnap.docs.some((d) => Number(d.data()?.paidAmount || 0) > 0);
+
+    if (hasFinancialActivity) {
+      return NextResponse.json(
+        { error: 'Cannot delete a group check-out that has completed rides, payments, or receipts. Historical financial records are preserved.' },
+        { status: 409 }
+      );
+    }
+
     const batch = adminDb.batch();
     batch.delete(groupRef);
     for (const snap of bookingSnaps) {
@@ -456,8 +624,10 @@ export async function DELETE(req: NextRequest, ctx: { params: Promise<{ id: stri
         batch.delete(snap.ref);
       }
     }
+    for (const obDoc of obligationsSnap.docs) {
+      batch.delete(obDoc.ref);
+    }
 
-    // Audit log
     const auditRef = adminDb.collection('auditLogs').doc();
     batch.set(auditRef, {
       id: auditRef.id,

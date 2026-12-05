@@ -53,7 +53,7 @@ const INVENTORY_PAGE_SIZE = 25;
 
 export default function InventoryPage() {
   const { user } = useAuth();
-  const { currentBusiness, formatCurrency } = useTenant();
+  const { currentBusiness, formatCurrency, hasPerm } = useTenant();
   const { showSuccess, showError, showInfo } = useToast();
   const { isRevealed, mask } = useFinancialPrivacy();
   const businessId = currentBusiness?.id;
@@ -179,55 +179,41 @@ export default function InventoryPage() {
     setSubmitting(true);
 
     try {
+      const token = await user?.getIdToken();
+      if (!token) throw new Error('Authentication required');
+
       const stock = parseInt(initialStock) || 0;
       const cost = parseFloat(unitCost) || 0;
       const price = parseFloat(sellingPrice) || cost;
       const reorder = parseInt(reorderLevel) || 5;
 
-      let status: 'OK' | 'LOW_STOCK' | 'OUT_OF_STOCK' = 'OK';
-      if (stock <= 0) status = 'OUT_OF_STOCK';
-      else if (stock <= reorder) status = 'LOW_STOCK';
-
-      if (editingItem) {
-        // Update existing item
-        const itemRef = doc(db, 'businesses', businessId, 'inventory', editingItem.id);
-        await updateDoc(itemRef, {
+      const res = await fetch('/api/inventory', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          action: 'save',
+          id: editingItem?.id || undefined,
           name: itemName.trim(),
           category,
+          initialStock: stock,
           unitCost: cost,
           sellingPrice: price,
           reorderLevel: reorder,
           location,
-          status,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        // Add new item
-        const newItem: Omit<InventoryItem, 'id'> = {
-          businessId,
-          name: itemName.trim(),
-          category,
-          openingStock: stock,
-          stockInTotal: 0,
-          stockOutTotal: 0,
-          remainingStock: stock,
-          unitCost: cost,
-          sellingPrice: price,
-          reorderLevel: reorder,
-          status,
-          location,
-          createdAt: serverTimestamp() as any,
-          updatedAt: serverTimestamp() as any,
-        };
-        await addDoc(collection(db, 'businesses', businessId, 'inventory'), newItem);
-      }
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to save inventory item');
 
       setItemModalOpen(false);
       resetForm();
       showSuccess(editingItem ? 'Item updated successfully.' : 'Item added to inventory.');
     } catch (err) {
       console.error('Failed to save item:', err);
-      showError('Error saving inventory item. Please try again.');
+      showError(err instanceof Error ? err.message : 'Error saving inventory item. Please try again.');
     } finally {
       setSubmitting(false);
     }
@@ -240,85 +226,35 @@ export default function InventoryPage() {
     setSubmitting(true);
 
     try {
+      const token = await user?.getIdToken();
+      if (!token) throw new Error('Authentication required');
+
       const qty = parseInt(restockQty) || 0;
       const cost = parseFloat(restockCost) || selectedRestockItem.unitCost || 0;
-      const totalCost = qty * cost;
-      const todayStr = getKenyaDateString();
 
-      let linkedExpenseId: string = '';
-
-      // 1. Auto-create Expense if checked
-      if (autoLogExpense && totalCost > 0) {
-        const expCode = `EXP-${Math.floor(1000 + Math.random() * 9000)}`;
-        const expDoc = await addDoc(collection(db, 'businesses', businessId, 'expenses'), {
-          businessId,
-          expenseCode: expCode,
-          date: serverTimestamp(),
-          dateStr: todayStr,
-          item: `Restock: ${selectedRestockItem.name}`,
-          category: 'Stock',
+      const res = await fetch('/api/inventory', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          action: 'restock',
+          itemId: selectedRestockItem.id,
           quantity: qty,
-          unitPrice: cost,
-          amount: totalCost,
-          note: `Auto-logged from Inventory Restock (${qty} units @ KES ${cost})`,
-          linkedInventoryId: selectedRestockItem.id,
-          recordedBy: user?.displayName || user?.email || 'Staff',
-          createdAt: serverTimestamp(),
-        });
-        linkedExpenseId = expDoc.id;
-      }
-
-      // 2. Add to stock_in_log
-      await addDoc(collection(db, 'businesses', businessId, 'stock_in_log'), {
-        businessId,
-        date: serverTimestamp(),
-        dateStr: todayStr,
-        inventoryItemId: selectedRestockItem.id,
-        itemName: selectedRestockItem.name,
-        quantityAdded: qty,
-        unitCost: cost,
-        totalCost,
-        linkedExpenseId: linkedExpenseId || '',
-        recordedBy: user?.displayName || user?.email || 'Staff',
-        createdAt: serverTimestamp(),
-      });
-
-      // 3. Update inventory document
-      const itemRef = doc(db, 'businesses', businessId, 'inventory', selectedRestockItem.id);
-      const newRemaining = selectedRestockItem.remainingStock + qty;
-      let newStatus: 'OK' | 'LOW_STOCK' | 'OUT_OF_STOCK' = 'OK';
-      if (newRemaining <= 0) newStatus = 'OUT_OF_STOCK';
-      else if (newRemaining <= selectedRestockItem.reorderLevel) newStatus = 'LOW_STOCK';
-
-      await updateDoc(itemRef, {
-        remainingStock: increment(qty),
-        stockInTotal: increment(qty),
-        unitCost: cost,
-        status: newStatus,
-        updatedAt: serverTimestamp(),
-      });
-
-      // 4. Log Audit Event
-      await logAuditEvent({
-        businessId,
-        action: 'INVENTORY_RESTOCK',
-        performedByUid: user?.uid || 'anonymous',
-        performedByEmail: user?.email || 'unknown',
-        entityId: selectedRestockItem.id,
-        details: {
-          item: selectedRestockItem.name,
-          quantityAdded: qty,
           unitCost: cost,
-          totalCost,
-        }
+          autoLogExpense,
+        }),
       });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to restock item');
 
       setRestockModalOpen(false);
       setSelectedRestockItem(null);
       showSuccess('Stock replenished successfully.');
     } catch (err) {
       console.error('Failed to restock item:', err);
-      showError('Error restocking item. Please try again.');
+      showError(err instanceof Error ? err.message : 'Error restocking item. Please try again.');
     } finally {
       setSubmitting(false);
     }
@@ -328,11 +264,18 @@ export default function InventoryPage() {
     if (!businessId) return;
     if (!confirm(`Are you sure you want to delete ${name} from inventory?`)) return;
     try {
-      await deleteDoc(doc(db, 'businesses', businessId, 'inventory', itemId));
+      const token = await user?.getIdToken();
+      if (!token) throw new Error('Authentication required');
+      const res = await fetch(`/api/inventory?id=${encodeURIComponent(itemId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to delete item');
       showSuccess('Item deleted from inventory.');
     } catch (err) {
       console.error('Failed to delete item:', err);
-      showError('Error deleting item. Please try again.');
+      showError(err instanceof Error ? err.message : 'Error deleting item. Please try again.');
     }
   };
 
@@ -402,23 +345,27 @@ export default function InventoryPage() {
               <p className="text-[13px] text-[#68736F]">Track workshop spare parts, retail consumables, valuations, and automated reorder alerts.</p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                onClick={exportCSV}
-                className="inline-flex items-center justify-center px-3.5 py-2 rounded-xl text-sm font-semibold text-stone-700 bg-white border border-stone-200 hover:bg-stone-50 transition-all shadow-xs gap-2 cursor-pointer"
-              >
-                <Download className="w-4 h-4 text-[#087F5B]" />
-                Export CSV
-              </button>
-              <button
-                onClick={() => {
-                  resetForm();
-                  setItemModalOpen(true);
-                }}
-                className="inline-flex items-center justify-center px-4 py-2 rounded-xl text-sm font-semibold text-white bg-[#087F5B] hover:bg-[#075E4A] transition-all shadow-xs gap-2 cursor-pointer"
-              >
-                <Plus className="w-4 h-4" />
-                Add Item
-              </button>
+              {hasPerm('EXPORT_DATA') && (
+                <button
+                  onClick={exportCSV}
+                  className="inline-flex items-center justify-center px-3.5 py-2 rounded-xl text-sm font-semibold text-stone-700 bg-white border border-stone-200 hover:bg-stone-50 transition-all shadow-xs gap-2 cursor-pointer"
+                >
+                  <Download className="w-4 h-4 text-[#087F5B]" />
+                  Export CSV
+                </button>
+              )}
+              {hasPerm('MANAGE_INVENTORY') && (
+                <button
+                  onClick={() => {
+                    resetForm();
+                    setItemModalOpen(true);
+                  }}
+                  className="inline-flex items-center justify-center px-4 py-2 rounded-xl text-sm font-semibold text-white bg-[#087F5B] hover:bg-[#075E4A] transition-all shadow-xs gap-2 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  Add Item
+                </button>
+              )}
             </div>
           </div>
 
@@ -675,34 +622,36 @@ export default function InventoryPage() {
                               </span>
                             </td>
                             <td className="px-4 py-3 whitespace-nowrap text-right sticky right-0 bg-white group-hover:bg-stone-50 shadow-[-4px_0_6px_-2px_rgba(0,0,0,0.05)]">
-                              <div className="flex items-center justify-end gap-1.5">
-                                <button
-                                  onClick={() => {
-                                    setSelectedRestockItem(item);
-                                    setRestockCost(String(item.unitCost));
-                                    setRestockModalOpen(true);
-                                  }}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-emerald-50 text-[#087F5B] hover:bg-emerald-100 border border-emerald-200 rounded-lg text-xs font-bold cursor-pointer transition-colors shadow-2xs"
-                                  title="Add Stock"
-                                >
-                                  <Plus className="w-3.5 h-3.5" />
-                                  <span>Restock</span>
-                                </button>
-                                <button
-                                  onClick={() => openEditModal(item)}
-                                  className="p-1.5 text-stone-400 hover:text-stone-700 hover:bg-stone-100 rounded-lg transition-colors cursor-pointer"
-                                  title="Edit Item"
-                                >
-                                  <Edit2 className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  onClick={() => handleDeleteItem(item.id, item.name)}
-                                  className="p-1.5 text-stone-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
-                                  title="Delete Item"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
+                              {hasPerm('MANAGE_INVENTORY') && (
+                                <div className="flex items-center justify-end gap-1.5">
+                                  <button
+                                    onClick={() => {
+                                      setSelectedRestockItem(item);
+                                      setRestockCost(String(item.unitCost));
+                                      setRestockModalOpen(true);
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-emerald-50 text-[#087F5B] hover:bg-emerald-100 border border-emerald-200 rounded-lg text-xs font-bold cursor-pointer transition-colors shadow-2xs"
+                                    title="Add Stock"
+                                  >
+                                    <Plus className="w-3.5 h-3.5" />
+                                    <span>Restock</span>
+                                  </button>
+                                  <button
+                                    onClick={() => openEditModal(item)}
+                                    className="p-1.5 text-stone-400 hover:text-stone-700 hover:bg-stone-100 rounded-lg transition-colors cursor-pointer"
+                                    title="Edit Item"
+                                  >
+                                    <Edit2 className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    onClick={() => handleDeleteItem(item.id, item.name)}
+                                    className="p-1.5 text-stone-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                                    title="Delete Item"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              )}
                             </td>
                           </tr>
                         );

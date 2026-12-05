@@ -2,19 +2,24 @@ import { NextRequest, NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { Timestamp } from 'firebase-admin/firestore';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
+import { getLoyaltyConfig } from '@/lib/loyaltyEngine';
 
-const POINTS_TO_KES = 0.5; // 1 pt = KES 0.50 cost to platform when redeemed
-const FREE_HOUR_KES = 50;  // 1 free hour = KES 50 cost (1hr at KES 50/hr)
+const FREE_HOUR_KES = 50;
 
 export async function GET(req: NextRequest) {
   try {
-    const { authContext, errorResponse } = await verifyApiAuth(req);
+    const { authContext, errorResponse } = await verifyApiAuth(req, {
+      requiredPermission: 'VIEW_FINANCIAL_METRICS',
+      orgAccessMode: 'READ',
+    });
     if (errorResponse) return errorResponse;
 
     const { businessId } = authContext!;
     if (!businessId) {
       return NextResponse.json({ error: 'Business ID is required' }, { status: 400 });
     }
+    const loyaltyCfg = await getLoyaltyConfig(businessId).catch(() => null);
+    const POINTS_TO_KES = loyaltyCfg?.conversion?.kesPerPoint ?? 0.5;
 
     if (!adminDb) {
       return NextResponse.json({ error: 'Database not initialized' }, { status: 500 });

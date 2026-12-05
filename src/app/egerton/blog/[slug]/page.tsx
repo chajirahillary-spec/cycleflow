@@ -10,13 +10,19 @@ import {
   Tag,
   Camera,
 } from 'lucide-react';
-import { getBlogPostBySlug, fetchCmsContent } from '@/lib/cms/egertonCmsService';
+import { fetchServerBlogPostBySlug, fetchServerCmsContent } from '@/lib/cms/serverCmsService';
 import { DEFAULT_BLOG_CONTENT } from '@/lib/cms/defaultContent';
 import { BlogPostItem, GalleryMediaItem } from '@/lib/cms/types';
 import { sanitizeCmsImageUrl } from '@/lib/cms/imagePolicy';
 import { fetchTenantGalleryImages } from '@/lib/cms/serverGallery';
 import PageHero from '@/components/public/PageHero';
 import BlogDetailClientActions from './_components/BlogDetailClientActions';
+import {
+  BlogDetailCmsSync,
+  BlogDetailEditablePostField,
+  BlogDetailEditableSharedText,
+  BlogDetailBottomNav,
+} from './_components/BlogDetailCmsWidgets';
 import BlogReadingProgressAndToc, {
   ArticleHeadingItem,
 } from './_components/BlogReadingProgressAndToc';
@@ -30,7 +36,7 @@ export async function generateMetadata({ params, searchParams }: PageProps): Pro
   const { slug } = await params;
   const sParams = searchParams ? await searchParams : {};
   const isPreview = sParams.preview === 'true';
-  const post = await getBlogPostBySlug(slug, 'egerton', isPreview);
+  const post = await fetchServerBlogPostBySlug(slug, 'egerton', isPreview);
 
   if (!post) {
     return {
@@ -330,8 +336,8 @@ export default async function EgertonBlogPostPage({ params, searchParams }: Page
   const sParams = searchParams ? await searchParams : {};
   const isPreview = sParams.preview === 'true';
 
-  // Retrieve post from Firestore (with automatic fallback to curated defaults)
-  let post: BlogPostItem | null = await getBlogPostBySlug(slug, 'egerton', isPreview);
+  // Retrieve post from Firestore via Admin SDK (with automatic fallback to curated defaults)
+  let post: BlogPostItem | null = await fetchServerBlogPostBySlug(slug, 'egerton', isPreview);
 
   if (!post) {
     post =
@@ -346,8 +352,8 @@ export default async function EgertonBlogPostPage({ params, searchParams }: Page
 
   // Retrieve related posts & Firebase Gallery media in parallel
   const [allBlogContent, galleryContent, serverGallery] = await Promise.all([
-    fetchCmsContent('blog', { orgId: 'egerton', preview: isPreview }),
-    fetchCmsContent('gallery', { orgId: 'egerton', preview: isPreview }),
+    fetchServerCmsContent('blog', { orgId: 'egerton', preview: isPreview }),
+    fetchServerCmsContent('gallery', { orgId: 'egerton', preview: isPreview }),
     fetchTenantGalleryImages('egerton', 'egerton').catch(() => []),
   ]);
 
@@ -383,8 +389,13 @@ export default async function EgertonBlogPostPage({ params, searchParams }: Page
 
   return (
     <article className="w-full min-h-screen bg-[#FFF8EF] pb-24">
+      <BlogDetailCmsSync postSlug={post.slug} />
+
       {/* ── 1. EDITORIAL COVER HERO ── */}
       <PageHero
+        cmsPageKey="blog"
+        cmsImagePath="heroBackgroundImage"
+        cmsSlidesPath="heroSlides"
         variant="article-cover"
         placement="blog_hero"
         directImageUrl={safePostCover || safeBlogHero}
@@ -401,9 +412,13 @@ export default async function EgertonBlogPostPage({ params, searchParams }: Page
       >
         <div className="max-w-3xl">
           <div className="flex flex-wrap items-center gap-3 mb-4">
-            <span className="px-3.5 py-1 rounded-full bg-[#F47A20] text-white text-xs font-bold uppercase tracking-wider shadow-sm">
-              {post.category}
-            </span>
+            <BlogDetailEditablePostField
+              postSlug={post.slug}
+              field="category"
+              fallback={post.category}
+              label="Article Category"
+              className="px-3.5 py-1 rounded-full bg-[#F47A20] text-white text-xs font-bold uppercase tracking-wider shadow-sm"
+            />
             <div className="flex items-center gap-3 text-xs text-[#E2EFE7]/90">
               <span className="flex items-center gap-1.5">
                 <Calendar className="w-3.5 h-3.5 text-[#F47A20]" />
@@ -417,14 +432,25 @@ export default async function EgertonBlogPostPage({ params, searchParams }: Page
             </div>
           </div>
 
-          <h1 className="text-2xl xs:text-3xl sm:text-4xl md:text-5xl font-extrabold text-white tracking-tight leading-[1.15] mb-3 drop-shadow-sm">
-            {post.title}
-          </h1>
+          <BlogDetailEditablePostField
+            postSlug={post.slug}
+            field="title"
+            fallback={post.title}
+            label="Article Title"
+            as="h1"
+            className="text-2xl xs:text-3xl sm:text-4xl md:text-5xl font-extrabold text-white tracking-tight leading-[1.15] mb-3 drop-shadow-sm"
+          />
 
           {post.subtitle && (
-            <p className="text-base sm:text-lg md:text-xl font-medium text-[#E2EFE7]/90 leading-relaxed max-w-2xl">
-              {post.subtitle}
-            </p>
+            <BlogDetailEditablePostField
+              postSlug={post.slug}
+              field="subtitle"
+              fallback={post.subtitle}
+              label="Article Subtitle"
+              isMultiline
+              as="p"
+              className="text-base sm:text-lg md:text-xl font-medium text-[#E2EFE7]/90 leading-relaxed max-w-2xl"
+            />
           )}
         </div>
       </PageHero>
@@ -468,12 +494,20 @@ export default async function EgertonBlogPostPage({ params, searchParams }: Page
               </div>
             )}
             <div className="flex flex-col">
-              <span className="text-sm font-bold text-[#0F3628]">
-                {post.authorName}
-              </span>
-              <span className="text-xs text-[#77796F]">
-                {post.authorRole}
-              </span>
+              <BlogDetailEditablePostField
+                postSlug={post.slug}
+                field="authorName"
+                fallback={post.authorName}
+                label="Author Name"
+                className="text-sm font-bold text-[#0F3628]"
+              />
+              <BlogDetailEditablePostField
+                postSlug={post.slug}
+                field="authorRole"
+                fallback={post.authorRole}
+                label="Author Role"
+                className="text-xs text-[#77796F]"
+              />
             </div>
           </div>
 
@@ -529,9 +563,17 @@ export default async function EgertonBlogPostPage({ params, searchParams }: Page
                 &bull; {post.authorRole}
               </span>
             </div>
-            <p className="text-xs sm:text-sm text-[#555A50] leading-relaxed">
-              Contributing rider and writer for Egerton Campus Cruisers. Passioned about trail scout logistics, sustainable campus transit, and training new riders in the Rift Valley highlands.
-            </p>
+            <BlogDetailEditableSharedText
+              path="detailAuthorBioText"
+              label="Editorial Contributor Bio"
+              fallback={
+                allBlogContent.detailAuthorBioText ||
+                'Contributing rider and writer for Egerton Campus Cruisers. Passioned about trail scout logistics, sustainable campus transit, and training new riders in the Rift Valley highlands.'
+              }
+              isMultiline
+              as="p"
+              className="text-xs sm:text-sm text-[#555A50] leading-relaxed"
+            />
           </div>
         </div>
       </section>
@@ -541,18 +583,34 @@ export default async function EgertonBlogPostPage({ params, searchParams }: Page
         <section className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 pt-10 border-t border-[#E5D6C1]">
           <div className="flex items-center justify-between mb-8">
             <div>
-              <h2 className="text-xl sm:text-2xl font-bold text-[#0F3628] tracking-tight">
-                More Stories from the Highlands
-              </h2>
-              <p className="text-xs sm:text-sm text-[#77796F] mt-1">
-                Explore related trails, maintenance guides, and community rider spotlights.
-              </p>
+              <BlogDetailEditableSharedText
+                path="detailRelatedHeading"
+                label="Related Stories Heading"
+                fallback={allBlogContent.detailRelatedHeading || 'More Stories from the Highlands'}
+                as="h2"
+                className="text-xl sm:text-2xl font-bold text-[#0F3628] tracking-tight"
+              />
+              <BlogDetailEditableSharedText
+                path="detailRelatedSubheading"
+                label="Related Stories Subtitle"
+                fallback={
+                  allBlogContent.detailRelatedSubheading ||
+                  'Explore related trails, maintenance guides, and community rider spotlights.'
+                }
+                isMultiline
+                as="p"
+                className="text-xs sm:text-sm text-[#77796F] mt-1"
+              />
             </div>
             <Link
               href="/egerton/blog"
               className="text-xs sm:text-sm font-semibold text-[#174D3A] hover:text-[#F47A20] flex items-center gap-1 transition-colors"
             >
-              <span>View All</span>
+              <BlogDetailEditableSharedText
+                path="detailRelatedAllText"
+                label="View All Stories Label"
+                fallback={allBlogContent.detailRelatedAllText || 'View All'}
+              />
               <ArrowRight className="w-4 h-4" />
             </Link>
           </div>
@@ -606,15 +664,7 @@ export default async function EgertonBlogPostPage({ params, searchParams }: Page
       )}
 
       {/* ── 7. BACK TO BLOG NAVIGATION ── */}
-      <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 mt-16 text-center">
-        <Link
-          href="/egerton/blog"
-          className="inline-flex items-center gap-2 px-6 py-3 rounded-full bg-[#174D3A] hover:bg-[#0F3628] text-white text-xs sm:text-sm font-semibold uppercase tracking-wider transition-colors shadow-md"
-        >
-          <ArrowLeft className="w-4 h-4" />
-          <span>Back to All Stories &amp; Guides</span>
-        </Link>
-      </div>
+      <BlogDetailBottomNav fallbackLabel="Back to All Stories & Guides" />
     </article>
   );
 }

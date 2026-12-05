@@ -60,7 +60,9 @@ function rgbToColorName(r: number, g: number, b: number): string {
 
 export async function POST(req: NextRequest) {
   try {
-    const { authContext, errorResponse } = await verifyApiAuth(req);
+    const { errorResponse } = await verifyApiAuth(req, {
+      requiredPermission: 'MANAGE_FLEET',
+    });
     if (errorResponse) return errorResponse;
 
     if (!adminDb) {

@@ -1,170 +1,161 @@
 /**
- * CycleFlow Loyalty Points Live Meter
- *
- * Pure client-safe helper — no Firebase, no async.
- * Mirrors the fare engine so points update second-by-second
- * alongside the live fare meter.
- *
- * Business rules (unified with loyaltyEngine):
- *   - Daily ride  -> 60 pts flat, awarded once ride is paid
- *   - Hourly ride -> Pro-rata per minute: Math.round((effectiveMins / 60) * hourlyRatePoints)
- *                    Minimum 5 minutes and (> KES 5 if paid amount provided) -> min 1 pt
- *                    Capped at MAX_RIDE_POINTS (60 pts) and paid duration (+15 min buffer)
+ * Authoritative client-and-server-safe Loyalty Points formula engine.
+ * Zero Firebase / Admin SDK dependencies so UI and backend share identical arithmetic.
  */
 
-export interface LivePointsResult {
-  /** Points that will be awarded when this ride is settled */
+export const MAX_RIDE_POINTS = 60;
+export const HOURLY_POINTS_RATE = 10;
+export const DAILY_RIDE_POINTS = 60;
+export const DEFAULT_KES_PER_POINT = 0.5; // 100 points = KES 50 (2 points = KES 1)
+export const DEFAULT_MIN_POINTS_TO_REDEEM = 2;
+
+export interface LoyaltyConversionConfig {
+  /** Monetary value (KES) of 1 loyalty point (e.g. 0.5 => 100 pts = KES 50; 0.1 => 100 pts = KES 10). */
+  kesPerPoint: number;
+  /** Minimum integer points needed per redemption (defaults to points for KES 1). */
+  minPointsToRedeem?: number;
+}
+
+export interface LivePointsProgress {
   pointsEarned: number;
-  /** Elapsed minutes until the next point milestone (null if already maxed) */
-  minutesToNextMilestone: number | null;
-  /** Human-readable label for the meter */
-  label: string;
-  /** Whether the points are at the cap (60) */
+  estimatedPoints: number;
+  pointsPerMinute: number;
+  minutesCompleted: number;
+  minutesRemaining: number;
+  minutesToNextMilestone: number;
+  percentProgress: number;
+  nextMilestonePoints: number;
+  isDaily: boolean;
   isCapped: boolean;
-  /** How many full hours have been completed */
+  label: string;
   completedHours: number;
 }
 
+export function resolveEffectiveKesPerPoint(
+  explicitKesPerPoint?: number | null
+): number {
+  const n = Number(explicitKesPerPoint);
+  if (Number.isFinite(n) && n > 0 && n <= 100) {
+    return Number(n.toFixed(6));
+  }
+  return DEFAULT_KES_PER_POINT;
+}
+
 /**
- * Maximum points earnable per ride (daily flat or hourly cap).
- * Represents 6 hrs x 10 pts/hr = 60 pts = KES 300 daily rate equivalence.
+ * Compute authoritative earned points for a completed & PAID ride.
  */
-export const MAX_RIDE_POINTS = 60;
-
-/** Points awarded per completed rental hour (hourly rides) */
-export const HOURLY_POINTS_RATE = 10;
-
-/** Points awarded for any full-day ride (flat, regardless of actual hours) */
-export const DAILY_RIDE_POINTS = 60;
-
-export interface RidePointsFormulaParams {
+export function computeRidePoints(params: {
   durationMinutes: number;
-  rentalType?: string;
   isDaily?: boolean;
+  rentalType?: string;
   hourlyRatePoints?: number;
   dailyRatePoints?: number;
   amountPaid?: number | null;
   totalFare?: number | null;
   hourlyRate?: number | null;
-}
+}): number {
+  const hasExplicitPaid = params.amountPaid !== undefined || params.totalFare !== undefined;
+  const effectivePaid = Number(params.amountPaid ?? params.totalFare ?? 0);
+  if (hasExplicitPaid && effectivePaid <= 5) return 0;
 
-/**
- * Single authoritative pure formula for ride loyalty points across UI live meters and server engine.
- */
-export function computeRidePoints(params: RidePointsFormulaParams): number {
-  const { durationMinutes, rentalType, isDaily, amountPaid, totalFare, hourlyRate } = params;
-  const isDailyRental = isDaily === true || rentalType === 'daily';
-
-  const effectivePaid = amountPaid ?? totalFare;
-  if (effectivePaid !== undefined && effectivePaid !== null && effectivePaid <= 5) {
-    return 0;
+  const isDailyRide = params.isDaily ?? params.rentalType === 'daily';
+  if (isDailyRide) {
+    return Math.min(MAX_RIDE_POINTS, Math.max(0, Math.round(params.dailyRatePoints ?? DAILY_RIDE_POINTS)));
   }
 
-  const dailyPoints = params.dailyRatePoints ?? DAILY_RIDE_POINTS;
-  if (isDailyRental) {
-    return dailyPoints;
-  }
-
-  const mins = Math.max(0, Math.round(durationMinutes || 0));
+  const mins = Math.max(0, Math.round(params.durationMinutes || 0));
   if (mins < 5) return 0;
 
   let effectiveMins = mins;
-  const rate = hourlyRate || 50;
-  if (effectivePaid && effectivePaid > 0 && rate > 0) {
+  if (hasExplicitPaid) {
+    const rate = Math.max(20, Number(params.hourlyRate) || 50);
     const maxPaidMins = Math.round((effectivePaid / rate) * 60) + 15;
-    if (mins > maxPaidMins) {
-      effectiveMins = maxPaidMins;
-    }
+    effectiveMins = Math.min(mins, Math.max(5, maxPaidMins));
   }
 
   const hourlyPts = params.hourlyRatePoints ?? HOURLY_POINTS_RATE;
-  const rawPoints = Math.round((effectiveMins / 60) * hourlyPts);
-  const awarded = Math.max(1, rawPoints);
-
-  return Math.min(MAX_RIDE_POINTS, awarded);
+  const earned = Math.round((effectiveMins / 60) * hourlyPts);
+  return Math.min(MAX_RIDE_POINTS, Math.max(1, earned));
 }
 
-/**
- * Calculate live loyalty points preview for a ride in progress using the exact same pro-rata
- * formula as `calculateRideLoyaltyPoints` in `loyaltyEngine.ts`.
- *
- * @param elapsedMinutes  - Total elapsed ride minutes (real-time, from server-authoritative start)
- * @param isDaily         - Whether this is a daily flat-rate booking
- * @param hourlyPtsRate   - Admin-configured points per hour (default: 10)
- */
 export function calculateLivePoints(
   elapsedMinutes: number,
   isDaily: boolean,
   hourlyPtsRate: number = HOURLY_POINTS_RATE
-): LivePointsResult {
+): LivePointsProgress {
   if (isDaily) {
     return {
       pointsEarned: DAILY_RIDE_POINTS,
-      minutesToNextMilestone: null,
-      label: `${DAILY_RIDE_POINTS} pts — awarded once ride is paid`,
+      estimatedPoints: DAILY_RIDE_POINTS,
+      pointsPerMinute: 0,
+      minutesCompleted: Math.max(0, Math.round(elapsedMinutes)),
+      minutesRemaining: 0,
+      minutesToNextMilestone: 0,
+      percentProgress: 100,
+      nextMilestonePoints: DAILY_RIDE_POINTS,
+      isDaily: true,
       isCapped: true,
-      completedHours: 0,
+      label: `${DAILY_RIDE_POINTS} pts (Daily Flat Bonus)`,
+      completedHours: 1,
     };
   }
 
-  const mins = Math.max(0, Math.floor(elapsedMinutes));
-  const completedHours = Math.floor(mins / 60);
-  const pointsEarned = computeRidePoints({
-    durationMinutes: mins,
-    isDaily: false,
-    hourlyRatePoints: hourlyPtsRate,
-  });
+  const safeMins = Math.max(0, Math.round(elapsedMinutes));
+  const completedHours = Math.floor(safeMins / 60);
+  const minsIntoCurrentHour = safeMins % 60;
+  const percentProgress = safeMins === 0 ? 0 : Math.min(100, Math.round((minsIntoCurrentHour / 60) * 100));
+  const minutesRemaining = safeMins > 0 && minsIntoCurrentHour === 0 ? 0 : 60 - minsIntoCurrentHour;
+
+  const pointsEarned = Math.min(
+    MAX_RIDE_POINTS,
+    safeMins < 5 ? 0 : Math.max(1, Math.round((safeMins / 60) * hourlyPtsRate))
+  );
   const isCapped = pointsEarned >= MAX_RIDE_POINTS;
 
-  let minutesToNextMilestone: number | null = null;
-  if (!isCapped && hourlyPtsRate > 0) {
-    if (mins < 5) {
-      minutesToNextMilestone = 5 - mins;
-    } else {
-      const minsPerPt = 60 / hourlyPtsRate;
-      const nextTargetPts = pointsEarned + 1;
-      const nextThresholdMins = Math.ceil(((nextTargetPts - 0.5) / hourlyPtsRate) * 60);
-      minutesToNextMilestone = Math.max(1, Math.min(Math.ceil(minsPerPt), nextThresholdMins - mins));
-    }
-  }
-
-  let label: string;
-  if (mins < 5) {
-    label = `0 pts — first point in ${5 - mins} min`;
-  } else if (isCapped) {
-    label = `${pointsEarned} pts — max reached`;
-  } else {
-    label = `${pointsEarned} pts — next +1 pt in ${minutesToNextMilestone} min (paid on checkout)`;
-  }
+  const nextMilestonePoints = Math.min(
+    MAX_RIDE_POINTS,
+    Math.round((completedHours + 1) * hourlyPtsRate)
+  );
 
   return {
     pointsEarned,
-    minutesToNextMilestone,
-    label,
+    estimatedPoints: pointsEarned,
+    pointsPerMinute: Number((hourlyPtsRate / 60).toFixed(3)),
+    minutesCompleted: safeMins,
+    minutesRemaining,
+    minutesToNextMilestone: minutesRemaining,
+    percentProgress,
+    nextMilestonePoints,
+    isDaily: false,
     isCapped,
+    label: isCapped
+      ? `${MAX_RIDE_POINTS} pts (Max Cap Reached)`
+      : safeMins < 5
+      ? '0 pts (< 5 min grace)'
+      : `${pointsEarned} pts (${safeMins} mins)`,
     completedHours,
   };
 }
 
 /**
- * Convert loyalty points to their KES monetary liability.
- * 100 pts = 1 free hour = KES 50 cost to platform.
- * ∴ 1 pt = KES 0.50
+ * Convert loyalty points to KES monetary value using configured rate (default KES 0.50 / pt).
  */
-export function pointsToKES(points: number): number {
-  return Number((points * 0.5).toFixed(2));
+export function pointsToKES(
+  points: number,
+  kesPerPoint: number = DEFAULT_KES_PER_POINT
+): number {
+  const rate = resolveEffectiveKesPerPoint(kesPerPoint);
+  const pts = Math.max(0, Number(points) || 0);
+  return Number((pts * rate).toFixed(2));
 }
 
-/**
- * Calculate platform P&L for a single customer.
- */
 export function calcCustomerPnL(totalSpentKES: number, redeemedPointsCost: number): {
   revenueKES: number;
   costKES: number;
   netKES: number;
   isProfit: boolean;
 } {
-  const netKES = totalSpentKES - redeemedPointsCost;
+  const netKES = Number((totalSpentKES - redeemedPointsCost).toFixed(2));
   return {
     revenueKES: totalSpentKES,
     costKES: redeemedPointsCost,
@@ -187,13 +178,17 @@ export interface LoyaltyRedemptionResult {
   canRedeem: boolean;
   minPointsRequired: number;
   pointsShortfall: number;
+  /** Maximum whole-KES value of customer's available loyalty balance at the org's rate. */
   maxDiscountKES: number;
+  /** Actual KES discount applied for this checkout allocation (integer KES). */
   discountToApply: number;
   pointsToUse: number;
   pointsToRedeem: number;
   cashRemaining: number;
   is100PercentCovered: boolean;
   isFullyCovered: boolean;
+  kesPerPoint: number;
+  pointsPerKes: number;
   ruleLabel: string;
   ruleSummary: string;
   appliedRewardLabel: string;
@@ -202,11 +197,14 @@ export interface LoyaltyRedemptionResult {
 }
 
 /**
- * Computes loyalty redemption points and KES discount based on the admin's configured
- * reward rules (e.g. 100 pts = 1 Hour Free Ride, 150 pts = 50% Off Full-Day Pass).
+ * Authoritative proportional loyalty redemption calculator.
  *
- * Ensures that redeeming 1 Free Hour (100 pts by default, or whatever the admin configured)
- * covers a full 1-hour ride (100% free up to 60 mins), 200 pts covers a 2-hour ride, and so on.
+ * Uses integer-safe arithmetic with the configured `kesPerPoint` rate
+ * (default `0.5`, i.e., 100 pts = KES 50 -> 2 pts = KES 1) so:
+ * - A 2-minute KES 2 ride deducts 4 points (at KES 0.50/pt) or 20 points (at KES 0.10/pt), NEVER 100 points.
+ * - Insufficient balances allocate the maximum redeemable integer KES, leaving the remainder for Cash/M-Pesa/Wallet.
+ * - Partial allocations via `requestedDiscountKes` or `requestedPoints` deduct strictly the exact points needed.
+ * - Never exceeds `availablePoints`, never deducts more points than covered KES, and never leaves a negative balance.
  */
 export function calculateLoyaltyRedemption(params: {
   availablePoints: number;
@@ -216,113 +214,52 @@ export function calculateLoyaltyRedemption(params: {
   rentalType?: string | null;
   hourlyRate?: number | null;
   rewards?: LoyaltyRewardRule[] | null;
+  kesPerPoint?: number | null;
+  minPointsToRedeem?: number | null;
+  requestedDiscountKes?: number | null;
+  requestedPoints?: number | null;
   redeemActive?: boolean;
 }): LoyaltyRedemptionResult {
   const pts = Math.max(0, Math.floor(Number(params.availablePoints) || 0));
-  const fare = Math.max(0, Number(params.totalFare) || 0);
-  const baseFare =
-    params.baseRentalFare !== undefined && params.baseRentalFare !== null
-      ? Math.min(fare, Math.max(0, Number(params.baseRentalFare)))
-      : fare;
-  const extrasFare = Math.max(0, Number((fare - baseFare).toFixed(2)));
-  const isDaily = params.rentalType === 'daily';
-  const effectiveHourlyRate = Math.max(50, Number(params.hourlyRate) || 50);
+  const fare = Math.max(0, Math.floor(Number(params.totalFare) || 0));
+  const kesPerPoint = resolveEffectiveKesPerPoint(params.kesPerPoint);
+  const pointsPerKes = Number((1 / kesPerPoint).toFixed(4));
   const redeemActive = params.redeemActive !== false;
 
-  const activeRewards = Array.isArray(params.rewards)
-    ? params.rewards.filter((r) => r && r.enabled !== false)
-    : [];
+  // Determine whole points needed to redeem at least KES 1 (never < 1 pt)
+  const minForOneKes = Math.max(1, Math.ceil(1 / kesPerPoint - 1e-9));
+  const minPointsRequired =
+    params.minPointsToRedeem !== undefined &&
+    params.minPointsToRedeem !== null &&
+    Number(params.minPointsToRedeem) > 0
+      ? Math.max(1, Math.floor(Number(params.minPointsToRedeem)))
+      : minForOneKes;
 
-  const freeHourRule = activeRewards.find((r) => r.rewardType === 'FREE_HOUR') || {
-    name: '1 Hour Free Ride',
-    pointsRequired: 100,
-    rewardType: 'FREE_HOUR',
-    value: 1,
-    enabled: true,
-  };
+  // Max integer KES guaranteed covered by availablePoints without rounding upward
+  const maxBalanceWholeKes = Math.floor(pts * kesPerPoint + 1e-9);
+  const maxDiscountKES = maxBalanceWholeKes;
+  const canRedeem = pts >= minPointsRequired && maxBalanceWholeKes >= 1;
+  const pointsShortfall = canRedeem ? 0 : Math.max(0, minPointsRequired - pts);
 
-  const discountRule = activeRewards.find((r) => r.rewardType === 'DISCOUNT') || {
-    name: 'Full Day Pass 50% Off',
-    pointsRequired: 150,
-    rewardType: 'DISCOUNT',
-    value: 50,
-    enabled: true,
-  };
-
-  const ptsPerFreeHourBlock = Math.max(1, Number(freeHourRule.pointsRequired) || 100);
-  const hoursPerBlock = Math.max(1, Number(freeHourRule.value) || 1);
-  const minsPerBlock = hoursPerBlock * 60;
-
-  // Special handling for Full-Day Pass when customer qualifies for the admin's Daily Pass Discount rule
-  if (isDaily && discountRule && discountRule.enabled !== false) {
-    const dailyPtsReq = Math.max(1, Number(discountRule.pointsRequired) || 150);
-    const pctOff = Math.min(100, Math.max(1, Number(discountRule.value) || 50));
-    if (pts >= dailyPtsReq) {
-      const discountPerDailyBlock = Math.round((baseFare * pctOff) / 100);
-      const maxDailyBlocks = Math.floor(pts / dailyPtsReq);
-      let bestBlocks = 1;
-      let bestDiscount = Math.min(fare, discountPerDailyBlock);
-
-      for (let b = 1; b <= maxDailyBlocks; b++) {
-        const d = Math.min(fare, b * discountPerDailyBlock);
-        if (d > bestDiscount) {
-          bestDiscount = d;
-          bestBlocks = b;
-        }
-        if (d >= fare) break;
-      }
-
-      const maxDiscountKES = Math.min(fare, maxDailyBlocks * discountPerDailyBlock);
-      const discountToApply = redeemActive ? bestDiscount : 0;
-      const pointsToUse = redeemActive && bestDiscount > 0 ? bestBlocks * dailyPtsReq : 0;
-      const cashRemaining = Math.max(0, Number((fare - discountToApply).toFixed(2)));
-      const is100PercentCovered = redeemActive && cashRemaining === 0 && discountToApply > 0;
-      const ruleLabel = `${dailyPtsReq} pts = ${discountRule.name || `${pctOff}% Off Daily Pass`}`;
-      const appliedRewardLabel =
-        bestBlocks === 1
-          ? `${discountRule.name} (${dailyPtsReq} pts)`
-          : `${bestBlocks}× ${discountRule.name} (${bestBlocks * dailyPtsReq} pts)`;
-
-      return {
-        canRedeem: true,
-        minPointsRequired: Math.min(ptsPerFreeHourBlock, dailyPtsReq),
-        pointsShortfall: 0,
-        maxDiscountKES,
-        discountToApply,
-        pointsToUse,
-        pointsToRedeem: pointsToUse,
-        cashRemaining,
-        is100PercentCovered,
-        isFullyCovered: is100PercentCovered,
-        ruleLabel,
-        ruleSummary: ruleLabel,
-        appliedRewardLabel,
-        rewardLabel: appliedRewardLabel,
-        freeHoursApplied: bestBlocks * 3,
-      };
-    }
-  }
-
-  const maxBlocks = Math.floor(pts / ptsPerFreeHourBlock);
-  const canRedeem = maxBlocks >= 1;
-  const pointsShortfall = Math.max(0, ptsPerFreeHourBlock - pts);
-  const ruleLabel = `${ptsPerFreeHourBlock} pts = ${
-    hoursPerBlock === 1 ? '1 Hour Free Ride' : `${hoursPerBlock} Hours Free Ride`
-  }`;
+  const sample100Kes = Number((100 * kesPerPoint).toFixed(2));
+  const ruleLabel = `100 pts = KES ${sample100Kes} (${
+    Number.isInteger(pointsPerKes) ? `${pointsPerKes} pts = KES 1` : `1 pt = KES ${kesPerPoint}`
+  })`;
 
   if (!canRedeem || fare <= 0) {
-    const theoreticalMaxDiscount = maxBlocks * effectiveHourlyRate;
     return {
-      canRedeem,
-      minPointsRequired: ptsPerFreeHourBlock,
+      canRedeem: pts >= minPointsRequired && maxBalanceWholeKes >= 1,
+      minPointsRequired,
       pointsShortfall,
-      maxDiscountKES: theoreticalMaxDiscount,
+      maxDiscountKES,
       discountToApply: 0,
       pointsToUse: 0,
       pointsToRedeem: 0,
       cashRemaining: fare,
       is100PercentCovered: false,
       isFullyCovered: false,
+      kesPerPoint,
+      pointsPerKes,
       ruleLabel,
       ruleSummary: ruleLabel,
       appliedRewardLabel: ruleLabel,
@@ -331,103 +268,270 @@ export function calculateLoyaltyRedemption(params: {
     };
   }
 
-  const durationMins =
-    params.durationMinutes !== undefined &&
-    params.durationMinutes !== null &&
-    Number(params.durationMinutes) > 0
-      ? Math.round(Number(params.durationMinutes))
-      : null;
+  // Max integer KES redeemable toward this booking
+  const maxApplicableKes = Math.min(fare, maxBalanceWholeKes);
 
-  // Helper: compute how much discount `b` blocks of FREE_HOUR provide on this booking
-  const computeDiscountForBlocks = (b: number): number => {
-    const freeMins = b * minsPerBlock;
-    let baseDiscount = 0;
-
-    if (!isDaily && durationMins !== null) {
-      if (durationMins <= freeMins) {
-        // Ride duration is within the redeemed free hours (e.g. <= 60 mins for 100 pts) -> 100% free bike ride!
-        baseDiscount = baseFare;
-      } else {
-        // Ride exceeded redeemed free hours: first `freeMins` are free, charge only uncovered minutes
-        const uncoveredMins = Math.max(0, durationMins - freeMins);
-        const uncoveredFare =
-          uncoveredMins > 0 && uncoveredMins % 60 === 0
-            ? Math.min(300, (uncoveredMins / 60) * 50)
-            : Math.min(300, uncoveredMins);
-        baseDiscount = Math.max(b * effectiveHourlyRate, Math.max(0, baseFare - uncoveredFare));
-        baseDiscount = Math.min(baseFare, baseDiscount);
-      }
-    } else {
-      // When durationMinutes is not explicitly set (or daily fallback):
-      // 1 free hour covers a 1-hour fare (up to max(60, effectiveHourlyRate) for 1st hour)
-      const singleHourCap = Math.max(60, effectiveHourlyRate);
-      if (baseFare <= b * singleHourCap && baseFare <= b * effectiveHourlyRate + 10) {
-        baseDiscount = baseFare;
-      } else {
-        baseDiscount = Math.min(baseFare, b * effectiveHourlyRate);
-      }
-    }
-
-    // If customer has extra blocks beyond what was needed for baseFare and there are extras (drinks/fees),
-    // allow remaining blocks to offset extras at effectiveHourlyRate per block
-    let totalDiscount = baseDiscount;
-    if (extrasFare > 0 && baseDiscount >= baseFare) {
-      const blocksNeededForBase =
-        durationMins !== null
-          ? Math.max(1, Math.ceil(durationMins / minsPerBlock))
-          : Math.max(1, Math.ceil(baseFare / effectiveHourlyRate));
-      const leftoverBlocks = Math.max(0, b - blocksNeededForBase);
-      if (leftoverBlocks > 0) {
-        totalDiscount += Math.min(extrasFare, leftoverBlocks * effectiveHourlyRate);
-      }
-    }
-
-    return Math.min(fare, Number(totalDiscount.toFixed(2)));
-  };
-
-  // Find the smallest number of blocks `b` (1..maxBlocks) that achieves the maximum discount on `fare`
-  let chosenBlocks = 1;
-  let chosenDiscount = computeDiscountForBlocks(1);
-
-  for (let b = 1; b <= maxBlocks; b++) {
-    const d = computeDiscountForBlocks(b);
-    if (d > chosenDiscount) {
-      chosenDiscount = d;
-      chosenBlocks = b;
-    }
-    if (d >= fare) {
-      break;
-    }
+  // Determine caller's target integer KES allocation (partial or full eligible)
+  let targetKes = maxApplicableKes;
+  if (
+    params.requestedDiscountKes !== undefined &&
+    params.requestedDiscountKes !== null &&
+    Number.isFinite(Number(params.requestedDiscountKes))
+  ) {
+    targetKes = Math.min(
+      maxApplicableKes,
+      Math.max(0, Math.floor(Number(params.requestedDiscountKes)))
+    );
+  } else if (
+    params.requestedPoints !== undefined &&
+    params.requestedPoints !== null &&
+    Number.isFinite(Number(params.requestedPoints))
+  ) {
+    const reqPts = Math.min(pts, Math.max(0, Math.floor(Number(params.requestedPoints))));
+    const kesFromReqPts = Math.floor(reqPts * kesPerPoint + 1e-9);
+    targetKes = Math.min(maxApplicableKes, kesFromReqPts);
   }
 
-  // Max discount value to display next to customer's total points balance
-  const maxDiscountKES = Math.max(chosenDiscount, maxBlocks * effectiveHourlyRate);
-  const discountToApply = redeemActive ? chosenDiscount : 0;
-  const pointsToUse = redeemActive && chosenDiscount > 0 ? chosenBlocks * ptsPerFreeHourBlock : 0;
-  const cashRemaining = Math.max(0, Number((fare - discountToApply).toFixed(2)));
-  const freeHoursApplied = chosenBlocks * hoursPerBlock;
-  const is100PercentCovered = redeemActive && cashRemaining === 0 && discountToApply > 0;
-  const appliedRewardLabel =
-    freeHoursApplied === 1
-      ? `1 Hour Free Ride (${pointsToUse} pts)`
-      : `${freeHoursApplied} Hours Free Ride (${pointsToUse} pts)`;
+  // Exact integer points required for `targetKes` without overcharging.
+  // Use Math.floor(targetKes / kesPerPoint + 1e-9) — if exact (e.g. targetKes=2, rate=0.5 -> 4.000000001 -> 4),
+  // if non-exact rational (e.g. targetKes=2, rate=0.3 -> 6.666 -> 6 pts covering KES 1.80 -> round discount down to whole KES 1 or exact value).
+  let discountApplied = targetKes;
+  let pointsNeeded = Math.floor(discountApplied / kesPerPoint + 1e-9);
+
+  // Guard: verify pointsNeeded * kesPerPoint actually equals or covers whole KES without exceeding target
+  while (discountApplied > 0 && pointsNeeded * kesPerPoint + 1e-9 < discountApplied) {
+    // Only adjust if pointsNeeded+1 <= pts AND exact coverage needs integer KES aligned with rate step
+    if (
+      Math.abs((pointsNeeded + 1) * kesPerPoint - discountApplied) < 1e-6 &&
+      pointsNeeded + 1 <= pts
+    ) {
+      pointsNeeded = pointsNeeded + 1;
+      break;
+    }
+    discountApplied -= 1;
+    pointsNeeded = Math.floor(discountApplied / kesPerPoint + 1e-9);
+  }
+
+  pointsNeeded = Math.min(pts, Math.max(0, pointsNeeded));
+  if (pointsNeeded < minPointsRequired && discountApplied > 0) {
+    discountApplied = 0;
+    pointsNeeded = 0;
+  }
+
+  const finalDiscount = redeemActive ? discountApplied : 0;
+  const finalPoints = redeemActive && finalDiscount > 0 ? pointsNeeded : 0;
+  const cashRemaining = Math.max(0, fare - finalDiscount);
+  const is100PercentCovered = redeemActive && cashRemaining === 0 && finalDiscount > 0;
+  const effectiveHourlyRate = Math.max(50, Number(params.hourlyRate) || 50);
+  const appliedRewardLabel = `${finalPoints} pts (-KES ${finalDiscount.toLocaleString()})`;
 
   return {
     canRedeem: true,
-    minPointsRequired: ptsPerFreeHourBlock,
+    minPointsRequired,
     pointsShortfall: 0,
     maxDiscountKES,
-    discountToApply,
-    pointsToUse,
-    pointsToRedeem: pointsToUse,
+    discountToApply: finalDiscount,
+    pointsToUse: finalPoints,
+    pointsToRedeem: finalPoints,
     cashRemaining,
     is100PercentCovered,
     isFullyCovered: is100PercentCovered,
+    kesPerPoint,
+    pointsPerKes,
     ruleLabel,
     ruleSummary: ruleLabel,
     appliedRewardLabel,
     rewardLabel: appliedRewardLabel,
-    freeHoursApplied,
+    freeHoursApplied: Number((finalDiscount / effectiveHourlyRate).toFixed(2)),
   };
 }
 
+export interface SplitAllocationInput {
+  outstandingKes: number;
+  walletKes?: number;
+  loyaltyKes?: number;
+  loyaltyPoints?: number;
+  cashKes?: number;
+  mpesaKes?: number;
+  walletAvailableKes?: number;
+  loyaltyAvailablePoints?: number;
+  kesPerPoint?: number;
+  minPointsToRedeem?: number;
+  hourlyRate?: number;
+  durationMinutes?: number | null;
+  rentalType?: string;
+}
+
+export interface ValidatedSplitAllocation {
+  ok: true;
+  outstandingTargetKes: number;
+  walletKes: number;
+  loyaltyAppliedKes: number;
+  loyaltyPointsUsed: number;
+  cashKes: number;
+  mpesaKes: number;
+  synchronousCashAndWalletKes: number;
+  totalAllocatedKes: number;
+  hasMultipleMethods: boolean;
+  allocations: Array<{
+    method: 'wallet' | 'loyalty' | 'cash' | 'mpesa';
+    amount: number;
+    pointsUsed?: number;
+    status: 'COMMITTED' | 'PENDING_STK';
+  }>;
+}
+
+export interface InvalidSplitAllocation {
+  ok: false;
+  code: string;
+  error: string;
+}
+
+export function validateSplitAllocation(
+  input: SplitAllocationInput
+): ValidatedSplitAllocation | InvalidSplitAllocation {
+  const outstandingTargetKes = Math.max(0, Math.round(Number(input.outstandingKes) || 0));
+  if (outstandingTargetKes <= 0) {
+    return {
+      ok: false,
+      code: 'NOTHING_DUE',
+      error: 'No outstanding balance remains on this rental.',
+    };
+  }
+
+  const fields = [
+    { name: 'Digital Wallet', val: input.walletKes ?? 0 },
+    { name: 'Loyalty Points', val: input.loyaltyKes ?? 0 },
+    { name: 'Cash', val: input.cashKes ?? 0 },
+    { name: 'M-Pesa', val: input.mpesaKes ?? 0 },
+  ];
+
+  for (const f of fields) {
+    if (typeof f.val !== 'number' || !Number.isFinite(f.val) || f.val < 0 || !Number.isInteger(f.val)) {
+      return {
+        ok: false,
+        code: 'INVALID_ALLOCATION_AMOUNT',
+        error: `${f.name} amount must be a whole non-negative KES integer.`,
+      };
+    }
+  }
+
+  const walletKes = Math.trunc(input.walletKes ?? 0);
+  const requestedLoyaltyKes = Math.trunc(input.loyaltyKes ?? 0);
+  const requestedLoyaltyPoints =
+    input.loyaltyPoints !== undefined ? Math.max(0, Math.floor(Number(input.loyaltyPoints) || 0)) : 0;
+  const cashKes = Math.trunc(input.cashKes ?? 0);
+  const mpesaKes = Math.trunc(input.mpesaKes ?? 0);
+
+  if (mpesaKes > 0 && mpesaKes < 1) {
+    return {
+      ok: false,
+      code: 'MPESA_MIN_AMOUNT',
+      error: 'M-Pesa STK Push amount must be at least KES 1.',
+    };
+  }
+
+  const walletAvailFloor = Math.max(0, Math.floor(Number(input.walletAvailableKes) || 0));
+  if (walletKes > walletAvailFloor) {
+    return {
+      ok: false,
+      code: 'INSUFFICIENT_WALLET_BALANCE',
+      error: `Digital Wallet allocation (KES ${walletKes}) exceeds available wallet balance (KES ${walletAvailFloor}).`,
+    };
+  }
+
+  let loyaltyAppliedKes = 0;
+  let loyaltyPointsUsed = 0;
+  if (requestedLoyaltyKes > 0 || requestedLoyaltyPoints > 0) {
+    const rate =
+      typeof input.kesPerPoint === 'number' && Number.isFinite(input.kesPerPoint) && input.kesPerPoint > 0
+        ? input.kesPerPoint
+        : DEFAULT_KES_PER_POINT;
+    const availPts = Math.max(0, Math.floor(Number(input.loyaltyAvailablePoints) || 0));
+
+    const calc = calculateLoyaltyRedemption({
+      availablePoints: availPts,
+      totalFare: outstandingTargetKes,
+      baseRentalFare: outstandingTargetKes,
+      durationMinutes: input.durationMinutes,
+      rentalType: input.rentalType,
+      hourlyRate: input.hourlyRate || 50,
+      kesPerPoint: rate,
+      minPointsToRedeem: input.minPointsToRedeem ?? 1,
+      requestedPoints: requestedLoyaltyPoints > 0 ? requestedLoyaltyPoints : undefined,
+      requestedDiscountKes: requestedLoyaltyPoints > 0 ? undefined : requestedLoyaltyKes,
+      redeemActive: true,
+    });
+
+    if (!calc.canRedeem || calc.pointsToRedeem <= 0 || calc.discountToApply <= 0) {
+      return {
+        ok: false,
+        code: 'INSUFFICIENT_LOYALTY_POINTS',
+        error: 'Insufficient loyalty points for the requested discount.',
+      };
+    }
+
+    if (requestedLoyaltyKes > 0 && calc.discountToApply !== requestedLoyaltyKes) {
+      return {
+        ok: false,
+        code: 'LOYALTY_ALLOCATION_EXCEEDS_BALANCE',
+        error: `Requested loyalty discount (KES ${requestedLoyaltyKes}) exceeds redeemable value (KES ${calc.discountToApply} / ${calc.pointsToRedeem} pts).`,
+      };
+    }
+
+    loyaltyAppliedKes = Math.min(outstandingTargetKes, Math.round(calc.discountToApply));
+    loyaltyPointsUsed = Math.min(availPts, calc.pointsToRedeem);
+  }
+
+  const totalAllocatedKes = walletKes + loyaltyAppliedKes + cashKes + mpesaKes;
+  if (totalAllocatedKes <= 0) {
+    return {
+      ok: false,
+      code: 'EMPTY_ALLOCATION',
+      error: 'Allocate at least one payment method to proceed.',
+    };
+  }
+
+  if (totalAllocatedKes > outstandingTargetKes) {
+    return {
+      ok: false,
+      code: 'OVER_ALLOCATED',
+      error: `Allocated total (KES ${totalAllocatedKes}) exceeds remaining due (KES ${outstandingTargetKes}). Reduce one or more amounts.`,
+    };
+  }
+
+  if (totalAllocatedKes < outstandingTargetKes) {
+    return {
+      ok: false,
+      code: 'UNDER_ALLOCATED',
+      error: `Remaining balance KES ${outstandingTargetKes - totalAllocatedKes} must be allocated before confirming checkout.`,
+    };
+  }
+
+  const allocations: ValidatedSplitAllocation['allocations'] = [];
+  if (walletKes > 0) allocations.push({ method: 'wallet', amount: walletKes, status: 'COMMITTED' });
+  if (loyaltyAppliedKes > 0) {
+    allocations.push({
+      method: 'loyalty',
+      amount: loyaltyAppliedKes,
+      pointsUsed: loyaltyPointsUsed,
+      status: 'COMMITTED',
+    });
+  }
+  if (cashKes > 0) allocations.push({ method: 'cash', amount: cashKes, status: 'COMMITTED' });
+  if (mpesaKes > 0) allocations.push({ method: 'mpesa', amount: mpesaKes, status: 'PENDING_STK' });
+
+  return {
+    ok: true,
+    outstandingTargetKes,
+    walletKes,
+    loyaltyAppliedKes,
+    loyaltyPointsUsed,
+    cashKes,
+    mpesaKes,
+    synchronousCashAndWalletKes: walletKes + cashKes,
+    totalAllocatedKes,
+    hasMultipleMethods: allocations.length > 1,
+    allocations,
+  };
+}

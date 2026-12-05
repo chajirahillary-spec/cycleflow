@@ -319,6 +319,109 @@ export async function runDetectors(): Promise<DetectorRunSummary> {
     return missing.length;
   });
 
+  // 8. Wallet financial integrity detectors ───────────────────────────────
+  await safe('wallet_unposted_deposits', async () => {
+    const snap = await db
+      .collectionGroup('walletDeposits')
+      .where('postingStatus', 'in', ['POSTING_PENDING', 'POSTING_FAILED'])
+      .where('verifiedAt', '<=', minutesAgo(2))
+      .limit(25)
+      .get()
+      .catch(() => ({ empty: true, size: 0, docs: [] as FirebaseFirestore.QueryDocumentSnapshot[] }));
+    if (snap.empty) return 0;
+    aggregateActive.add('wallet_unposted_deposits');
+    await raiseAggregate('wallet_unposted_deposits', 'Verified wallet deposits pending ledger posting', {
+      message: `${snap.size} verified M-Pesa wallet deposit(s) have not been posted to the wallet ledger yet.`,
+      severity: 'P0',
+      area: 'mpesa',
+      code: 'DETECTOR_WALLET_UNPOSTED',
+      context: {
+        count: snap.size,
+        sampleDepositIds: snap.docs.slice(0, 5).map((d) => d.id),
+        suggestedPlaybook: 'wallet.reconcilePendingBatch',
+      },
+    });
+    return snap.size;
+  });
+
+  await safe('wallet_open_exceptions', async () => {
+    const snap = await db
+      .collectionGroup('walletExceptions')
+      .where('status', '==', 'OPEN')
+      .limit(25)
+      .get()
+      .catch(() => ({ empty: true, size: 0, docs: [] as FirebaseFirestore.QueryDocumentSnapshot[] }));
+    if (snap.empty) return 0;
+    aggregateActive.add('wallet_open_exceptions');
+    await raiseAggregate('wallet_open_exceptions', 'Open Digital Wallet reconciliation exceptions', {
+      message: `${snap.size} open wallet reconciliation exception(s) require investigation.`,
+      severity: 'P1',
+      area: 'mpesa',
+      code: 'DETECTOR_WALLET_EXCEPTIONS',
+      context: {
+        count: snap.size,
+        sampleCategories: snap.docs.slice(0, 5).map((d) => d.data().category),
+      },
+    });
+    return snap.size;
+  });
+
+  await safe('wallet_purpose_separation_invariant', async () => {
+    const [txSnap, depSnap] = await Promise.all([
+      db.collection('mpesaTransactions').orderBy('createdAt', 'desc').limit(80).get().catch(() => db.collection('mpesaTransactions').limit(80).get()),
+      db.collectionGroup('walletDeposits').where('postingStatus', '==', 'POSTED').limit(50).get().catch(() => ({ docs: [] as FirebaseFirestore.QueryDocumentSnapshot[] })),
+    ]);
+
+    const breaches: string[] = [];
+    const postedCheckoutIds = new Set<string>();
+    const postedReceipts = new Map<string, string>();
+    for (const d of depSnap.docs) {
+      const dep = d.data();
+      if (dep.paymentPurpose && dep.paymentPurpose !== 'WALLET_DEPOSIT') {
+        breaches.push(`dep:${d.id}:invalidPurpose`);
+      }
+      if (dep.checkoutRequestId) postedCheckoutIds.add(String(dep.checkoutRequestId));
+      if (dep.mpesaReceiptNumber) postedReceipts.set(String(dep.mpesaReceiptNumber), d.id);
+    }
+
+    for (const tDoc of txSnap.docs) {
+      const tx = tDoc.data();
+      const claimsWallet = tx.paymentPurpose === 'WALLET_DEPOSIT' || tx.targetType === 'wallet_deposit';
+      const hasCheckoutTarget = Boolean(tx.bookingId || tx.posSaleId || tx.groupCheckoutId || tx.obligationId);
+      const hasWalletFields = Boolean(tx.walletDepositId || tx.walletId || tx.walletPostedAt);
+
+      if (claimsWallet && (hasCheckoutTarget || !tx.walletDepositId || !tx.walletId)) {
+        breaches.push(`tx:${tDoc.id}:ambiguousWalletTx`);
+      }
+      if (!claimsWallet && hasWalletFields) {
+        breaches.push(`tx:${tDoc.id}:walletFieldsOnNonWalletTx`);
+      }
+      if (!claimsWallet && postedCheckoutIds.has(tDoc.id)) {
+        breaches.push(`tx:${tDoc.id}:nonWalletCheckoutCreditedWallet`);
+      }
+      const rcp = tx.mpesaReceiptNumber ? String(tx.mpesaReceiptNumber) : '';
+      if (!claimsWallet && rcp && postedReceipts.has(rcp)) {
+        breaches.push(`tx:${tDoc.id}:receiptSharedWithDeposit(${postedReceipts.get(rcp)})`);
+      }
+    }
+
+    if (breaches.length > 0) {
+      aggregateActive.add('wallet_purpose_separation_invariant');
+      await raiseAggregate(
+        'wallet_purpose_separation_invariant',
+        'CRITICAL: Payment-purpose separation invariant violation detected',
+        {
+          message: `Detected ${breaches.length} payment-purpose separation anomaly(ies): ${breaches.slice(0, 5).join(', ')}`,
+          severity: 'P0',
+          area: 'mpesa',
+          code: 'DETECTOR_PURPOSE_SEPARATION_BREACH',
+          context: { count: breaches.length, sample: breaches.slice(0, 10) },
+        }
+      );
+    }
+    return breaches.length;
+  });
+
   // ── Auto-resolve aggregate issues whose condition has cleared ──
   const aggregateNames = [
     'stuck_stk',
@@ -328,6 +431,9 @@ export async function runDetectors(): Promise<DetectorRunSummary> {
     'provider_degraded_gemini',
     'integrity_paid_without_payment',
     'integrity_payment_without_receipt',
+    'wallet_unposted_deposits',
+    'wallet_open_exceptions',
+    'wallet_purpose_separation_invariant',
   ];
   for (const name of aggregateNames) {
     if (aggregateActive.has(name)) continue;
@@ -340,6 +446,9 @@ export async function runDetectors(): Promise<DetectorRunSummary> {
         provider_degraded_gemini: 'DETECTOR_PROVIDER_DEGRADED',
         integrity_paid_without_payment: 'DETECTOR_PAID_WITHOUT_PAYMENT',
         integrity_payment_without_receipt: 'DETECTOR_PAYMENT_WITHOUT_RECEIPT',
+        wallet_unposted_deposits: 'DETECTOR_WALLET_UNPOSTED',
+        wallet_open_exceptions: 'DETECTOR_WALLET_EXCEPTIONS',
+        wallet_purpose_separation_invariant: 'DETECTOR_PURPOSE_SEPARATION_BREACH',
       };
       const fp = detectorFingerprint({ detectorKey: name, code: codeByName[name], routeKey: `detector.${name}` });
       const ref = db.collection(DIAGNOSTICS_COLLECTIONS.issues).doc(fp);

@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { calculateGroupRidePoints } from '@/lib/groupRides';
+import { calculateFare } from '@/lib/pricing';
+import { requireApprovedPortalBusiness } from '@/lib/mpesa/business';
 
 type RouteContext = { params: Promise<{ slug: string; rideId: string }> };
 
@@ -19,20 +21,18 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
 
     const cleanPhone = customerPhone.replace(/\s+/g, '');
 
-    // 1. Resolve business
-    let bizDoc = await adminDb.collection('businesses').doc(slug).get();
-    if (!bizDoc.exists) {
-      const snap = await adminDb.collection('businesses').where('slug', '==', slug).limit(1).get();
-      if (snap.empty) return NextResponse.json({ error: 'Organization not found' }, { status: 404 });
-      bizDoc = snap.docs[0];
+    // 1. Resolve approved business
+    const portalCheck = await requireApprovedPortalBusiness(slug, 'PORTAL_OPERATION');
+    if (portalCheck.errorResponse || !portalCheck.business) {
+      return portalCheck.errorResponse || NextResponse.json({ error: 'Organization not found or portal disabled' }, { status: 404 });
     }
-    const businessId = bizDoc.id;
-    const bizData = bizDoc.data()!;
+    const businessId = portalCheck.business.id;
+    const bizData = portalCheck.business.raw;
 
-    // 2. Fetch Group Ride
+    // 2. Fetch Group Ride & verify tenant ownership
     const rideRef = adminDb.collection('groupRides').doc(rideId);
     const rideSnap = await rideRef.get();
-    if (!rideSnap.exists) {
+    if (!rideSnap.exists || rideSnap.data()?.businessId !== businessId) {
       return NextResponse.json({ error: 'Group ride not found' }, { status: 404 });
     }
     const rideData = rideSnap.data()!;
@@ -84,6 +84,9 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       // If a bike was booked for this group ride
       if (bookingSnap && bookingSnap.exists && bookingRef) {
         const b = bookingSnap.data()!;
+        if (b.businessId !== businessId || b.groupRideId !== rideId) {
+          throw new Error('Unauthorized or mismatched group ride booking');
+        }
         bikeId = b.bikeId;
         bikeCode = b.bikeCode;
         bikeName = b.bikeName;
@@ -92,15 +95,13 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
           ? b.actualStartAt.toMillis()
           : (b.scheduledStartAt?.toMillis ? b.scheduledStartAt.toMillis() : now - 3600000);
 
-        durationMinutes = Math.max(1, Math.round((now - startMs) / 60000));
-
-        if (b.rentalType === 'daily') {
-          finalFare = b.dailyRate || 300;
-        } else {
-          const hourlyRate = b.hourlyRate || 50;
-          const hours = Math.ceil(durationMinutes / 60);
-          finalFare = hours * hourlyRate;
-        }
+        const fareResult = calculateFare(
+          new Date(startMs),
+          new Date(now),
+          b.rentalType === 'daily'
+        );
+        durationMinutes = Math.max(0, Math.floor(fareResult.durationMinutes));
+        finalFare = fareResult.totalFare;
 
         // Update booking to COMPLETED, paymentStatus PENDING at station (store pending bonus until paid)
         transaction.update(bookingRef, {

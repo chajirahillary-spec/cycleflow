@@ -9,7 +9,7 @@ export async function POST(req: NextRequest) {
     if (!rateCheck.success) return createRateLimitResponse(rateCheck.reset);
 
     const { authContext, errorResponse } = await verifyApiAuth(req, {
-      requiredPermission: 'VIEW_LOYALTY',
+      requiredPermission: 'MANAGE_LOYALTY_POINTS',
     });
     if (errorResponse) return errorResponse;
 

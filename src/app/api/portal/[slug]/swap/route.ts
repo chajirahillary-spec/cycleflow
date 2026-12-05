@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
+import { hasAuthPermission } from '@/lib/groupCheckoutAuth';
+import { requireApprovedPortalBusiness } from '@/lib/mpesa/business';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
 import { normalizeKenyanPhone } from '@/lib/phoneUtils';
 
@@ -17,6 +19,12 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       return NextResponse.json({ error: 'Database not initialized' }, { status: 500 });
     }
 
+    const portalCheck = await requireApprovedPortalBusiness(slug, 'PORTAL_OPERATION');
+    if (portalCheck.errorResponse || !portalCheck.business) {
+      return portalCheck.errorResponse || NextResponse.json({ error: 'Organization not found or portal disabled' }, { status: 404 });
+    }
+    const businessId = portalCheck.business.id;
+
     const body = await req.json();
     const { bookingId, newBikeId, pin, phone } = body;
 
@@ -27,30 +35,21 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       );
     }
 
-    // Resolve business
-    let bizDoc = await adminDb.collection('businesses').doc(slug).get();
-    if (!bizDoc.exists) {
-      const snap = await adminDb.collection('businesses').where('slug', '==', slug).limit(1).get();
-      if (!snap.empty) {
-        bizDoc = snap.docs[0];
-      }
-    }
-
-    if (!bizDoc.exists) {
-      return NextResponse.json({ error: 'Organization not found' }, { status: 404 });
-    }
-
-    const businessId = bizDoc.id;
     const bookingRef = adminDb.collection('bookings').doc(bookingId);
     const newBikeRef = adminDb.collection('bikes').doc(newBikeId);
 
-    // Check staff authorization
-    const staffAuth = await verifyApiAuth(req, { requiredBusinessId: businessId }).catch(() => null);
-    const isStaff = Boolean(staffAuth && !staffAuth.errorResponse);
-
-    // Check customer user auth
-    const userAuth = await verifyApiAuth(req, { skipBusinessCheck: true }).catch(() => null);
+    const userAuth = req.headers.get('Authorization')?.startsWith('Bearer ')
+      ? await verifyApiAuth(req, { skipBusinessCheck: true }).catch(() => null)
+      : null;
     const callerUid = userAuth && !userAuth.errorResponse ? userAuth.authContext?.uid : null;
+    const isStaff = Boolean(
+      userAuth &&
+        !userAuth.errorResponse &&
+        userAuth.authContext &&
+        (userAuth.authContext.isPlatformAdmin ||
+          (userAuth.authContext.businessId === businessId &&
+            hasAuthPermission(userAuth.authContext, 'UPDATE_BOOKING')))
+    );
 
     let updatedResult: any = null;
 

@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 import { saveOfflineReservation, OfflineReservation } from '@/lib/offlineReservationStorage';
+import { addDaysToDateStr, getOrgDateString } from '@/lib/orgTime';
 
 interface BikeItem {
   id: string;
@@ -67,13 +68,25 @@ export default function DedicatedReservationPage() {
   const [isAdvanceBooking, setIsAdvanceBooking] = useState(false);
 
   function getAvailableDates() {
+    const todayStr = getOrgDateString(new Date());
     const dates = [];
     for (let i = 0; i <= 7; i++) {
-      const d = new Date();
-      d.setDate(d.getDate() + i);
+      const value = addDaysToDateStr(todayStr, i);
+      const [yy, mm, dd] = value.split('-').map(Number);
+      const displayDate = new Date(Date.UTC(yy, mm - 1, dd, 12, 0, 0));
       dates.push({
-        value: d.toISOString().slice(0, 10),
-        label: i === 0 ? 'Today' : i === 1 ? 'Tomorrow' : d.toLocaleDateString('en-KE', { weekday: 'short', day: 'numeric', month: 'short' }),
+        value,
+        label:
+          i === 0
+            ? 'Today'
+            : i === 1
+            ? 'Tomorrow'
+            : displayDate.toLocaleDateString('en-KE', {
+                weekday: 'short',
+                day: 'numeric',
+                month: 'short',
+                timeZone: 'Africa/Nairobi',
+              }),
         isToday: i === 0,
       });
     }
@@ -204,7 +217,7 @@ export default function DedicatedReservationPage() {
           customerPhone: customerPhone.trim(),
           registrationNumber: registrationNumber.trim() || undefined,
           rentalType,
-          scheduledDate: rentalType === 'daily' ? (scheduledDate || new Date().toISOString().slice(0, 10)) : undefined,
+          scheduledDate: rentalType === 'daily' ? (scheduledDate || getOrgDateString(new Date())) : undefined,
           isAdvanceBooking: rentalType === 'daily' && isAdvanceBooking,
         }),
       });

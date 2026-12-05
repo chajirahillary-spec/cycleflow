@@ -1,13 +1,18 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue } from 'firebase-admin/firestore';
-import { verifyApiAuth } from '@/lib/firebase/authServer';
+import { verifyApiAuth, invalidateAuthCache } from '@/lib/firebase/authServer';
+import { DEFAULT_ROLE_PERMISSIONS } from '@/lib/permissions';
+import { normalizeBusinessStatus } from '@/lib/governancePure';
+import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
 
 interface RouteContext {
   params: Promise<{ token: string }>;
 }
 
 export async function GET(req: NextRequest, { params }: RouteContext) {
+  const rl = rateLimit(req, { limit: 30, windowMs: 60_000, keyPrefix: 'invite-validate-get' });
+  if (!rl.success) return createRateLimitResponse(rl.reset);
   try {
     const { token } = await params;
     if (!token) {
@@ -20,6 +25,14 @@ export async function GET(req: NextRequest, { params }: RouteContext) {
     }
 
     const data = inviteSnap.data()!;
+    const bizSnap = await adminDb!.collection('businesses').doc(String(data.businessId || '')).get();
+    const normBizStatus = bizSnap.exists ? normalizeBusinessStatus(bizSnap.data()?.status) : 'DEACTIVATED';
+    if (!bizSnap.exists || normBizStatus === 'REJECTED' || normBizStatus === 'DEACTIVATED' || normBizStatus === 'SUSPENDED') {
+      return NextResponse.json(
+        { error: `This organization is currently '${normBizStatus}' and cannot accept new team invitations.` },
+        { status: 403 }
+      );
+    }
     const now = Date.now();
     const expiresMs = data.expiresAt?.toDate ? data.expiresAt.toDate().getTime() : new Date(data.expiresAt).getTime();
 
@@ -42,7 +55,6 @@ export async function GET(req: NextRequest, { params }: RouteContext) {
     // Fetch public branding/location info from the target business
     let location = 'Main Station';
     let logoUrl = '';
-    const bizSnap = await adminDb!.collection('businesses').doc(data.businessId).get();
     if (bizSnap.exists) {
       const bData = bizSnap.data()!;
       location = bData.location || location;
@@ -88,6 +100,14 @@ export async function POST(req: NextRequest, { params }: RouteContext) {
     }
 
     const data = inviteSnap.data()!;
+    const bizSnap = await adminDb!.collection('businesses').doc(String(data.businessId || '')).get();
+    const normBizStatus = bizSnap.exists ? normalizeBusinessStatus(bizSnap.data()?.status) : 'DEACTIVATED';
+    if (!bizSnap.exists || normBizStatus === 'REJECTED' || normBizStatus === 'DEACTIVATED' || normBizStatus === 'SUSPENDED') {
+      return NextResponse.json(
+        { error: `This organization is currently '${normBizStatus}' and cannot accept new team invitations.` },
+        { status: 403 }
+      );
+    }
     const now = Date.now();
     const expiresMs = data.expiresAt?.toDate ? data.expiresAt.toDate().getTime() : new Date(data.expiresAt).getTime();
 
@@ -112,12 +132,48 @@ export async function POST(req: NextRequest, { params }: RouteContext) {
     const userSnap = await userDocRef.get();
     const displayName = userSnap.exists ? (userSnap.data()?.displayName || email.split('@')[0]) : email.split('@')[0];
 
-    // Atomically create membership and mark invite accepted
+    // Atomically verify pending status + expiry inside transaction to prevent TOCTOU double-claim race
     const memberId = `${uid}_${data.businessId}`;
     const memberRef = adminDb!.collection('businessMembers').doc(memberId);
 
-    await adminDb!.runTransaction(async (transaction) => {
-      // 1. Create or activate business member doc
+    const txResult = await adminDb!.runTransaction(async (transaction) => {
+      const freshInviteSnap = await transaction.get(inviteRef);
+      if (!freshInviteSnap.exists) {
+        return { error: 'Invitation not found or invalid', status: 404 } as const;
+      }
+      const freshData = freshInviteSnap.data()!;
+      if (freshData.status !== 'pending') {
+        return {
+          error: `This invitation has already been ${freshData.status}.`,
+          status: 409,
+        } as const;
+      }
+      const freshExpiresMs = freshData.expiresAt?.toDate
+        ? freshData.expiresAt.toDate().getTime()
+        : new Date(freshData.expiresAt).getTime();
+      if (freshExpiresMs < Date.now()) {
+        transaction.update(inviteRef, { status: 'expired' });
+        return {
+          error: 'This invitation link has expired. Request a new invite from your administrator.',
+          status: 410,
+        } as const;
+      }
+      if (freshData.invitedEmail && freshData.invitedEmail.toLowerCase() !== email.toLowerCase()) {
+        return {
+          error: `This invitation was designated exclusively for ${freshData.invitedEmail}.`,
+          status: 403,
+        } as const;
+      }
+
+      const assignedRole = freshData.role === 'owner' ? 'owner' : 'staff';
+      const initialPerms =
+        assignedRole === 'staff' && freshData.useCustomPermissions
+          ? Array.isArray(freshData.customPermissions)
+            ? freshData.customPermissions
+            : DEFAULT_ROLE_PERMISSIONS.staff
+          : undefined;
+
+      // 1. Create or activate canonical business member doc `${uid}_${businessId}`
       transaction.set(
         memberRef,
         {
@@ -125,14 +181,20 @@ export async function POST(req: NextRequest, { params }: RouteContext) {
           userId: uid,
           userEmail: email,
           userName: displayName,
-          businessId: data.businessId,
-          businessName: data.businessName,
-          role: data.role || 'staff',
-          roles: Array.isArray(data.roles) && data.roles.length > 0 ? data.roles : [data.role || 'staff'],
-          ...(Array.isArray(data.customPermissions) ? { customPermissions: data.customPermissions } : {}),
-          useCustomPermissions: Boolean(data.useCustomPermissions),
+          businessId: freshData.businessId,
+          businessName: freshData.businessName,
+          role: assignedRole,
+          roles: Array.isArray(freshData.roles) && freshData.roles.length > 0 ? freshData.roles : [assignedRole],
+          ...(freshData.roleTemplateId ? { roleTemplateId: freshData.roleTemplateId } : {}),
+          ...(assignedRole === 'staff'
+            ? {
+                useCustomPermissions: Boolean(freshData.useCustomPermissions),
+                customPermissions: initialPerms || [],
+              }
+            : { useCustomPermissions: false, customPermissions: [] }),
+          permissionsVersion: 1,
           status: 'active',
-          invitedBy: data.invitedBy,
+          invitedBy: freshData.invitedBy,
           joinedViaToken: token,
           createdAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
@@ -153,12 +215,33 @@ export async function POST(req: NextRequest, { params }: RouteContext) {
       transaction.set(
         userDocRef,
         {
-          lastActiveBusinessId: data.businessId,
+          lastActiveBusinessId: freshData.businessId,
           updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
+
+      const auditRef = adminDb!.collection('auditLogs').doc();
+      transaction.set(auditRef, {
+        id: auditRef.id,
+        businessId: freshData.businessId,
+        action: 'STAFF_INVITE_ACCEPTED',
+        performedByUid: uid,
+        performedByEmail: email,
+        entityId: token,
+        details: { memberId, role: assignedRole, permissionsCount: initialPerms?.length || 0 },
+        timestamp: FieldValue.serverTimestamp(),
+        createdAt: FieldValue.serverTimestamp(),
+      });
+
+      return { ok: true } as const;
     });
+
+    if ('error' in txResult) {
+      return NextResponse.json({ error: txResult.error }, { status: txResult.status });
+    }
+
+    invalidateAuthCache(uid);
 
     return NextResponse.json({
       success: true,

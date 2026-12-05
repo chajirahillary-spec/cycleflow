@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useCallback } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { useTenant } from '@/context/TenantContext';
 import { useToast } from '@/context/ToastContext';
@@ -9,54 +9,83 @@ import SidebarLayout from '@/components/layout/SidebarLayout';
 import { BusinessMember, BusinessRole, OrganizationInvite } from '@/lib/types';
 import {
   Permission,
-  ROLE_DEFINITIONS,
   PERMISSION_GROUPS,
-  DEFAULT_ROLE_PERMISSIONS,
-  GROUP_CHECKOUT_PERMISSIONS,
-  PERMISSION_META_BY_KEY,
-  applyPermissionToggle,
+  STAFF_ROLE_TEMPLATES,
   applyPermissionGroupToggle,
-  normalizeBusinessRole,
+  applyPermissionToggle,
   getRolePermissions,
+  normalizeBusinessRole,
   resolveEffectivePermissions,
 } from '@/lib/permissions';
+import StaffDetailDrawer from '@/components/staff/StaffDetailDrawer';
+import StaffAuditTab from '@/components/staff/StaffAuditTab';
 import {
-  Plus,
   UserPlus,
   Trash2,
   ShieldCheck,
-  Mail,
   X,
   Check,
-  AlertCircle,
   RefreshCw,
-  KeyRound,
   Copy,
   CheckCircle2,
   Share2,
   SlidersHorizontal,
-  Eye,
   Users,
   RotateCcw,
+  History,
+  ChevronDown,
+  ChevronRight,
+  Search,
+  ChevronLeft,
+  Clock,
+  AlertCircle,
+  Lock,
 } from 'lucide-react';
 import { format } from 'date-fns';
+
+const PAGE_SIZE = 10;
 
 export default function StaffPage() {
   const { user, isPlatformAdmin } = useAuth();
   const { currentBusiness, currentRole, hasPerm, refreshBusiness } = useTenant();
   const { showSuccess, showError } = useToast();
 
-  const [activeTab, setActiveTab] = useState<'members' | 'roles'>('members');
+  const [activeTab, setActiveTab] = useState<'members' | 'roles' | 'audit'>('members');
   const [members, setMembers] = useState<BusinessMember[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [modalOpen, setModalOpen] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  // Invite Link State
   const [invites, setInvites] = useState<OrganizationInvite[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  // Filters & Pagination
+  const [searchQuery, setSearchQuery] = useState('');
+  const [roleFilter, setRoleFilter] = useState<'ALL' | 'owner' | 'staff'>('ALL');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'active' | 'suspended'>('ALL');
+  const [memberPage, setMemberPage] = useState(1);
+  const [inviteFilter, setInviteFilter] = useState<'pending' | 'accepted' | 'all'>('pending');
+
+  // Detail Drawer
+  const [drawerMember, setDrawerMember] = useState<BusinessMember | null>(null);
+
+  // Add Member Modal
+  const [addModalOpen, setAddModalOpen] = useState(false);
+  const [addSubmitting, setAddSubmitting] = useState(false);
+  const [addError, setAddError] = useState<string | null>(null);
+  const [email, setEmail] = useState('');
+  const [displayName, setDisplayName] = useState('');
+  const [role, setRole] = useState<BusinessRole>('staff');
+  const [addTemplateId, setAddTemplateId] = useState<string>('__org_default__');
+  const [temporaryPassword, setTemporaryPassword] = useState('');
+  const [createdCredentials, setCreatedCredentials] = useState<{
+    email: string;
+    password: string;
+    role: string;
+    name: string;
+  } | null>(null);
+  const [copiedCreds, setCopiedCreds] = useState(false);
+
+  // Invite Modal
   const [inviteModalOpen, setInviteModalOpen] = useState(false);
   const [inviteRole, setInviteRole] = useState<BusinessRole>('staff');
+  const [inviteTemplateId, setInviteTemplateId] = useState<string>('__org_default__');
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteExpiryDays, setInviteExpiryDays] = useState(7);
   const [createdInviteUrl, setCreatedInviteUrl] = useState<string | null>(null);
@@ -64,102 +93,115 @@ export default function StaffPage() {
   const [inviteCopied, setInviteCopied] = useState(false);
   const [inviteError, setInviteError] = useState<string | null>(null);
 
-  // Success Credentials Dialog State
-  const [createdCredentials, setCreatedCredentials] = useState<{
-    email: string;
-    password: string;
-    role: string;
-    name: string;
-  } | null>(null);
-  const [copied, setCopied] = useState(false);
-
-  // Reset Password Modal State
-  const [resetModalOpen, setResetModalOpen] = useState(false);
-  const [resetMember, setResetMember] = useState<BusinessMember | null>(null);
-  const [newPassword, setNewPassword] = useState('');
-  const [resetSubmitting, setResetSubmitting] = useState(false);
-
-  // Add Member Form State
-  const [email, setEmail] = useState('');
-  const [displayName, setDisplayName] = useState('');
-  const [role, setRole] = useState<BusinessRole>('staff');
-  const [temporaryPassword, setTemporaryPassword] = useState('');
-
-  // Per-Member Permissions Checkboxes Modal State
-  const [editingMember, setEditingMember] = useState<BusinessMember | null>(null);
-  const [memberDraftRole, setMemberDraftRole] = useState<BusinessRole>('staff');
-  const [memberUseCustomPerms, setMemberUseCustomPerms] = useState<boolean>(false);
-  const [memberDraftPerms, setMemberDraftPerms] = useState<Permission[]>([]);
-  const [savingMemberPerms, setSavingMemberPerms] = useState<boolean>(false);
-
-  // Organization Default Staff Permissions State
-  const [orgRoleOverrides, setOrgRoleOverrides] = useState<Partial<Record<BusinessRole, string[]>>>({});
-  const [savingRoleMatrix, setSavingRoleMatrix] = useState(false);
+  // Organization Default Staff Matrix Editor
+  const [orgStaffPermsDraft, setOrgStaffPermsDraft] = useState<Permission[] | null>(null);
+  const [expandedOrgGroups, setExpandedOrgGroups] = useState<Record<string, boolean>>(() => {
+    const initOpen: Record<string, boolean> = {};
+    for (const grp of PERMISSION_GROUPS) {
+      initOpen[grp.id] = grp.id === 'bookings_rentals' || grp.id === 'financials_reports';
+    }
+    return initOpen;
+  });
+  const [savingOrgDefaults, setSavingOrgDefaults] = useState(false);
 
   const businessId = currentBusiness?.id;
-  const canManageStaff = isPlatformAdmin || currentRole === 'owner' || hasPerm('MANAGE_STAFF');
+  const orgRoleOverrides = currentBusiness?.settings?.rolePermissions;
+  const orgStaffPerms = useMemo(
+    () => orgStaffPermsDraft ?? getRolePermissions('staff', orgRoleOverrides),
+    [orgStaffPermsDraft, orgRoleOverrides]
+  );
+  const setOrgStaffPerms = (updater: Permission[] | ((prev: Permission[]) => Permission[])) => {
+    setOrgStaffPermsDraft((prevDraft) => {
+      const base = prevDraft ?? getRolePermissions('staff', orgRoleOverrides);
+      return typeof updater === 'function' ? updater(base) : updater;
+    });
+  };
+  const isCurrentUserOwnerOrPlatform = isPlatformAdmin || currentRole === 'owner';
+  const canManageStaff = isCurrentUserOwnerOrPlatform || hasPerm('MANAGE_STAFF');
+  const canManageAccessControl = isCurrentUserOwnerOrPlatform || hasPerm('MANAGE_ACCESS_CONTROL');
+  const canRevokeInvite = isCurrentUserOwnerOrPlatform || hasPerm('REVOKE_STAFF_INVITE');
+  const canViewAudit = isCurrentUserOwnerOrPlatform || hasPerm('MANAGE_ACCESS_CONTROL') || hasPerm('VIEW_AUDIT_LOGS');
 
-  useEffect(() => {
-    if (currentBusiness?.settings?.rolePermissions) {
-      setOrgRoleOverrides(currentBusiness.settings.rolePermissions);
-    } else {
-      setOrgRoleOverrides({});
-    }
-  }, [currentBusiness?.settings?.rolePermissions]);
-
-  const fetchMembers = async () => {
+  const fetchStaffAndInvites = useCallback(async () => {
     if (!user || !businessId) return;
     setLoading(true);
     try {
       const token = await user.getIdToken();
-      const res = await fetch('/api/staff', {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'x-business-id': businessId,
-        },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setMembers(data.members || []);
+      const headers = {
+        Authorization: `Bearer ${token}`,
+        'x-business-id': businessId,
+      };
+      const [staffRes, invRes] = await Promise.all([
+        fetch('/api/staff', { headers, cache: 'no-store' }),
+        fetch('/api/invites', { headers, cache: 'no-store' }),
+      ]);
+      if (staffRes.ok) {
+        const sData = await staffRes.json();
+        setMembers(sData.members || []);
       }
-    } catch (err) {
-      console.error('Failed to fetch staff members:', err);
+      if (invRes.ok) {
+        const iData = await invRes.json();
+        setInvites(iData.invites || []);
+      }
+    } catch {
+      showError('Could not load team directory.');
     } finally {
       setLoading(false);
     }
-  };
-
-  const fetchInvites = async () => {
-    if (!user || !businessId) return;
-    try {
-      const token = await user.getIdToken();
-      const res = await fetch('/api/invites', {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'x-business-id': businessId,
-        },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setInvites(data.invites || []);
-      }
-    } catch (err) {
-      console.error('Failed to fetch invites:', err);
-    }
-  };
+  }, [user, businessId, showError]);
 
   useEffect(() => {
-    fetchMembers();
-    fetchInvites();
-  }, [user, businessId]);
+    const t = setTimeout(() => {
+      void fetchStaffAndInvites();
+    }, 0);
+    return () => clearTimeout(t);
+  }, [fetchStaffAndInvites]);
 
-  const handleRoleChange = async (member: BusinessMember, newRole: BusinessRole) => {
-    if (!user || !businessId || !canManageStaff) return;
-    setMembers((prev) =>
-      prev.map((item) =>
-        item.id === member.id ? { ...item, role: newRole, roles: [newRole] } : item
-      )
-    );
+  const filteredMembers = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return members.filter((m) => {
+      const normRole = normalizeBusinessRole(m.role);
+      const status = (m.status || 'active').toLowerCase();
+      if (roleFilter !== 'ALL' && normRole !== roleFilter) return false;
+      if (statusFilter !== 'ALL' && status !== statusFilter) return false;
+      if (q) {
+        const hay = `${m.userName || ''} ${m.userEmail || ''} ${normRole}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [members, searchQuery, roleFilter, statusFilter]);
+
+  const totalMemberPages = Math.max(1, Math.ceil(filteredMembers.length / PAGE_SIZE));
+  const paginatedMembers = useMemo(() => {
+    const start = (memberPage - 1) * PAGE_SIZE;
+    return filteredMembers.slice(start, start + PAGE_SIZE);
+  }, [filteredMembers, memberPage]);
+
+  const filteredInvites = useMemo(() => {
+    if (inviteFilter === 'pending') return invites.filter((i) => i.status === 'pending');
+    if (inviteFilter === 'accepted') return invites.filter((i) => i.status === 'accepted');
+    return invites;
+  }, [invites, inviteFilter]);
+
+  const stats = useMemo(() => {
+    const activeCount = members.filter((m) => (m.status || 'active') === 'active').length;
+    const ownersCount = members.filter((m) => normalizeBusinessRole(m.role) === 'owner').length;
+    const customCount = members.filter(
+      (m) => normalizeBusinessRole(m.role) === 'staff' && Boolean(m.useCustomPermissions)
+    ).length;
+    const pendingInvitesCount = invites.filter((i) => i.status === 'pending').length;
+    return { activeCount, ownersCount, customCount, pendingInvitesCount };
+  }, [members, invites]);
+
+  const handleSaveDrawerMember = async (payload: {
+    memberId: string;
+    role: BusinessRole;
+    useCustomPermissions: boolean;
+    customPermissions: Permission[];
+    roleTemplateId?: string;
+  }): Promise<boolean> => {
+    if (!user || !businessId) return false;
     try {
       const token = await user.getIdToken();
       const res = await fetch('/api/staff', {
@@ -169,140 +211,67 @@ export default function StaffPage() {
           Authorization: `Bearer ${token}`,
           'x-business-id': businessId,
         },
-        body: JSON.stringify({
-          memberId: member.id,
-          role: newRole,
-          roles: [newRole],
-        }),
+        body: JSON.stringify(payload),
       });
-      if (res.ok) {
-        showSuccess(`Updated role to ${ROLE_DEFINITIONS[newRole].label}.`);
-      } else {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || 'Failed to update role');
-      }
-    } catch (err: any) {
-      showError(err.message || 'Failed to update role.');
-      await fetchMembers();
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Failed to update access settings');
+      showSuccess('Member role & permissions saved cleanly.');
+      await fetchStaffAndInvites();
+      return true;
+    } catch (err: unknown) {
+      showError(err instanceof Error ? err.message : 'Could not update member permissions');
+      return false;
     }
   };
 
-  // Open the detailed per-staff Permissions Approval Modal
-  const openMemberPermissionsModal = (member: BusinessMember) => {
-    const normalizedRole = normalizeBusinessRole(member.role);
-    const effective = resolveEffectivePermissions(member, orgRoleOverrides);
-    setEditingMember(member);
-    setMemberDraftRole(normalizedRole);
-    setMemberUseCustomPerms(Boolean(member.useCustomPermissions));
-    setMemberDraftPerms(effective);
-  };
-
-  const notifyCascadeChanges = (autoAdded: Permission[], autoRemoved: Permission[]) => {
-    if (autoAdded.length > 0) {
-      const labels = autoAdded.map((p) => PERMISSION_META_BY_KEY[p]?.label || p).join(', ');
-      showSuccess(`Also enabled required prerequisite(s): ${labels}`);
-    }
-    if (autoRemoved.length > 0) {
-      const labels = autoRemoved.map((p) => PERMISSION_META_BY_KEY[p]?.label || p).join(', ');
-      showSuccess(`Also disabled dependent permission(s): ${labels}`);
-    }
-  };
-
-  // Toggle individual permission checkbox inside the per-staff modal
-  const toggleDraftMemberPerm = (perm: Permission) => {
-    if (memberDraftRole === 'owner') return;
-    const res = applyPermissionToggle(memberDraftPerms, perm);
-    setMemberUseCustomPerms(true);
-    setMemberDraftPerms(res.permissions);
-    notifyCascadeChanges(res.autoAdded, res.autoRemoved);
-  };
-
-  const toggleAllGroupInMemberModal = (groupPermissions: Permission[], selectAll: boolean) => {
-    if (memberDraftRole === 'owner') return;
-    const res = applyPermissionGroupToggle(memberDraftPerms, groupPermissions, selectAll);
-    setMemberUseCustomPerms(true);
-    setMemberDraftPerms(res.permissions);
-    notifyCascadeChanges(res.autoAdded, res.autoRemoved);
-  };
-
-  const resetDraftMemberToStaffDefaults = () => {
-    setMemberUseCustomPerms(false);
-    const defaults = getRolePermissions('staff', orgRoleOverrides);
-    setMemberDraftPerms(defaults);
-  };
-
-  const handleSaveMemberPermissions = async () => {
-    if (!user || !businessId || !editingMember) return;
-    setSavingMemberPerms(true);
-    try {
-      const token = await user.getIdToken();
-      const res = await fetch('/api/staff', {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-          'x-business-id': businessId,
-        },
-        body: JSON.stringify({
-          memberId: editingMember.id,
-          role: memberDraftRole,
-          roles: [memberDraftRole],
-          useCustomPermissions: memberDraftRole === 'staff' ? memberUseCustomPerms : false,
-          customPermissions:
-            memberDraftRole === 'staff' && memberUseCustomPerms ? memberDraftPerms : [],
-        }),
-      });
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || 'Failed to save staff permissions');
-      }
-      showSuccess(
-        `Approved permissions saved for ${editingMember.userName || editingMember.userEmail}!`
-      );
-      setEditingMember(null);
-      await fetchMembers();
-    } catch (err: any) {
-      showError(err.message || 'Failed to save staff permissions');
-    } finally {
-      setSavingMemberPerms(false);
-    }
-  };
-
-  // Organization-Wide Default Staff Permissions Handlers
-  const defaultStaffEffectivePerms = useMemo(() => {
-    return getRolePermissions('staff', orgRoleOverrides);
-  }, [orgRoleOverrides]);
-
-  const toggleDefaultStaffPermission = (perm: Permission) => {
-    const currentList = getRolePermissions('staff', orgRoleOverrides);
-    const res = applyPermissionToggle(currentList, perm);
-    setOrgRoleOverrides((prev) => ({
-      ...prev,
-      staff: res.permissions,
-    }));
-    notifyCascadeChanges(res.autoAdded, res.autoRemoved);
-  };
-
-  const toggleAllGroupInDefaultStaff = (groupPermissions: Permission[], selectAll: boolean) => {
-    const currentList = getRolePermissions('staff', orgRoleOverrides);
-    const res = applyPermissionGroupToggle(currentList, groupPermissions, selectAll);
-    setOrgRoleOverrides((prev) => ({
-      ...prev,
-      staff: res.permissions,
-    }));
-    notifyCascadeChanges(res.autoAdded, res.autoRemoved);
-  };
-
-  const handleResetDefaultStaffPermissions = () => {
-    setOrgRoleOverrides((prev) => ({
-      ...prev,
-      staff: [...DEFAULT_ROLE_PERMISSIONS.staff],
-    }));
-  };
-
-  const handleSaveDefaultStaffPermissions = async () => {
+  const handleToggleSuspendMember = async (member: BusinessMember) => {
     if (!user || !businessId) return;
-    setSavingRoleMatrix(true);
+    const nextStatus = member.status === 'suspended' ? 'active' : 'suspended';
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch('/api/staff', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'x-business-id': businessId,
+        },
+        body: JSON.stringify({ memberId: member.id, status: nextStatus }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Failed to change account status');
+      showSuccess(nextStatus === 'suspended' ? 'Staff portal access suspended.' : 'Staff portal access restored.');
+      setDrawerMember((prev) => (prev?.id === member.id ? { ...prev, status: nextStatus } : prev));
+      await fetchStaffAndInvites();
+    } catch (err: unknown) {
+      showError(err instanceof Error ? err.message : 'Status update failed');
+    }
+  };
+
+  const handleRemoveMember = async (member: BusinessMember) => {
+    if (!user || !businessId) return;
+    if (!confirm(`Remove ${member.userEmail} from ${currentBusiness?.name || 'this organization'}?`)) return;
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch(`/api/staff?memberId=${encodeURIComponent(member.id)}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'x-business-id': businessId,
+        },
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Failed to remove member');
+      showSuccess(`${member.userEmail} removed.`);
+      await fetchStaffAndInvites();
+    } catch (err: unknown) {
+      showError(err instanceof Error ? err.message : 'Could not remove member');
+    }
+  };
+
+  const handleSaveOrgDefaults = async () => {
+    if (!user || !businessId) return;
+    setSavingOrgDefaults(true);
     try {
       const token = await user.getIdToken();
       const res = await fetch('/api/staff', {
@@ -314,29 +283,86 @@ export default function StaffPage() {
         },
         body: JSON.stringify({
           action: 'update_role_permissions',
-          rolePermissions: orgRoleOverrides,
+          rolePermissions: { staff: orgStaffPerms },
         }),
       });
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || 'Failed to save staff permissions');
-      }
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Failed to update organization defaults');
+      showSuccess('Organization default Staff permissions saved.');
+      setOrgStaffPermsDraft(null);
       await refreshBusiness();
-      showSuccess('Default Staff permissions saved! Staff sidebar & access updated immediately.');
-    } catch (err: any) {
-      showError(err.message || 'Failed to save staff permissions.');
+    } catch (err: unknown) {
+      showError(err instanceof Error ? err.message : 'Could not save default Staff permissions');
     } finally {
-      setSavingRoleMatrix(false);
+      setSavingOrgDefaults(false);
     }
   };
 
-  const handleCreateInvite = async (e: React.FormEvent) => {
+  const handleAddMemberSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || !businessId) return;
-    setInviteSubmitting(true);
-    setInviteError(null);
+    setAddError(null);
+    setAddSubmitting(true);
     try {
       const token = await user.getIdToken();
+      const isDefaultInherit = role === 'staff' && addTemplateId === '__org_default__';
+      const tpl = STAFF_ROLE_TEMPLATES.find((t) => t.id === addTemplateId);
+      const res = await fetch('/api/staff', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'x-business-id': businessId,
+        },
+        body: JSON.stringify({
+          email: email.trim(),
+          displayName: displayName.trim(),
+          role,
+          ...(role === 'staff'
+            ? {
+                useCustomPermissions: !isDefaultInherit,
+                ...(tpl ? { roleTemplateId: tpl.id, customPermissions: tpl.permissions } : {}),
+              }
+            : {}),
+          ...(temporaryPassword.trim() ? { temporaryPassword: temporaryPassword.trim() } : {}),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to add member');
+
+      setAddModalOpen(false);
+      if (data.isNewUser && data.temporaryPassword) {
+        setCreatedCredentials({
+          email: email.trim(),
+          password: data.temporaryPassword,
+          role,
+          name: displayName.trim() || email.trim(),
+        });
+      } else {
+        showSuccess(data.message || `${email} added to organization!`);
+      }
+      setEmail('');
+      setDisplayName('');
+      setTemporaryPassword('');
+      setRole('staff');
+      setAddTemplateId('__org_default__');
+      await fetchStaffAndInvites();
+    } catch (err: unknown) {
+      setAddError(err instanceof Error ? err.message : 'Error adding team member');
+    } finally {
+      setAddSubmitting(false);
+    }
+  };
+
+  const handleCreateInviteSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !businessId) return;
+    setInviteError(null);
+    setInviteSubmitting(true);
+    try {
+      const token = await user.getIdToken();
+      const isDefaultInherit = inviteRole === 'staff' && inviteTemplateId === '__org_default__';
+      const tpl = STAFF_ROLE_TEMPLATES.find((t) => t.id === inviteTemplateId);
       const res = await fetch('/api/invites', {
         method: 'POST',
         headers: {
@@ -346,1026 +372,801 @@ export default function StaffPage() {
         },
         body: JSON.stringify({
           role: inviteRole,
-          roles: [inviteRole],
-          invitedEmail: inviteEmail.trim() || undefined,
+          ...(inviteRole === 'staff'
+            ? {
+                useCustomPermissions: !isDefaultInherit,
+                ...(tpl ? { roleTemplateId: tpl.id, customPermissions: tpl.permissions } : {}),
+              }
+            : {}),
+          ...(inviteEmail.trim() ? { invitedEmail: inviteEmail.trim() } : {}),
           expiresInDays: inviteExpiryDays,
         }),
       });
-
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || 'Failed to generate invitation link.');
-      }
-
       const data = await res.json();
-      setCreatedInviteUrl(data.invite.inviteUrl);
-      showSuccess('Invitation link generated successfully!');
-      await fetchInvites();
-    } catch (err: any) {
-      console.error('Failed to create invite:', err);
-      setInviteError(err.message || 'Failed to generate invite link.');
-      showError(err.message || 'Failed to generate invite link.');
+      if (!res.ok) throw new Error(data.error || 'Failed to create invite link');
+      setCreatedInviteUrl(data.invite?.inviteUrl || null);
+      setInviteEmail('');
+      await fetchStaffAndInvites();
+    } catch (err: unknown) {
+      setInviteError(err instanceof Error ? err.message : 'Error generating invite link');
     } finally {
       setInviteSubmitting(false);
     }
   };
 
-  const handleAddMember = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!user || !businessId || !email) return;
-    setSubmitting(true);
-    setError(null);
-
-    try {
-      const token = await user.getIdToken();
-      const res = await fetch('/api/staff', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-          'x-business-id': businessId,
-        },
-        body: JSON.stringify({
-          email,
-          displayName,
-          role,
-          roles: [role],
-          temporaryPassword: temporaryPassword || undefined,
-        }),
-      });
-
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || 'Failed to add staff member.');
-      }
-
-      const data = await res.json();
-      setCreatedCredentials({
-        email: email.trim(),
-        password: data.temporaryPassword || temporaryPassword || 'Assigned Password',
-        role: ROLE_DEFINITIONS[role]?.label || role,
-        name: displayName || email.split('@')[0],
-      });
-
-      setModalOpen(false);
-      setEmail('');
-      setDisplayName('');
-      setRole('staff');
-      setTemporaryPassword('');
-      showSuccess('Team member added successfully.');
-      await fetchMembers();
-    } catch (err: any) {
-      console.error('Failed to add staff:', err);
-      setError(err.message || 'Failed to add staff member.');
-      showError(err.message || 'Failed to add staff member.');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleResetPasswordSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!user || !businessId || !resetMember || !newPassword) return;
-    if (newPassword.trim().length < 6) {
-      showError('Password must be at least 6 characters long.');
-      return;
-    }
-    setResetSubmitting(true);
-    try {
-      const token = await user.getIdToken();
-      const res = await fetch('/api/staff', {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-          'x-business-id': businessId,
-        },
-        body: JSON.stringify({
-          memberId: resetMember.id,
-          newPassword: newPassword.trim(),
-        }),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || 'Failed to reset password');
-      }
-      setCreatedCredentials({
-        email: resetMember.userEmail,
-        password: newPassword.trim(),
-        role: ROLE_DEFINITIONS[normalizeBusinessRole(resetMember.role)].label,
-        name: resetMember.userName || resetMember.userEmail.split('@')[0],
-      });
-      setResetModalOpen(false);
-      setResetMember(null);
-      setNewPassword('');
-      showSuccess('Password reset successfully.');
-    } catch (err: any) {
-      showError(err.message || 'Error resetting password. Please try again.');
-    } finally {
-      setResetSubmitting(false);
-    }
-  };
-
-  const handleRemoveMember = async (memberId: string, memberEmail: string) => {
+  const handleRevokeInvite = async (inviteId: string) => {
     if (!user || !businessId) return;
-    if (!confirm(`Are you sure you want to remove ${memberEmail} from ${currentBusiness?.name}?`)) return;
-
     try {
       const token = await user.getIdToken();
-      const res = await fetch(`/api/staff?memberId=${encodeURIComponent(memberId)}`, {
+      const res = await fetch(`/api/invites?inviteId=${encodeURIComponent(inviteId)}`, {
         method: 'DELETE',
         headers: {
           Authorization: `Bearer ${token}`,
           'x-business-id': businessId,
         },
       });
-      if (res.ok) {
-        showSuccess('Team member removed successfully.');
-        await fetchMembers();
-      } else {
-        const errData = await res.json().catch(() => ({}));
-        showError(errData.error || 'Failed to remove member.');
-      }
-    } catch (err: any) {
-      console.error('Failed to delete member:', err);
-      showError(err.message || 'Failed to remove member. Please try again.');
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Failed to revoke invite');
+      showSuccess('Invitation revoked.');
+      await fetchStaffAndInvites();
+    } catch (err: unknown) {
+      showError(err instanceof Error ? err.message : 'Could not revoke invitation');
     }
   };
 
   return (
-    <AdminGuard requiredPermission="MANAGE_STAFF">
+    <AdminGuard>
       <SidebarLayout>
-        <div className="space-y-6">
-          {/* Header */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+          {/* Page Header */}
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
             <div>
-              <h1 className="text-2xl font-bold text-stone-900 font-heading">
-                Staff & Permissions Management
+              <h1 className="text-2xl font-bold text-stone-900 font-heading tracking-tight">
+                Staff &amp; Access Control
               </h1>
-              <p className="text-sm text-stone-500 font-mono">
-                Manage Owner & Staff access and approve checkboxes for what Staff can see in{' '}
-                {currentBusiness?.name}.
+              <p className="text-xs text-stone-500 mt-1">
+                Manage {currentBusiness?.name || 'organization'} team directory, least-privilege capabilities, invite links, and access change history.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                onClick={() => {
-                  setCreatedInviteUrl(null);
-                  setInviteCopied(false);
-                  setInviteRole('staff');
-                  setInviteModalOpen(true);
-                }}
-                className="px-3.5 py-2 bg-white border border-stone-300 hover:bg-stone-50 text-stone-700 font-semibold rounded-lg shadow-xs text-xs flex items-center gap-2 transition-colors cursor-pointer"
-              >
-                <Share2 className="w-3.5 h-3.5 text-emerald-800" />
-                <span>Invite via Link</span>
-              </button>
-              <button
-                onClick={() => {
-                  setRole('staff');
-                  setModalOpen(true);
-                }}
-                className="px-3.5 py-2 bg-[#087F5B] text-white font-semibold rounded-lg shadow-xs hover:bg-[#075E4A] transition-colors flex items-center gap-2 text-xs cursor-pointer"
-              >
-                <UserPlus className="w-3.5 h-3.5" />
-                <span>Add Staff Member</span>
-              </button>
+              {canManageStaff && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCreatedInviteUrl(null);
+                      setInviteError(null);
+                      setInviteModalOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-stone-300 bg-white hover:bg-stone-50 text-xs font-bold text-stone-800 cursor-pointer shadow-xs"
+                  >
+                    <Share2 className="w-3.5 h-3.5 text-[#087F5B]" />
+                    <span>Invite Link</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAddError(null);
+                      setAddModalOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#174A3A] hover:bg-[#123B30] text-white text-xs font-bold cursor-pointer shadow-xs"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>Add Staff Member</span>
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
-          {/* Primary Navigation Tabs */}
-          <div className="flex flex-wrap items-center gap-2 border-b border-stone-200 pb-3">
+          {/* KPI Overview Strip */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="bg-white border border-stone-200 rounded-2xl p-4 shadow-xs">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-stone-400 font-mono">Active Team</p>
+              <p className="text-2xl font-bold font-mono text-stone-900 mt-1">{stats.activeCount}</p>
+              <p className="text-[11px] text-stone-500 mt-0.5">{stats.ownersCount} Owner · {members.length} total</p>
+            </div>
+            <div className="bg-white border border-stone-200 rounded-2xl p-4 shadow-xs">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-stone-400 font-mono">Org Default Matrix</p>
+              <p className="text-2xl font-bold font-mono text-[#087F5B] mt-1">{orgStaffPerms.length}</p>
+              <p className="text-[11px] text-stone-500 mt-0.5">Baseline staff permissions</p>
+            </div>
+            <div className="bg-white border border-stone-200 rounded-2xl p-4 shadow-xs">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-stone-400 font-mono">Custom Overrides</p>
+              <p className="text-2xl font-bold font-mono text-indigo-700 mt-1">{stats.customCount}</p>
+              <p className="text-[11px] text-stone-500 mt-0.5">Staff with custom checkboxes</p>
+            </div>
+            <div className="bg-white border border-stone-200 rounded-2xl p-4 shadow-xs">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-stone-400 font-mono">Pending Invites</p>
+              <p className="text-2xl font-bold font-mono text-amber-700 mt-1">{stats.pendingInvitesCount}</p>
+              <p className="text-[11px] text-stone-500 mt-0.5">Unclaimed onboarding links</p>
+            </div>
+          </div>
+
+          {/* Navigation Tabs */}
+          <div className="border-b border-stone-200 flex items-center gap-2 overflow-x-auto">
             <button
               type="button"
               onClick={() => setActiveTab('members')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all cursor-pointer ${
+              className={`inline-flex items-center gap-2 px-4 py-2.5 text-xs font-bold border-b-2 whitespace-nowrap cursor-pointer ${
                 activeTab === 'members'
-                  ? 'bg-[#0E2E25] text-white shadow-xs'
-                  : 'bg-white border border-stone-200 text-stone-600 hover:bg-stone-50'
+                  ? 'border-[#174A3A] text-[#174A3A]'
+                  : 'border-transparent text-stone-500 hover:text-stone-800'
               }`}
             >
-              <Users className="w-4 h-4" />
-              <span>Team Directory ({members.length})</span>
+              <Users className="w-3.5 h-3.5" />
+              <span>Team Directory &amp; Invites</span>
             </button>
             <button
               type="button"
               onClick={() => setActiveTab('roles')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all cursor-pointer ${
+              className={`inline-flex items-center gap-2 px-4 py-2.5 text-xs font-bold border-b-2 whitespace-nowrap cursor-pointer ${
                 activeTab === 'roles'
-                  ? 'bg-[#0E2E25] text-white shadow-xs'
-                  : 'bg-white border border-stone-200 text-stone-600 hover:bg-stone-50'
+                  ? 'border-[#174A3A] text-[#174A3A]'
+                  : 'border-transparent text-stone-500 hover:text-stone-800'
               }`}
             >
-              <SlidersHorizontal className="w-4 h-4" />
-              <span>What Staff Can See (Approve Checkboxes)</span>
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>Organization Default Role</span>
             </button>
+            {canViewAudit && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('audit')}
+                className={`inline-flex items-center gap-2 px-4 py-2.5 text-xs font-bold border-b-2 whitespace-nowrap cursor-pointer ${
+                  activeTab === 'audit'
+                    ? 'border-[#174A3A] text-[#174A3A]'
+                    : 'border-transparent text-stone-500 hover:text-stone-800'
+                }`}
+              >
+                <History className="w-3.5 h-3.5" />
+                <span>Access Audit Trail</span>
+              </button>
+            )}
           </div>
 
-          {activeTab === 'members' ? (
-            <>
-              {/* Strict Two Organization Roles Banner: Owner & Staff */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="bg-white p-4 border border-stone-200 rounded-xl shadow-xs flex flex-col justify-between gap-2">
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-50 text-amber-800 border border-amber-300">
-                        <ShieldCheck className="w-3.5 h-3.5" /> Owner
-                      </span>
-                      <span className="text-xs font-mono text-stone-500">
-                        {members.filter((m) => normalizeBusinessRole(m.role) === 'owner').length} member(s)
-                      </span>
-                    </div>
-                    <p className="text-xs text-stone-600 mt-1">
-                      Full administrative authority over business settings, pricing, financials, staff management, and all operational modules.
-                    </p>
-                  </div>
+          {/* TAB 1: MEMBERS & INVITES */}
+          {activeTab === 'members' && (
+            <div className="space-y-6">
+              {/* Filter Bar */}
+              <div className="bg-white border border-stone-200 rounded-2xl p-3.5 shadow-xs flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
+                <div className="relative flex-1 max-w-md">
+                  <Search className="w-4 h-4 text-stone-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => {
+                      setSearchQuery(e.target.value);
+                      setMemberPage(1);
+                    }}
+                    placeholder="Search team by name or email..."
+                    className="w-full pl-9 pr-3 py-2 rounded-xl border border-stone-200 text-xs focus:outline-none focus:ring-2 focus:ring-[#174A3A]/25"
+                  />
                 </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={roleFilter}
+                    onChange={(e) => {
+                      setRoleFilter(e.target.value as 'ALL' | 'owner' | 'staff');
+                      setMemberPage(1);
+                    }}
+                    className="px-3 py-2 rounded-xl border border-stone-200 bg-white text-xs font-semibold text-stone-700"
+                  >
+                    <option value="ALL">All Roles</option>
+                    <option value="owner">Owner</option>
+                    <option value="staff">Staff</option>
+                  </select>
+                  <select
+                    value={statusFilter}
+                    onChange={(e) => {
+                      setStatusFilter(e.target.value as 'ALL' | 'active' | 'suspended');
+                      setMemberPage(1);
+                    }}
+                    className="px-3 py-2 rounded-xl border border-stone-200 bg-white text-xs font-semibold text-stone-700"
+                  >
+                    <option value="ALL">All Statuses</option>
+                    <option value="active">Active</option>
+                    <option value="suspended">Suspended</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => void fetchStaffAndInvites()}
+                    className="p-2 rounded-xl border border-stone-200 bg-white hover:bg-stone-50 text-stone-600 cursor-pointer"
+                    title="Refresh directory"
+                  >
+                    <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+                  </button>
+                </div>
+              </div>
 
-                <div className="bg-white p-4 border border-stone-200 rounded-xl shadow-xs flex flex-col justify-between gap-2">
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                        <ShieldCheck className="w-3.5 h-3.5" /> Staff
-                      </span>
+              {/* Desktop Table */}
+              <div className="bg-white border border-stone-200 rounded-2xl shadow-xs overflow-hidden hidden md:block">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-stone-50 text-stone-500 font-semibold border-b border-stone-200">
+                    <tr>
+                      <th className="py-3 px-4">Team Member</th>
+                      <th className="py-3 px-4">Role</th>
+                      <th className="py-3 px-4">Permission Scope</th>
+                      <th className="py-3 px-4">Status</th>
+                      <th className="py-3 px-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100">
+                    {loading && members.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="py-10 text-center text-stone-500 font-mono">
+                          Loading staff directory...
+                        </td>
+                      </tr>
+                    ) : paginatedMembers.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="py-10 text-center text-stone-500">
+                          No staff members match your current filters.
+                        </td>
+                      </tr>
+                    ) : (
+                      paginatedMembers.map((m) => {
+                        const normRole = normalizeBusinessRole(m.role);
+                        const effPerms = resolveEffectivePermissions(m, orgRoleOverrides);
+                        const isSelf = m.userId === user?.uid;
+                        const canDelete =
+                          canManageStaff &&
+                          !isSelf &&
+                          !(normRole === 'owner' && !isCurrentUserOwnerOrPlatform);
+
+                        return (
+                          <tr key={m.id} className="hover:bg-stone-50/70 transition-colors">
+                            <td className="py-3.5 px-4">
+                              <div className="flex items-center gap-3">
+                                <div className="w-8 h-8 rounded-xl bg-stone-900 text-white text-[11px] font-bold flex items-center justify-center shrink-0">
+                                  {(m.userName || m.userEmail || 'U').slice(0, 2).toUpperCase()}
+                                </div>
+                                <div>
+                                  <p className="font-bold text-stone-900">
+                                    {m.userName || 'Team Member'}{' '}
+                                    {isSelf && (
+                                      <span className="ml-1 text-[10px] font-mono text-[#087F5B]">(You)</span>
+                                    )}
+                                  </p>
+                                  <p className="text-[11px] text-stone-500 font-mono">{m.userEmail}</p>
+                                </div>
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-4">
+                              <span
+                                className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                  normRole === 'owner'
+                                    ? 'bg-amber-100 text-amber-900 border border-amber-200'
+                                    : 'bg-emerald-50 text-emerald-900 border border-emerald-200'
+                                }`}
+                              >
+                                {normRole}
+                              </span>
+                            </td>
+                            <td className="py-3.5 px-4">
+                              {normRole === 'owner' ? (
+                                <span className="text-[11px] font-semibold text-stone-700">
+                                  Full Organization Privileges
+                                </span>
+                              ) : m.useCustomPermissions ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200 text-[10px] font-semibold">
+                                  Custom Override · {effPerms.length} perms
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-stone-100 text-stone-700 border border-stone-200 text-[10px] font-semibold">
+                                  Inherits Org Default ({effPerms.length})
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-3.5 px-4">
+                              <span
+                                className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                  (m.status || 'active') === 'active'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : 'bg-rose-100 text-rose-800'
+                                }`}
+                              >
+                                {m.status || 'active'}
+                              </span>
+                            </td>
+                            <td className="py-3.5 px-4 text-right space-x-2">
+                              <button
+                                type="button"
+                                onClick={() => setDrawerMember(m)}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#174A3A] hover:bg-[#123B30] text-white text-[11px] font-bold cursor-pointer"
+                              >
+                                <ShieldCheck className="w-3.5 h-3.5" />
+                                <span>Manage Access</span>
+                              </button>
+                              {canDelete && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleRemoveMember(m)}
+                                  className="p-1.5 rounded-lg text-stone-400 hover:text-rose-700 hover:bg-rose-50 cursor-pointer"
+                                  title="Remove member"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Mobile Card List */}
+              <div className="space-y-3 md:hidden">
+                {paginatedMembers.map((m) => {
+                  const normRole = normalizeBusinessRole(m.role);
+                  const effPerms = resolveEffectivePermissions(m, orgRoleOverrides);
+                  return (
+                    <div key={m.id} className="bg-white border border-stone-200 rounded-2xl p-4 shadow-xs space-y-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-bold text-sm text-stone-900 truncate">{m.userName || 'Team Member'}</p>
+                          <p className="text-[11px] text-stone-500 font-mono truncate">{m.userEmail}</p>
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                            normRole === 'owner'
+                              ? 'bg-amber-100 text-amber-900'
+                              : 'bg-emerald-100 text-emerald-800'
+                          }`}
+                        >
+                          {normRole}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] text-stone-600">
+                        <span>
+                          {normRole === 'owner'
+                            ? 'All Organization Permissions'
+                            : m.useCustomPermissions
+                            ? `Custom Override · ${effPerms.length} perms`
+                            : `Org Default · ${effPerms.length} perms`}
+                        </span>
+                        <span
+                          className={`font-bold uppercase ${
+                            (m.status || 'active') === 'active' ? 'text-emerald-700' : 'text-rose-700'
+                          }`}
+                        >
+                          {m.status || 'active'}
+                        </span>
+                      </div>
                       <button
                         type="button"
-                        onClick={() => setActiveTab('roles')}
-                        className="text-xs font-bold text-emerald-800 hover:text-emerald-950 underline underline-offset-2 cursor-pointer"
+                        onClick={() => setDrawerMember(m)}
+                        className="w-full py-2 rounded-xl bg-[#174A3A] text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
                       >
-                        Approve What Staff Can See →
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        <span>Manage Access</span>
                       </button>
                     </div>
-                    <p className="text-xs text-stone-600 mt-1">
-                      Team members whose visible sidebar pages and allowed actions (bookings, fleet, loyalty, POS, reports, etc.) are approved by the Owner via checkboxes.
-                    </p>
-                  </div>
-                </div>
+                  );
+                })}
               </div>
 
-              {/* Members Table */}
-              <div className="bg-white border border-stone-200 rounded-xl shadow-xs overflow-hidden">
-                <div className="px-6 py-4 border-b border-stone-100 flex items-center justify-between">
+              {/* Pagination */}
+              {totalMemberPages > 1 && (
+                <div className="flex items-center justify-between text-xs text-stone-500">
+                  <span>
+                    Page {memberPage} of {totalMemberPages} ({filteredMembers.length} members)
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={memberPage <= 1}
+                      onClick={() => setMemberPage((p) => Math.max(1, p - 1))}
+                      className="p-2 rounded-lg border border-stone-200 bg-white disabled:opacity-40 cursor-pointer"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={memberPage >= totalMemberPages}
+                      onClick={() => setMemberPage((p) => Math.min(totalMemberPages, p + 1))}
+                      className="p-2 rounded-lg border border-stone-200 bg-white disabled:opacity-40 cursor-pointer"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Invitations Section */}
+              <div className="bg-white border border-stone-200 rounded-2xl shadow-xs overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-stone-200 bg-stone-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div>
-                    <h3 className="font-bold text-sm text-stone-800 uppercase tracking-wider">
-                      Active Organization Members ({members.length})
-                    </h3>
-                    <p className="text-xs text-stone-500 mt-0.5">
-                      Click <strong>Approve What Staff Can See</strong> on any staff member to check or uncheck their allowed sidebar pages and permissions.
+                    <h3 className="text-sm font-bold text-stone-900">Onboarding Invite Links</h3>
+                    <p className="text-[11px] text-stone-500">
+                      Filter pending or claimed invitation links for this organization.
                     </p>
                   </div>
-                  <button
-                    onClick={fetchMembers}
-                    className="p-1.5 rounded hover:bg-stone-100 text-stone-400 hover:text-stone-600 transition-colors cursor-pointer"
-                    title="Refresh"
-                  >
-                    <RefreshCw className="w-4 h-4" />
-                  </button>
-                </div>
-
-                {loading ? (
-                  <div className="p-12 text-center">
-                    <div className="w-8 h-8 border-3 border-[#087F5B] border-t-transparent rounded-full animate-spin mx-auto mb-3"></div>
-                    <p className="text-xs text-stone-400 font-mono">Loading team members...</p>
-                  </div>
-                ) : members.length === 0 ? (
-                  <div className="p-12 text-center text-xs text-stone-400">
-                    No team members found. Add a team member above.
-                  </div>
-                ) : (
-                  <div className="overflow-x-auto custom-scrollbar">
-                    <table className="min-w-full divide-y divide-stone-100 text-xs">
-                      <thead className="bg-stone-50/70">
-                        <tr>
-                          <th className="px-6 py-3 text-left font-semibold text-stone-500 uppercase tracking-wider">
-                            Member
-                          </th>
-                          <th className="px-6 py-3 text-left font-semibold text-stone-500 uppercase tracking-wider">
-                            Role (Owner / Staff)
-                          </th>
-                          <th className="px-6 py-3 text-left font-semibold text-stone-500 uppercase tracking-wider">
-                            Approved Sidebar Pages & Permissions
-                          </th>
-                          <th className="px-6 py-3 text-left font-semibold text-stone-500 uppercase tracking-wider">
-                            Status
-                          </th>
-                          <th className="px-6 py-3 text-right font-semibold text-stone-500 uppercase tracking-wider">
-                            Actions
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-stone-100">
-                        {members.map((m) => {
-                          const normalizedRole = normalizeBusinessRole(m.role);
-                          const effectivePerms = resolveEffectivePermissions(m, orgRoleOverrides);
-                          const visiblePages = PERMISSION_GROUPS.flatMap((g) => g.permissions)
-                            .filter((p) => p.isSidebarView && effectivePerms.includes(p.key))
-                            .map((p) => p.label.replace(/^View\s+/i, '').replace(/\s+Page$/i, ''));
-
-                          return (
-                            <tr key={m.id} className="hover:bg-stone-50/50">
-                              <td className="px-6 py-4 whitespace-nowrap">
-                                <div className="font-bold text-stone-900">
-                                  {m.userName || m.userEmail.split('@')[0]}
-                                </div>
-                                <div className="text-stone-400 font-mono flex items-center gap-1 mt-0.5">
-                                  <Mail className="w-3 h-3" /> {m.userEmail}
-                                </div>
-                              </td>
-
-                              <td className="px-6 py-4 whitespace-nowrap">
-                                {canManageStaff && m.userId !== user?.uid ? (
-                                  <select
-                                    value={normalizedRole}
-                                    onChange={(e) =>
-                                      handleRoleChange(m, e.target.value as BusinessRole)
-                                    }
-                                    className="px-2.5 py-1.5 border border-stone-200 rounded-lg font-bold text-xs bg-white focus:ring-1 focus:ring-[#087F5B] cursor-pointer"
-                                  >
-                                    <option value="staff">Staff</option>
-                                    <option value="owner">Owner</option>
-                                  </select>
-                                ) : (
-                                  <span
-                                    className={`inline-flex px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider border font-mono ${ROLE_DEFINITIONS[normalizedRole].badgeClass}`}
-                                  >
-                                    {ROLE_DEFINITIONS[normalizedRole].label}
-                                  </span>
-                                )}
-                              </td>
-
-                              <td className="px-6 py-4">
-                                {normalizedRole === 'owner' ? (
-                                  <span className="text-xs font-semibold text-amber-800">
-                                    Full Owner Access (All Pages & Permissions)
-                                  </span>
-                                ) : (
-                                  <div className="space-y-1.5">
-                                    <div className="flex flex-wrap gap-1">
-                                      {visiblePages.slice(0, 6).map((pageName) => (
-                                        <span
-                                          key={pageName}
-                                          className="px-2 py-0.5 bg-stone-100 text-stone-700 rounded text-[10px] font-semibold border border-stone-200"
-                                        >
-                                          {pageName}
-                                        </span>
-                                      ))}
-                                      {visiblePages.length > 6 && (
-                                        <span className="px-2 py-0.5 bg-emerald-50 text-emerald-800 rounded text-[10px] font-bold border border-emerald-200">
-                                          +{visiblePages.length - 6} more
-                                        </span>
-                                      )}
-                                    </div>
-                                    <div className="flex items-center gap-2">
-                                      <button
-                                        type="button"
-                                        onClick={() => openMemberPermissionsModal(m)}
-                                        className="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-200 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-                                      >
-                                        <Eye className="w-3.5 h-3.5 text-emerald-700" />
-                                        <span>
-                                          Approve What They Can See ({effectivePerms.length} checked)
-                                        </span>
-                                      </button>
-                                      {m.useCustomPermissions && (
-                                        <span className="px-2 py-0.5 rounded-full text-[9px] font-bold uppercase bg-amber-50 text-amber-800 border border-amber-200">
-                                          Custom Checkboxes
-                                        </span>
-                                      )}
-                                    </div>
-                                  </div>
-                                )}
-                              </td>
-
-                              <td className="px-6 py-4 whitespace-nowrap">
-                                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
-                                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-600"></span>
-                                  {m.status}
-                                </span>
-                              </td>
-
-                              <td className="px-6 py-4 text-right whitespace-nowrap">
-                                {canManageStaff && (
-                                  <div className="flex justify-end items-center gap-1.5">
-                                    {normalizedRole === 'staff' && (
-                                      <button
-                                        onClick={() => openMemberPermissionsModal(m)}
-                                        className="p-1.5 rounded hover:bg-emerald-50 text-stone-500 hover:text-emerald-800 transition-colors cursor-pointer"
-                                        title="Approve Permissions Checkboxes"
-                                      >
-                                        <SlidersHorizontal className="w-4 h-4" />
-                                      </button>
-                                    )}
-                                    {m.userId !== user?.uid && (
-                                      <>
-                                        <button
-                                          onClick={() => {
-                                            setResetMember(m);
-                                            setNewPassword('');
-                                            setResetModalOpen(true);
-                                          }}
-                                          className="p-1.5 rounded hover:bg-stone-100 text-stone-400 hover:text-stone-700 transition-colors cursor-pointer"
-                                          title="Reset Password"
-                                        >
-                                          <KeyRound className="w-4 h-4 text-amber-600" />
-                                        </button>
-                                        <button
-                                          onClick={() => handleRemoveMember(m.id, m.userEmail)}
-                                          className="p-1.5 rounded hover:bg-red-50 text-stone-400 hover:text-red-600 transition-colors cursor-pointer"
-                                          title="Remove from team"
-                                        >
-                                          <Trash2 className="w-4 h-4" />
-                                        </button>
-                                      </>
-                                    )}
-                                  </div>
-                                )}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
-
-              {/* Pending Team Invitations Section */}
-              <div className="bg-white border border-stone-200 rounded-xl shadow-xs overflow-hidden">
-                <div className="p-4 border-b border-stone-100 flex items-center justify-between">
-                  <div>
-                    <h3 className="text-sm font-bold text-stone-900 flex items-center gap-2">
-                      <Share2 className="w-4 h-4 text-emerald-800" />
-                      Pending Organization Invitations
-                    </h3>
-                    <p className="text-xs text-stone-500 mt-0.5">
-                      Shareable invite links generated for prospective staff members.
-                    </p>
-                  </div>
-                  <button
-                    onClick={() => {
-                      setCreatedInviteUrl(null);
-                      setInviteCopied(false);
-                      setInviteRole('staff');
-                      setInviteModalOpen(true);
-                    }}
-                    className="px-3 py-1.5 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-lg text-xs font-semibold hover:bg-emerald-100 transition-colors flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    New Invite Link
-                  </button>
-                </div>
-
-                {invites.length === 0 ? (
-                  <div className="p-8 text-center text-xs text-stone-500 space-y-1">
-                    <p>No active or pending invitation links.</p>
-                    <p className="text-stone-400">
-                      Click &ldquo;New Invite Link&rdquo; above to invite staff members to{' '}
-                      {currentBusiness?.name}.
-                    </p>
-                  </div>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="min-w-full divide-y divide-stone-200 text-xs">
-                      <thead className="bg-stone-50 text-stone-400 uppercase font-semibold">
-                        <tr>
-                          <th className="px-4 py-2.5 text-left">Role</th>
-                          <th className="px-4 py-2.5 text-left">Invited Recipient</th>
-                          <th className="px-4 py-2.5 text-left">Status</th>
-                          <th className="px-4 py-2.5 text-left">Expires</th>
-                          <th className="px-4 py-2.5 text-right">Actions</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-stone-100">
-                        {invites.map((inv) => {
-                          const r = normalizeBusinessRole(inv.role);
-                          return (
-                            <tr key={inv.id} className="hover:bg-stone-50/50">
-                              <td className="px-4 py-3">
-                                <span
-                                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${ROLE_DEFINITIONS[r].badgeClass}`}
-                                >
-                                  {ROLE_DEFINITIONS[r].label}
-                                </span>
-                              </td>
-                              <td className="px-4 py-3 font-mono text-stone-600">
-                                {inv.invitedEmail || 'Any team member with link'}
-                              </td>
-                              <td className="px-4 py-3">
-                                {inv.status === 'accepted' ? (
-                                  <div>
-                                    <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-emerald-50 text-emerald-800 border border-emerald-200">
-                                      Accepted
-                                    </span>
-                                    {(inv.acceptedName || inv.acceptedEmail) && (
-                                      <p className="text-[11px] font-bold text-stone-900 mt-1">
-                                        {inv.acceptedName || inv.acceptedEmail}
-                                      </p>
-                                    )}
-                                    {inv.acceptedEmail && inv.acceptedName && (
-                                      <p className="text-[10px] text-stone-500 font-mono">{inv.acceptedEmail}</p>
-                                    )}
-                                    {inv.acceptedAt && (
-                                      <p className="text-[9px] text-stone-400 mt-0.5">
-                                        {format(new Date(inv.acceptedAt), 'dd MMM yyyy, HH:mm')}
-                                      </p>
-                                    )}
-                                  </div>
-                                ) : (
-                                  <span
-                                    className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase ${
-                                      inv.status === 'expired'
-                                        ? 'bg-stone-100 text-stone-500 border border-stone-200'
-                                        : 'bg-blue-50 text-blue-800 border border-blue-200'
-                                    }`}
-                                  >
-                                    {inv.status}
-                                  </span>
-                                )}
-                              </td>
-                              <td className="px-4 py-3 text-stone-500 font-mono">
-                                {inv.expiresAt
-                                  ? format(
-                                      inv.expiresAt?.toDate ? inv.expiresAt.toDate() : new Date(inv.expiresAt),
-                                      'dd MMM yyyy'
-                                    )
-                                  : '7 Days'}
-                              </td>
-                              <td className="px-4 py-3 text-right">
-                                {inv.status === 'pending' && (
-                                  <button
-                                    onClick={() => {
-                                      const url = inv.inviteUrl || `${window.location.origin}/join/${inv.id}`;
-                                      navigator.clipboard.writeText(url);
-                                      showSuccess('Invite link copied to clipboard!');
-                                    }}
-                                    className="px-2.5 py-1 bg-stone-100 hover:bg-stone-200 text-stone-700 font-semibold rounded text-[11px] inline-flex items-center gap-1 cursor-pointer"
-                                  >
-                                    <Copy className="w-3 h-3" /> Copy Link
-                                  </button>
-                                )}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
-            </>
-          ) : (
-            /* TAB 2: APPROVE WHAT STAFF CAN SEE & DO (CHECKBOXES) */
-            <div className="bg-white border border-stone-200 rounded-2xl shadow-xs overflow-hidden">
-              <div className="p-5 sm:p-6 border-b border-stone-200 bg-stone-50/60 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                <div>
-                  <h2 className="text-base font-bold text-stone-900 flex items-center gap-2">
-                    <SlidersHorizontal className="w-4 h-4 text-emerald-800" />
-                    Approve What Staff Can See & Do ({defaultStaffEffectivePerms.length} Checked)
-                  </h2>
-                  <p className="text-xs text-stone-500 mt-1">
-                    Click the checkboxes below to approve which sidebar pages and actions your <strong>Staff</strong> members can access across {currentBusiness?.name}.
-                  </p>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  {(() => {
-                    const orgGroupCheckoutAllOn = GROUP_CHECKOUT_PERMISSIONS.every((p) =>
-                      defaultStaffEffectivePerms.includes(p)
-                    );
-                    return (
+                  <div className="flex items-center gap-1 bg-white border border-stone-200 rounded-lg p-0.5 text-[11px] font-bold">
+                    {(['pending', 'accepted', 'all'] as const).map((tab) => (
                       <button
+                        key={tab}
                         type="button"
-                        onClick={() =>
-                          toggleAllGroupInDefaultStaff(
-                            GROUP_CHECKOUT_PERMISSIONS,
-                            !orgGroupCheckoutAllOn
-                          )
-                        }
-                        className={`px-3 py-2 border rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
-                          orgGroupCheckoutAllOn
-                            ? 'bg-emerald-50 border-emerald-300 text-emerald-900 hover:bg-emerald-100'
-                            : 'bg-white border-stone-300 text-stone-700 hover:bg-stone-100'
+                        onClick={() => setInviteFilter(tab)}
+                        className={`px-2.5 py-1 rounded-md capitalize cursor-pointer ${
+                          inviteFilter === tab ? 'bg-stone-900 text-white' : 'text-stone-600 hover:bg-stone-100'
                         }`}
                       >
-                        <Users className="w-3.5 h-3.5" />
-                        <span>
-                          Group Check-Out Access: {orgGroupCheckoutAllOn ? 'Full On' : 'Off / Partial'}
-                        </span>
+                        {tab}
                       </button>
-                    );
-                  })()}
-                  <button
-                    type="button"
-                    onClick={handleResetDefaultStaffPermissions}
-                    className="px-3 py-2 bg-white border border-stone-300 hover:bg-stone-100 text-stone-700 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    <span>Reset to Default</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={savingRoleMatrix}
-                    onClick={handleSaveDefaultStaffPermissions}
-                    className="px-4 py-2 bg-[#087F5B] hover:bg-[#075E4A] text-white rounded-xl text-xs font-bold shadow-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                  >
-                    {savingRoleMatrix ? (
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Check className="w-3.5 h-3.5" />
-                    )}
-                    <span>Save Approved Staff Permissions</span>
-                  </button>
+                    ))}
+                  </div>
                 </div>
+
+                {filteredInvites.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-stone-500">
+                    No {inviteFilter === 'all' ? '' : inviteFilter} invitation links found.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-stone-100">
+                    {filteredInvites.map((inv) => (
+                      <div key={inv.id} className="px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-bold text-stone-900">
+                              {inv.invitedEmail || 'Open Station Invite Link'}
+                            </span>
+                            <span className="px-2 py-0.5 rounded bg-stone-100 text-stone-700 font-mono text-[10px] uppercase">
+                              {inv.role}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                inv.status === 'pending'
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : inv.status === 'accepted'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : 'bg-stone-200 text-stone-700'
+                              }`}
+                            >
+                              {inv.status}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-stone-500 font-mono">
+                            {inv.acceptedBy
+                              ? `Claimed by ${inv.acceptedName || inv.acceptedEmail}`
+                              : inv.expiresAt
+                              ? `Expires ${format(
+                                  typeof (inv.expiresAt as { toDate?: () => Date })?.toDate === 'function'
+                                    ? (inv.expiresAt as { toDate: () => Date }).toDate()
+                                    : new Date(inv.expiresAt as string | number | Date),
+                                  'MMM d, yyyy'
+                                )}`
+                              : ''}
+                          </p>
+                        </div>
+
+                        {inv.status === 'pending' && (
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const url = `${window.location.origin}/join/${inv.id}`;
+                                void navigator.clipboard.writeText(url);
+                                showSuccess('Invite URL copied!');
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg border border-stone-200 bg-white hover:bg-stone-50 text-[11px] font-bold text-stone-700 inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Copy className="w-3 h-3" /> Copy Link
+                            </button>
+                            {canRevokeInvite && (
+                              <button
+                                type="button"
+                                onClick={() => void handleRevokeInvite(inv.id)}
+                                className="px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-[11px] font-bold text-rose-700 cursor-pointer"
+                              >
+                                Revoke
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 2: ORGANIZATION DEFAULT STAFF ROLE */}
+          {activeTab === 'roles' && (
+            <div className="bg-white border border-stone-200 rounded-2xl p-5 sm:p-6 shadow-xs space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-stone-200">
+                <div>
+                  <h2 className="text-base font-bold text-stone-900 font-heading">
+                    Organization Default Staff Permissions
+                  </h2>
+                  <p className="text-xs text-stone-500 mt-0.5">
+                    Baseline permissions inherited automatically by every Staff member set to &ldquo;Inherit Org Default&rdquo;. Does not overwrite staff with Custom Overrides.
+                  </p>
+                </div>
+                {canManageAccessControl ? (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setOrgStaffPerms(getRolePermissions('staff', null))}
+                      className="px-3 py-2 rounded-xl border border-stone-200 bg-white text-xs font-bold text-stone-700 hover:bg-stone-50 inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" /> Reset Preset
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingOrgDefaults}
+                      onClick={() => void handleSaveOrgDefaults()}
+                      className="px-4 py-2 rounded-xl bg-[#174A3A] hover:bg-[#123B30] text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                    >
+                      <ShieldCheck className="w-4 h-4" />
+                      <span>{savingOrgDefaults ? 'Saving...' : 'Save Org Default Matrix'}</span>
+                    </button>
+                  </div>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 text-xs text-amber-800 bg-amber-50 border border-amber-200 px-3 py-1.5 rounded-xl font-semibold">
+                    <Lock className="w-3.5 h-3.5" /> Read-only (Requires Manage Access Control)
+                  </span>
+                )}
               </div>
 
-              {/* Permission Groups Checkboxes Grid */}
-              <div className="p-5 sm:p-6 grid grid-cols-1 lg:grid-cols-2 gap-5">
-                {PERMISSION_GROUPS.map((group) => {
-                  const groupKeys = group.permissions.map((p) => p.key);
-                  const checkedInGroup = groupKeys.filter((k) =>
-                    defaultStaffEffectivePerms.includes(k)
-                  ).length;
-                  const allChecked = checkedInGroup === groupKeys.length;
-
+              <div className="space-y-3">
+                {PERMISSION_GROUPS.map((grp) => {
+                  const isOpen = Boolean(expandedOrgGroups[grp.id]);
+                  const activeCount = grp.permissions.filter((p) => orgStaffPerms.includes(p.key)).length;
+                  const allActive = activeCount === grp.permissions.length;
                   return (
-                    <div
-                      key={group.id}
-                      className="border border-stone-200 rounded-xl overflow-hidden bg-white shadow-2xs"
-                    >
-                      <div className="px-4 py-3 bg-stone-50 border-b border-stone-200 flex items-center justify-between gap-2">
-                        <div>
-                          <h4 className="text-xs font-bold text-stone-900 uppercase tracking-wider">
-                            {group.title}
-                          </h4>
-                          <p className="text-[11px] text-stone-500">{group.description}</p>
+                    <div key={grp.id} className="border border-stone-200 rounded-2xl overflow-hidden">
+                      <div
+                        className="px-4 py-3 bg-stone-50/80 flex items-center justify-between gap-2 cursor-pointer"
+                        onClick={() =>
+                          setExpandedOrgGroups((prev) => ({ ...prev, [grp.id]: !prev[grp.id] }))
+                        }
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          {isOpen ? (
+                            <ChevronDown className="w-4 h-4 text-stone-500 shrink-0" />
+                          ) : (
+                            <ChevronRight className="w-4 h-4 text-stone-500 shrink-0" />
+                          )}
+                          <div>
+                            <p className="text-xs font-bold text-stone-900">{grp.title}</p>
+                            <p className="text-[11px] text-stone-500">{grp.description}</p>
+                          </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => toggleAllGroupInDefaultStaff(groupKeys, !allChecked)}
-                          className="text-[11px] font-bold text-emerald-800 hover:text-emerald-950 whitespace-nowrap cursor-pointer"
-                        >
-                          {allChecked ? 'Uncheck All' : 'Check All'}
-                        </button>
+                        <div className="flex items-center gap-2">
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-emerald-100 text-emerald-800">
+                            {activeCount}/{grp.permissions.length}
+                          </span>
+                          {canManageAccessControl && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setOrgStaffPerms((prev) =>
+                                  applyPermissionGroupToggle(
+                                    prev,
+                                    grp.permissions.map((p) => p.key),
+                                    !allActive
+                                  ).permissions
+                                );
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-white border border-stone-300 text-[10px] font-bold text-stone-700 cursor-pointer"
+                            >
+                              {allActive ? 'Clear' : 'Select All'}
+                            </button>
+                          )}
+                        </div>
                       </div>
 
-                      <div className="divide-y divide-stone-100">
-                        {group.permissions.map((perm) => {
-                          const isChecked = defaultStaffEffectivePerms.includes(perm.key);
-                          return (
+                      {isOpen && (
+                        <div className="divide-y divide-stone-100">
+                          {grp.permissions.map((perm) => (
                             <label
                               key={perm.key}
-                              className={`flex items-start gap-3 px-4 py-3 transition-colors cursor-pointer ${
-                                isChecked ? 'bg-emerald-50/30' : 'bg-white hover:bg-stone-50/70'
+                              className={`px-4 py-2.5 flex items-start gap-3 text-xs ${
+                                canManageAccessControl ? 'hover:bg-stone-50 cursor-pointer' : 'opacity-80'
                               }`}
                             >
                               <input
                                 type="checkbox"
-                                checked={isChecked}
-                                onChange={() => toggleDefaultStaffPermission(perm.key)}
-                                className="mt-0.5 w-4 h-4 rounded text-[#087F5B] focus:ring-[#087F5B] cursor-pointer"
+                                disabled={!canManageAccessControl}
+                                checked={orgStaffPerms.includes(perm.key)}
+                                onChange={(e) =>
+                                  setOrgStaffPerms((prev) =>
+                                    applyPermissionToggle(prev, perm.key, e.target.checked).permissions
+                                  )
+                                }
+                                className="mt-0.5 w-4 h-4 rounded accent-[#174A3A]"
                               />
                               <div className="flex-1 min-w-0">
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="text-xs font-bold text-stone-900">
-                                    {perm.label}
-                                  </span>
-                                  {perm.isSidebarView && (
-                                    <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider bg-blue-50 text-blue-700 border border-blue-200">
-                                      Sidebar Page
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="font-semibold text-stone-900">{perm.label}</span>
+                                  {perm.sensitive && (
+                                    <span className="px-1.5 py-0.2 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[9px] font-bold">
+                                      Sensitive
                                     </span>
                                   )}
-                                  {perm.dependsOn && perm.dependsOn.length > 0 && (
-                                    <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-                                      Requires:{' '}
-                                      {perm.dependsOn
-                                        .map((d) => PERMISSION_META_BY_KEY[d]?.label || d)
-                                        .join(' + ')}
-                                    </span>
-                                  )}
+                                  <span className="text-[9px] font-mono text-stone-400">{perm.key}</span>
                                 </div>
-                                <p className="text-[11px] text-stone-500 mt-0.5 leading-snug">
-                                  {perm.description}
-                                </p>
+                                <p className="text-[11px] text-stone-500 mt-0.5">{perm.description}</p>
                               </div>
                             </label>
-                          );
-                        })}
-                      </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
               </div>
             </div>
           )}
+
+          {/* TAB 3: AUDIT LOG */}
+          {activeTab === 'audit' && canViewAudit && <StaffAuditTab />}
         </div>
 
-        {/* PER-STAFF MEMBER PERMISSIONS CHECKBOXES MODAL */}
-        {editingMember && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-stone-900/60 backdrop-blur-xs">
-            <div className="bg-white border border-stone-200 rounded-2xl shadow-2xl max-w-4xl w-full max-h-[90vh] flex flex-col overflow-hidden animate-in zoom-in-95 duration-150">
-              {/* Modal Header */}
-              <div className="px-5 py-4 border-b border-stone-200 flex items-center justify-between bg-stone-50">
-                <div>
-                  <h3 className="font-bold text-stone-900 text-sm sm:text-base flex items-center gap-2">
-                    <ShieldCheck className="w-4 h-4 text-[#087F5B]" />
-                    <span>
-                      Approve What {editingMember.userName || editingMember.userEmail.split('@')[0]} Can See & Do
-                    </span>
-                  </h3>
-                  <p className="text-xs text-stone-500 font-mono mt-0.5">
-                    {editingMember.userEmail}
-                  </p>
-                </div>
+        {/* Member Permissions Detail Drawer */}
+        <StaffDetailDrawer
+          key={drawerMember?.id || 'closed'}
+          member={drawerMember}
+          orgRoleOverrides={orgRoleOverrides}
+          currentBusiness={currentBusiness}
+          isCurrentUserOwnerOrPlatform={isCurrentUserOwnerOrPlatform}
+          canManageAccessControl={canManageAccessControl}
+          canManageStaff={canManageStaff}
+          currentUserId={user?.uid}
+          onClose={() => setDrawerMember(null)}
+          onSaveMember={handleSaveDrawerMember}
+          onToggleSuspend={handleToggleSuspendMember}
+        />
+
+        {/* Add Staff Member Modal */}
+        {addModalOpen && (
+          <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white border border-stone-200 rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4">
+              <div className="flex items-center justify-between border-b border-stone-100 pb-3">
+                <h3 className="text-base font-bold text-stone-900 font-heading">Add Staff Member</h3>
                 <button
-                  onClick={() => setEditingMember(null)}
-                  className="p-1.5 rounded-lg hover:bg-stone-200 text-stone-500 cursor-pointer"
+                  type="button"
+                  onClick={() => setAddModalOpen(false)}
+                  className="p-1.5 rounded-lg text-stone-400 hover:bg-stone-100 cursor-pointer"
                 >
-                  <X className="w-4 h-4" />
+                  <X className="w-5 h-5" />
                 </button>
               </div>
-
-              {/* Scrollable Body */}
-              <div className="p-5 overflow-y-auto space-y-5 flex-1">
-                {/* Role Selection: Strictly Owner or Staff */}
-                <div className="bg-stone-50 border border-stone-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <h4 className="text-xs font-bold text-stone-900 uppercase tracking-wider">
-                      Organization Role
-                    </h4>
-                    <p className="text-[11px] text-stone-500">
-                      Choose whether this team member is an <strong>Owner</strong> or <strong>Staff</strong>.
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {(['staff', 'owner'] as BusinessRole[]).map((rKey) => {
-                      const active = memberDraftRole === rKey;
-                      const isSelfOwner =
-                        editingMember.userId === user?.uid && rKey !== 'owner';
-                      return (
-                        <button
-                          key={rKey}
-                          type="button"
-                          disabled={isSelfOwner}
-                          onClick={() => setMemberDraftRole(rKey)}
-                          className={`px-4 py-2 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
-                            active
-                              ? 'bg-[#0E2E25] text-white border-[#0E2E25]'
-                              : 'bg-white text-stone-700 border-stone-200 hover:bg-stone-100'
-                          } ${isSelfOwner ? 'opacity-50 cursor-not-allowed' : ''}`}
-                        >
-                          {ROLE_DEFINITIONS[rKey].label}
-                        </button>
-                      );
-                    })}
-                  </div>
+              {addError && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{addError}</span>
                 </div>
-
-                {/* Permission Checkboxes */}
-                <div className="space-y-3">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                    <div>
-                      <h4 className="text-xs font-bold text-stone-900 uppercase tracking-wider">
-                        Checkboxes for What This Staff Member Can See ({memberDraftRole === 'owner' ? 'All' : memberDraftPerms.length} Approved)
-                      </h4>
-                      <p className="text-[11px] text-stone-500">
-                        Check or uncheck any box below to approve or hide specific sidebar pages and actions for this staff member.
-                      </p>
-                    </div>
-                    {memberDraftRole === 'staff' && (
-                      <div className="flex flex-wrap items-center gap-2">
-                        {(() => {
-                          const memberGroupCheckoutAllOn = GROUP_CHECKOUT_PERMISSIONS.every((p) =>
-                            memberDraftPerms.includes(p)
-                          );
-                          return (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                toggleAllGroupInMemberModal(
-                                  GROUP_CHECKOUT_PERMISSIONS,
-                                  !memberGroupCheckoutAllOn
-                                )
-                              }
-                              className={`px-3 py-1.5 border rounded-lg text-[11px] font-bold flex items-center gap-1.5 cursor-pointer ${
-                                memberGroupCheckoutAllOn
-                                  ? 'bg-emerald-50 border-emerald-300 text-emerald-900 hover:bg-emerald-100'
-                                  : 'bg-white border-stone-300 text-stone-700 hover:bg-stone-100'
-                              }`}
-                            >
-                              <Users className="w-3.5 h-3.5" />
-                              <span>
-                                Group Check-Out:{' '}
-                                {memberGroupCheckoutAllOn ? 'Full On' : 'Grant All'}
-                              </span>
-                            </button>
-                          );
-                        })()}
-                        {memberUseCustomPerms && (
-                          <button
-                            type="button"
-                            onClick={resetDraftMemberToStaffDefaults}
-                            className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-lg text-[11px] font-bold flex items-center gap-1.5 self-start cursor-pointer"
-                          >
-                            <RotateCcw className="w-3.5 h-3.5" />
-                            <span>Reset to Default Staff Checkboxes</span>
-                          </button>
-                        )}
-                      </div>
+              )}
+              <form onSubmit={handleAddMemberSubmit} className="space-y-3.5 text-xs">
+                <div>
+                  <label className="font-bold text-stone-700 block mb-1">Full Name</label>
+                  <input
+                    type="text"
+                    required
+                    value={displayName}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                    placeholder="e.g. Jane Wanjiku"
+                    className="w-full px-3 py-2 border border-stone-300 rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-stone-700 block mb-1">Email Address</label>
+                  <input
+                    type="email"
+                    required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="staff@station.co.ke"
+                    className="w-full px-3 py-2 border border-stone-300 rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-stone-700 block mb-1">Organization Role</label>
+                  <select
+                    value={role}
+                    onChange={(e) => setRole(e.target.value as BusinessRole)}
+                    className="w-full px-3 py-2 border border-stone-300 rounded-xl bg-white"
+                  >
+                    <option value="staff">Staff Member (Scoped Permissions)</option>
+                    {isCurrentUserOwnerOrPlatform && (
+                      <option value="owner">Organization Owner (Full Privileges)</option>
                     )}
-                  </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    {PERMISSION_GROUPS.map((group) => {
-                      const groupKeys = group.permissions.map((p) => p.key);
-                      const checkedInGroup = groupKeys.filter(
-                        (k) => memberDraftRole === 'owner' || memberDraftPerms.includes(k)
-                      ).length;
-                      const allChecked = checkedInGroup === groupKeys.length;
-
-                      return (
-                        <div
-                          key={group.id}
-                          className="border border-stone-200 rounded-xl overflow-hidden bg-white"
-                        >
-                          <div className="px-3.5 py-2.5 bg-stone-50 border-b border-stone-200 flex items-center justify-between">
-                            <h5 className="text-xs font-bold text-stone-800">{group.title}</h5>
-                            {memberDraftRole === 'staff' && (
-                              <button
-                                type="button"
-                                onClick={() => toggleAllGroupInMemberModal(groupKeys, !allChecked)}
-                                className="text-[11px] font-bold text-emerald-800 hover:text-emerald-950 cursor-pointer"
-                              >
-                                {allChecked ? 'Uncheck All' : 'Check All'}
-                              </button>
-                            )}
-                          </div>
-                          <div className="divide-y divide-stone-100">
-                            {group.permissions.map((perm) => {
-                              const isChecked =
-                                memberDraftRole === 'owner' ||
-                                memberDraftPerms.includes(perm.key);
-                              return (
-                                <label
-                                  key={perm.key}
-                                  className={`flex items-start gap-2.5 px-3.5 py-2.5 text-xs transition-colors ${
-                                    isChecked ? 'bg-emerald-50/30' : 'bg-white hover:bg-stone-50'
-                                  } ${
-                                    memberDraftRole === 'owner'
-                                      ? 'cursor-not-allowed opacity-80'
-                                      : 'cursor-pointer'
-                                  }`}
-                                >
-                                  <input
-                                    type="checkbox"
-                                    checked={isChecked}
-                                    disabled={memberDraftRole === 'owner'}
-                                    onChange={() => toggleDraftMemberPerm(perm.key)}
-                                    className="mt-0.5 w-4 h-4 rounded text-[#087F5B] focus:ring-[#087F5B] cursor-pointer"
-                                  />
-                                  <div className="flex-1 min-w-0">
-                                    <div className="flex flex-wrap items-center gap-1.5">
-                                      <span className="font-semibold text-stone-900">
-                                        {perm.label}
-                                      </span>
-                                      {perm.isSidebarView && (
-                                        <span className="px-1.5 py-0.2 rounded text-[9px] font-bold uppercase bg-blue-50 text-blue-700 border border-blue-200">
-                                          Sidebar Page
-                                        </span>
-                                      )}
-                                      {perm.dependsOn && perm.dependsOn.length > 0 && (
-                                        <span className="px-1.5 py-0.2 rounded text-[9px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
-                                          Requires:{' '}
-                                          {perm.dependsOn
-                                            .map((d) => PERMISSION_META_BY_KEY[d]?.label || d)
-                                            .join(' + ')}
-                                        </span>
-                                      )}
-                                    </div>
-                                    <p className="text-[10px] text-stone-500 mt-0.5">
-                                      {perm.description}
-                                    </p>
-                                  </div>
-                                </label>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
+                  </select>
                 </div>
-              </div>
-
-              {/* Modal Footer */}
-              <div className="px-5 py-3.5 border-t border-stone-200 bg-stone-50 flex items-center justify-between gap-3">
-                <div className="text-xs text-stone-500">
-                  {memberDraftRole === 'owner' ? (
-                    <span>Owner has full access to all pages and settings</span>
-                  ) : memberUseCustomPerms ? (
-                    <span className="text-amber-800 font-semibold">
-                      Custom checkboxes approved for this staff member
-                    </span>
-                  ) : (
-                    <span>Using organization default Staff checkboxes</span>
-                  )}
+                {role === 'staff' && (
+                  <div>
+                    <label className="font-bold text-stone-700 block mb-1">Initial Permission Mode</label>
+                    <select
+                      value={addTemplateId}
+                      onChange={(e) => setAddTemplateId(e.target.value)}
+                      className="w-full px-3 py-2 border border-stone-300 rounded-xl bg-white"
+                    >
+                      <option value="__org_default__">
+                        Inherit Organization Staff Default ({orgStaffPerms.length} perms)
+                      </option>
+                      {STAFF_ROLE_TEMPLATES.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          Preset: {t.label} ({t.permissions.length} perms)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+                <div>
+                  <label className="font-bold text-stone-700 block mb-1">
+                    Temporary Password <span className="text-stone-400 font-normal">(optional for new accounts)</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={temporaryPassword}
+                    onChange={(e) => setTemporaryPassword(e.target.value)}
+                    placeholder="Auto-generated secure password if blank"
+                    className="w-full px-3 py-2 border border-stone-300 rounded-xl font-mono"
+                  />
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex justify-end gap-2 pt-2">
                   <button
                     type="button"
-                    onClick={() => setEditingMember(null)}
-                    className="px-4 py-2 border border-stone-300 rounded-xl text-xs font-semibold text-stone-700 hover:bg-stone-100 cursor-pointer"
+                    onClick={() => setAddModalOpen(false)}
+                    className="px-4 py-2 rounded-xl border border-stone-300 font-bold text-stone-700 cursor-pointer"
                   >
                     Cancel
                   </button>
                   <button
-                    type="button"
-                    disabled={savingMemberPerms}
-                    onClick={handleSaveMemberPermissions}
-                    className="px-5 py-2 bg-[#087F5B] hover:bg-[#075E4A] text-white rounded-xl text-xs font-bold shadow-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    type="submit"
+                    disabled={addSubmitting}
+                    className="px-4 py-2 rounded-xl bg-[#174A3A] text-white font-bold disabled:opacity-50 cursor-pointer"
                   >
-                    {savingMemberPerms ? (
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Check className="w-3.5 h-3.5" />
-                    )}
-                    <span>Approve & Save Access</span>
+                    {addSubmitting ? 'Adding...' : 'Add Team Member'}
                   </button>
                 </div>
-              </div>
+              </form>
             </div>
           </div>
         )}
 
-        {/* Credentials Created/Reset Success Modal */}
+        {/* New User Temporary Credentials Modal */}
         {createdCredentials && (
-          <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-stone-900/60 backdrop-blur-xs">
-            <div className="bg-white border border-stone-200 rounded-2xl p-6 shadow-2xl max-w-sm w-full space-y-4 animate-in zoom-in-95 duration-150">
-              <div className="w-12 h-12 rounded-full bg-emerald-100 text-emerald-700 flex items-center justify-center mx-auto mb-2">
-                <CheckCircle2 className="w-6 h-6" />
+          <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white border border-stone-200 rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4 text-xs">
+              <div className="flex items-center gap-2 text-emerald-800">
+                <CheckCircle2 className="w-5 h-5" />
+                <h3 className="text-base font-bold font-heading">New Account Credentials Ready</h3>
               </div>
-              <div className="text-center">
-                <h3 className="font-bold text-stone-900 text-base">Staff Credentials Configured</h3>
-                <p className="text-xs text-stone-500 mt-0.5">
-                  Share these login credentials directly with your staff member.
-                </p>
+              <p className="text-stone-600">
+                Share these one-time sign-in details with <strong>{createdCredentials.name}</strong>.
+              </p>
+              <div className="p-3.5 rounded-2xl bg-stone-50 border border-stone-200 font-mono space-y-1.5">
+                <p>Email: <strong>{createdCredentials.email}</strong></p>
+                <p>Temp Password: <strong>{createdCredentials.password}</strong></p>
               </div>
-
-              <div className="bg-stone-50 p-4 rounded-xl border border-stone-200 space-y-2.5 text-xs">
-                <div>
-                  <span className="text-stone-400 uppercase font-semibold text-[10px] tracking-wider block">
-                    Staff Name:
-                  </span>
-                  <span className="font-bold text-stone-900">{createdCredentials.name}</span>
-                </div>
-                <div>
-                  <span className="text-stone-400 uppercase font-semibold text-[10px] tracking-wider block">
-                    Email (Login):
-                  </span>
-                  <span className="font-mono font-bold text-stone-900">{createdCredentials.email}</span>
-                </div>
-                <div>
-                  <span className="text-stone-400 uppercase font-semibold text-[10px] tracking-wider block">
-                    Password:
-                  </span>
-                  <span className="font-mono font-bold text-emerald-800 text-sm bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200 inline-block mt-0.5">
-                    {createdCredentials.password}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-stone-400 uppercase font-semibold text-[10px] tracking-wider block">
-                    Role:
-                  </span>
-                  <span className="font-bold text-stone-700 uppercase font-mono">
-                    {createdCredentials.role}
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex flex-col gap-2 pt-1">
+              <div className="flex justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => {
-                    const text = `CycleFlow Staff Login Credentials:\nEmail: ${createdCredentials.email}\nPassword: ${createdCredentials.password}\nRole: ${createdCredentials.role}\nLogin URL: ${window.location.origin}/login`;
-                    navigator.clipboard.writeText(text);
-                    setCopied(true);
-                    setTimeout(() => setCopied(false), 2000);
+                    void navigator.clipboard.writeText(
+                      `Email: ${createdCredentials.email}\nPassword: ${createdCredentials.password}`
+                    );
+                    setCopiedCreds(true);
                   }}
-                  className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl transition-colors shadow-sm flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="px-4 py-2 rounded-xl border border-stone-300 font-bold text-stone-800 inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  {copied ? (
-                    <>
-                      <Check className="w-4 h-4" /> Copied to Clipboard!
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-4 h-4" /> Copy Login Details
-                    </>
-                  )}
+                  {copiedCreds ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedCreds ? 'Copied' : 'Copy'}
                 </button>
                 <button
                   type="button"
-                  onClick={() => setCreatedCredentials(null)}
-                  className="w-full py-2 bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-bold rounded-xl transition-colors cursor-pointer"
+                  onClick={() => {
+                    setCreatedCredentials(null);
+                    setCopiedCreds(false);
+                  }}
+                  className="px-4 py-2 rounded-xl bg-[#174A3A] text-white font-bold cursor-pointer"
                 >
                   Done
                 </button>
@@ -1374,314 +1175,131 @@ export default function StaffPage() {
           </div>
         )}
 
-        {/* Reset Password Modal */}
-        {resetModalOpen && resetMember && (
-          <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-stone-900/60 backdrop-blur-xs">
-            <div className="bg-white border border-stone-200 rounded-2xl p-6 shadow-2xl max-w-sm w-full space-y-4 animate-in zoom-in-95 duration-150">
-              <div className="flex items-center justify-between border-b border-stone-100 pb-3">
-                <h3 className="font-bold text-stone-900 flex items-center gap-2 text-sm">
-                  <KeyRound className="w-4 h-4 text-amber-600" />
-                  Reset Staff Password
-                </h3>
-                <button
-                  onClick={() => setResetModalOpen(false)}
-                  className="p-1 rounded hover:bg-stone-100 text-stone-400 hover:text-stone-600 cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="text-xs text-stone-600 bg-stone-50 p-3 rounded-lg border border-stone-200">
-                Resetting password for:{' '}
-                <strong className="text-stone-900 font-mono">{resetMember.userEmail}</strong> (
-                {resetMember.userName || 'Staff'})
-              </div>
-
-              <form onSubmit={handleResetPasswordSubmit} className="space-y-4">
-                <div>
-                  <label className="block text-xs font-semibold text-stone-600 mb-1">
-                    New Password (Min 6 chars) *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    minLength={6}
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                    placeholder="Enter new password (e.g. Cycle2026!)"
-                    className="w-full px-3 py-2 border border-stone-300 rounded-lg text-sm font-mono focus:ring-1 focus:ring-emerald-800"
-                  />
-                </div>
-
-                <div className="flex items-center justify-end space-x-2 pt-2 border-t border-stone-100">
-                  <button
-                    type="button"
-                    onClick={() => setResetModalOpen(false)}
-                    className="px-4 py-2 border border-stone-200 rounded-lg text-xs font-semibold text-stone-600 hover:bg-stone-50 cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={resetSubmitting}
-                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg text-xs transition-colors disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
-                  >
-                    {resetSubmitting ? (
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Check className="w-3.5 h-3.5" />
-                    )}
-                    Save New Password
-                  </button>
-                </div>
-              </form>
-            </div>
-          </div>
-        )}
-
-        {/* Add Team Member Modal (Owner / Staff Only) */}
-        {modalOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-stone-900/40 backdrop-blur-xs">
-            <div className="bg-white border border-stone-200 rounded-xl p-6 shadow-xl max-w-md w-full space-y-4">
-              <div className="flex items-center justify-between border-b border-stone-100 pb-3">
-                <h3 className="font-bold text-stone-900 flex items-center gap-2">
-                  <UserPlus className="w-4 h-4 text-[#087F5B]" />
-                  Add Team Member
-                </h3>
-                <button
-                  onClick={() => setModalOpen(false)}
-                  className="p-1 rounded hover:bg-stone-100 text-stone-400 hover:text-stone-600 cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              {error && (
-                <div className="p-3 rounded bg-red-50 border border-red-100 text-red-800 text-xs flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0" />
-                  <span>{error}</span>
-                </div>
-              )}
-
-              <form onSubmit={handleAddMember} className="space-y-4">
-                <div>
-                  <label className="block text-xs font-semibold text-stone-600 mb-1">
-                    Email Address *
-                  </label>
-                  <input
-                    type="email"
-                    required
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="staff@organization.com"
-                    className="w-full px-3 py-2 border border-stone-300 rounded-md text-sm focus:ring-1 focus:ring-[#087F5B]"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-stone-600 mb-1">
-                    Full Name (Optional)
-                  </label>
-                  <input
-                    type="text"
-                    value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
-                    placeholder="e.g. John Doe"
-                    className="w-full px-3 py-2 border border-stone-300 rounded-md text-sm focus:ring-1 focus:ring-[#087F5B]"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-stone-600 mb-1">
-                    Access Role *
-                  </label>
-                  <select
-                    value={role}
-                    onChange={(e) => setRole(e.target.value as BusinessRole)}
-                    className="w-full px-3 py-2 border border-stone-300 rounded-md text-sm bg-white focus:ring-1 focus:ring-[#087F5B]"
-                  >
-                    <option value="staff">Staff</option>
-                    <option value="owner">Owner</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-stone-600 mb-1">
-                    Temporary Password
-                  </label>
-                  <input
-                    type="text"
-                    minLength={6}
-                    value={temporaryPassword}
-                    onChange={(e) => setTemporaryPassword(e.target.value)}
-                    placeholder="Leave empty to auto-generate"
-                    className="w-full px-3 py-2 border border-stone-300 rounded-md text-sm font-mono focus:ring-1 focus:ring-[#087F5B]"
-                  />
-                  <p className="text-[10px] text-stone-400 mt-1">
-                    If the user is new to CycleFlow, they will sign in with this password.
-                  </p>
-                </div>
-
-                <div className="flex items-center justify-end space-x-3 pt-3 border-t border-stone-100">
-                  <button
-                    type="button"
-                    onClick={() => setModalOpen(false)}
-                    className="px-4 py-2 border border-stone-200 rounded-md text-xs font-semibold text-stone-600 hover:bg-stone-50 cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={submitting}
-                    className="px-5 py-2 bg-[#087F5B] text-white font-semibold rounded-md text-xs hover:bg-[#075E4A] transition-colors disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
-                  >
-                    {submitting ? (
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Check className="w-3.5 h-3.5" />
-                    )}
-                    Add to Team
-                  </button>
-                </div>
-              </form>
-            </div>
-          </div>
-        )}
-
-        {/* Shareable Invite Link Modal (Owner / Staff Only) */}
+        {/* Invite Link Generator Modal */}
         {inviteModalOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-stone-900/40 backdrop-blur-xs">
-            <div className="bg-white border border-stone-200 rounded-2xl p-6 shadow-2xl max-w-md w-full space-y-4">
+          <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white border border-stone-200 rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4 text-xs">
               <div className="flex items-center justify-between border-b border-stone-100 pb-3">
-                <h3 className="font-bold text-stone-900 flex items-center gap-2 text-sm">
-                  <Share2 className="w-4 h-4 text-emerald-800" />
-                  Generate Team Invitation Link
-                </h3>
+                <h3 className="text-base font-bold text-stone-900 font-heading">Generate Onboarding Invite</h3>
                 <button
+                  type="button"
                   onClick={() => setInviteModalOpen(false)}
-                  className="p-1 rounded hover:bg-stone-100 text-stone-400 hover:text-stone-600 cursor-pointer"
+                  className="p-1.5 rounded-lg text-stone-400 hover:bg-stone-100 cursor-pointer"
                 >
-                  <X className="w-4 h-4" />
+                  <X className="w-5 h-5" />
                 </button>
               </div>
 
               {inviteError && (
-                <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0" />
-                  <span>{inviteError}</span>
-                </div>
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800">{inviteError}</div>
               )}
 
               {createdInviteUrl ? (
-                <div className="space-y-4 text-center py-2">
-                  <div className="w-12 h-12 rounded-full bg-emerald-100 text-emerald-800 flex items-center justify-center mx-auto">
-                    <CheckCircle2 className="w-6 h-6" />
+                <div className="space-y-3">
+                  <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 flex items-center gap-2">
+                    <Clock className="w-4 h-4 shrink-0" />
+                    <span>One-time invitation link ready to share.</span>
                   </div>
-                  <div className="space-y-1">
-                    <h4 className="font-bold text-stone-900 text-sm">Invitation Link Ready!</h4>
-                    <p className="text-xs text-stone-500">
-                      Send this link to the team member. When they open it, CycleFlow will register them into{' '}
-                      {currentBusiness?.name} as <strong>{ROLE_DEFINITIONS[inviteRole].label}</strong>.
-                    </p>
-                  </div>
-
-                  <div className="flex items-center gap-2 p-2 bg-stone-50 border border-stone-200 rounded-xl">
-                    <input
-                      type="text"
-                      readOnly
-                      value={createdInviteUrl}
-                      className="flex-1 bg-transparent text-xs font-mono text-stone-800 select-all outline-none truncate"
-                    />
+                  <input
+                    type="text"
+                    readOnly
+                    value={createdInviteUrl}
+                    className="w-full px-3 py-2 border border-stone-300 rounded-xl font-mono text-[11px] bg-stone-50"
+                  />
+                  <div className="flex justify-end gap-2">
                     <button
                       type="button"
                       onClick={() => {
-                        navigator.clipboard.writeText(createdInviteUrl);
+                        void navigator.clipboard.writeText(createdInviteUrl);
                         setInviteCopied(true);
-                        setTimeout(() => setInviteCopied(false), 2000);
                       }}
-                      className="px-3 py-1.5 bg-emerald-800 hover:bg-emerald-900 text-white rounded-lg text-xs font-semibold shrink-0 cursor-pointer transition-colors"
+                      className="px-4 py-2 rounded-xl border border-stone-300 font-bold text-stone-800 inline-flex items-center gap-1.5 cursor-pointer"
                     >
-                      {inviteCopied ? 'Copied!' : 'Copy'}
+                      {inviteCopied ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
+                      {inviteCopied ? 'Copied!' : 'Copy Invite Link'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInviteModalOpen(false);
+                        setCreatedInviteUrl(null);
+                        setInviteCopied(false);
+                      }}
+                      className="px-4 py-2 rounded-xl bg-[#174A3A] text-white font-bold cursor-pointer"
+                    >
+                      Done
                     </button>
                   </div>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCreatedInviteUrl(null);
-                      setInviteModalOpen(false);
-                    }}
-                    className="w-full py-2 bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-bold rounded-xl transition-colors cursor-pointer"
-                  >
-                    Done
-                  </button>
                 </div>
               ) : (
-                <form onSubmit={handleCreateInvite} className="space-y-4">
+                <form onSubmit={handleCreateInviteSubmit} className="space-y-3.5">
                   <div>
-                    <label className="block text-xs font-semibold text-stone-700 mb-1">
-                      Role to Assign *
-                    </label>
-                    <select
-                      value={inviteRole}
-                      onChange={(e) => setInviteRole(e.target.value as BusinessRole)}
-                      className="w-full px-3 py-2 border border-stone-300 rounded-xl text-xs sm:text-sm bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700/20"
-                    >
-                      <option value="staff">Staff</option>
-                      <option value="owner">Owner</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-stone-700 mb-1">
-                      Restrict to Email (Optional)
+                    <label className="font-bold text-stone-700 block mb-1">
+                      Invited Email <span className="text-stone-400 font-normal">(recommended for security)</span>
                     </label>
                     <input
                       type="email"
                       value={inviteEmail}
                       onChange={(e) => setInviteEmail(e.target.value)}
-                      placeholder="e.g. staff@example.com (Leave blank for anyone with link)"
-                      className="w-full px-3 py-2 border border-stone-300 rounded-xl text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-emerald-700/20"
+                      placeholder="staff@station.co.ke"
+                      className="w-full px-3 py-2 border border-stone-300 rounded-xl"
                     />
-                    <p className="text-[10px] text-stone-400 mt-1">
-                      If provided, only someone logging in with this specific email address can accept.
-                    </p>
                   </div>
-
                   <div>
-                    <label className="block text-xs font-semibold text-stone-700 mb-1">
-                      Link Expiration
-                    </label>
+                    <label className="font-bold text-stone-700 block mb-1">Assigned Role</label>
                     <select
-                      value={inviteExpiryDays}
-                      onChange={(e) => setInviteExpiryDays(Number(e.target.value))}
-                      className="w-full px-3 py-2 border border-stone-300 rounded-xl text-xs sm:text-sm bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700/20"
+                      value={inviteRole}
+                      onChange={(e) => setInviteRole(e.target.value as BusinessRole)}
+                      className="w-full px-3 py-2 border border-stone-300 rounded-xl bg-white"
                     >
-                      <option value={7}>Expires in 7 days</option>
-                      <option value={14}>Expires in 14 days</option>
-                      <option value={30}>Expires in 30 days</option>
+                      <option value="staff">Staff Member</option>
+                      {isCurrentUserOwnerOrPlatform && <option value="owner">Organization Owner</option>}
                     </select>
                   </div>
-
-                  <div className="flex items-center justify-end gap-2 pt-3 border-t border-stone-100">
+                  {inviteRole === 'staff' && (
+                    <div>
+                      <label className="font-bold text-stone-700 block mb-1">Permission Profile</label>
+                      <select
+                        value={inviteTemplateId}
+                        onChange={(e) => setInviteTemplateId(e.target.value)}
+                        className="w-full px-3 py-2 border border-stone-300 rounded-xl bg-white"
+                      >
+                        <option value="__org_default__">
+                          Inherit Organization Staff Default ({orgStaffPerms.length} perms)
+                        </option>
+                        {STAFF_ROLE_TEMPLATES.map((t) => (
+                          <option key={t.id} value={t.id}>
+                            Preset: {t.label} ({t.permissions.length} perms)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  <div>
+                    <label className="font-bold text-stone-700 block mb-1">Link Expiration (days)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={30}
+                      value={inviteExpiryDays}
+                      onChange={(e) => setInviteExpiryDays(Number(e.target.value) || 7)}
+                      className="w-full px-3 py-2 border border-stone-300 rounded-xl font-mono"
+                    />
+                  </div>
+                  <div className="flex justify-end gap-2 pt-2">
                     <button
                       type="button"
                       onClick={() => setInviteModalOpen(false)}
-                      className="px-4 py-2 border border-stone-200 rounded-xl text-xs font-semibold text-stone-600 hover:bg-stone-50 cursor-pointer"
+                      className="px-4 py-2 rounded-xl border border-stone-300 font-bold text-stone-700 cursor-pointer"
                     >
                       Cancel
                     </button>
                     <button
                       type="submit"
                       disabled={inviteSubmitting}
-                      className="px-5 py-2 bg-emerald-800 hover:bg-emerald-900 text-white font-bold rounded-xl text-xs shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      className="px-4 py-2 rounded-xl bg-[#174A3A] text-white font-bold disabled:opacity-50 cursor-pointer"
                     >
-                      {inviteSubmitting ? (
-                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Share2 className="w-3.5 h-3.5" />
-                      )}
-                      <span>Generate Invite Link</span>
+                      {inviteSubmitting ? 'Creating...' : 'Create Invite Link'}
                     </button>
                   </div>
                 </form>

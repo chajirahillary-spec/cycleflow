@@ -1,6 +1,9 @@
 'use client';
 
 import { useState } from 'react';
+import { useToast } from '@/context/ToastContext';
+import ConfirmDialog from '@/components/ui/ConfirmDialog';
+import ModalShell from '@/components/ui/ModalShell';
 import {
   X,
   Sparkles,
@@ -42,12 +45,20 @@ export function IssueDetailModal({
   onClose,
   onRefresh,
 }: IssueDetailModalProps) {
+  const { showSuccess, showError } = useToast();
   const [activeTab, setActiveTab] = useState<'diagnosis' | 'events' | 'history'>('diagnosis');
   const [diagnosis, setDiagnosis] = useState<UIDiagnosis | null>(initialDiagnosis);
   const [proposals, setProposals] = useState<UIProposal[]>(initialProposals);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [selectedEventIndex, setSelectedEventIndex] = useState(0);
+
+  const [confirmApproveProposal, setConfirmApproveProposal] = useState<{
+    id: string;
+    hash: string;
+  } | null>(null);
+  const [rejectProposalId, setRejectProposalId] = useState<string | null>(null);
+  const [rejectReasonInput, setRejectReasonInput] = useState('');
 
   const selectedEvent = events[selectedEventIndex] || events[0];
 
@@ -64,19 +75,25 @@ export function IssueDetailModal({
         if (data.diagnosis.proposals) {
           setProposals(data.diagnosis.proposals);
         }
+        showSuccess('Diagnosis completed.');
         onRefresh();
       } else {
-        alert(data.error || 'Diagnosis failed');
+        showError(data.error || 'Diagnosis failed');
       }
     } catch (err: any) {
-      alert(`Diagnosis request failed: ${err.message}`);
+      showError(`Diagnosis request failed: ${err.message}`);
     } finally {
       setIsAnalyzing(false);
     }
   };
 
   const handleApproveProposal = async (proposalId: string, proposalHash: string) => {
-    if (!confirm('Approve and execute this recommended fix immediately?')) return;
+    setConfirmApproveProposal({ id: proposalId, hash: proposalHash });
+  };
+
+  const executeApproveProposal = async () => {
+    if (!confirmApproveProposal) return;
+    const { id: proposalId, hash: proposalHash } = confirmApproveProposal;
     setActionLoading(proposalId);
     try {
       const res = await fetch(`/api/platform/diagnostics/proposals/${proposalId}/approve`, {
@@ -89,23 +106,31 @@ export function IssueDetailModal({
       });
       const data = await res.json();
       if (data.success) {
-        alert(data.message || 'Proposal executed successfully!');
+        showSuccess(data.message || 'Proposal executed successfully.');
         setProposals((prev) =>
           prev.map((p) => (p.id === proposalId ? { ...p, status: 'APPLIED', resultMessage: data.message } : p))
         );
+        setConfirmApproveProposal(null);
         onRefresh();
       } else {
-        alert(data.error || 'Failed to approve proposal');
+        showError(data.error || 'Failed to approve proposal');
       }
     } catch (err: any) {
-      alert(`Approval error: ${err.message}`);
+      showError(`Approval error: ${err.message}`);
     } finally {
       setActionLoading(null);
     }
   };
 
   const handleRejectProposal = async (proposalId: string) => {
-    const reason = prompt('Optional rejection reason (saved in audit log):') ?? '';
+    setRejectReasonInput('');
+    setRejectProposalId(proposalId);
+  };
+
+  const executeRejectProposal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rejectProposalId) return;
+    const proposalId = rejectProposalId;
     setActionLoading(proposalId);
     try {
       const res = await fetch(`/api/platform/diagnostics/proposals/${proposalId}/reject`, {
@@ -114,17 +139,19 @@ export function IssueDetailModal({
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ reason }),
+        body: JSON.stringify({ reason: rejectReasonInput.trim() }),
       });
       const data = await res.json();
       if (data.success) {
         setProposals((prev) => prev.map((p) => (p.id === proposalId ? { ...p, status: 'REJECTED' } : p)));
+        setRejectProposalId(null);
+        showSuccess('Proposal rejected.');
         onRefresh();
       } else {
-        alert(data.error || 'Failed to reject proposal');
+        showError(data.error || 'Failed to reject proposal');
       }
     } catch (err: any) {
-      alert(`Rejection error: ${err.message}`);
+      showError(`Rejection error: ${err.message}`);
     } finally {
       setActionLoading(null);
     }
@@ -143,13 +170,14 @@ export function IssueDetailModal({
       });
       const data = await res.json();
       if (data.success) {
+        showSuccess(`Issue ${action}d.`);
         onRefresh();
         onClose();
       } else {
-        alert(data.error || 'Failed to update issue');
+        showError(data.error || 'Failed to update issue');
       }
     } catch (err: any) {
-      alert(`Action error: ${err.message}`);
+      showError(`Action error: ${err.message}`);
     } finally {
       setActionLoading(null);
     }
@@ -616,6 +644,50 @@ export function IssueDetailModal({
           </button>
         </div>
       </div>
+
+      <ConfirmDialog
+        isOpen={Boolean(confirmApproveProposal)}
+        onClose={() => setConfirmApproveProposal(null)}
+        onConfirm={executeApproveProposal}
+        title="Approve & Execute Remediation?"
+        message="This will execute the recommended diagnostic remediation fix immediately and record the action in the audit log."
+        confirmLabel="Execute Fix"
+        loading={Boolean(confirmApproveProposal && actionLoading === confirmApproveProposal.id)}
+      />
+
+      <ModalShell
+        isOpen={Boolean(rejectProposalId)}
+        onClose={() => setRejectProposalId(null)}
+        title="Reject Remediation Proposal"
+        subtitle="Provide an optional reason saved in the audit log"
+        maxWidthClass="max-w-md"
+      >
+        <form onSubmit={executeRejectProposal} className="space-y-4">
+          <textarea
+            rows={3}
+            value={rejectReasonInput}
+            onChange={(e) => setRejectReasonInput(e.target.value)}
+            placeholder="Optional rejection reason..."
+            className="w-full px-3 py-2 rounded-xl border border-[#E2E5E2] text-xs"
+          />
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setRejectProposalId(null)}
+              className="px-4 py-2 rounded-xl bg-stone-100 text-stone-700 text-xs font-semibold"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={Boolean(rejectProposalId && actionLoading === rejectProposalId)}
+              className="px-4 py-2 rounded-xl bg-[#C24141] hover:bg-red-800 text-white text-xs font-bold disabled:opacity-50"
+            >
+              Confirm Reject
+            </button>
+          </div>
+        </form>
+      </ModalShell>
     </div>
   );
 }

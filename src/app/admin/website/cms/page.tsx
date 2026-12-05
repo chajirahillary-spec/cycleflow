@@ -743,7 +743,7 @@ function EgertonCmsAdminDashboardContent() {
   }, [activeTab, pagesSubTab]);
 
   return (
-    <AdminGuard platformOnly={false} requiredPermission="MANAGE_BUSINESS_SETTINGS">
+    <AdminGuard platformOnly={false} requiredPermission="MANAGE_CMS" requiresCmsApproval={true}>
       <SidebarLayout>
         <div className="space-y-6 pb-12 min-w-0 max-w-full">
           {/* Breadcrumbs Navigation */}

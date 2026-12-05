@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { calculateFare } from '@/lib/pricing';
+import { requireApprovedPortalBusiness } from '@/lib/mpesa/business';
 import { getLoyaltyConfig, calculateRideLoyaltyPoints, calculateTier } from '@/lib/loyaltyEngine';
 import { generatePhoneLookupKeys } from '@/lib/phoneUtils';
 
@@ -13,6 +14,12 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
     if (!adminDb) {
       return NextResponse.json({ error: 'Database not initialized' }, { status: 500 });
     }
+
+    const portalCheck = await requireApprovedPortalBusiness(slug, 'PORTAL_PUBLIC');
+    if (portalCheck.errorResponse || !portalCheck.business) {
+      return portalCheck.errorResponse || NextResponse.json({ error: 'Organization not found or portal disabled' }, { status: 404 });
+    }
+    const portalBusinessId = portalCheck.business.id;
 
     const body = await req.json();
     const { bookingId, returnCondition, returnNotes } = body;
@@ -28,7 +35,10 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
     // Pre-fetch loyalty config outside transaction (it performs its own Firestore reads)
     // We need the booking's businessId first, so read it pre-transaction
     const bookingPreRead = await bookingRef.get();
-    const preBusinessId = bookingPreRead.exists ? bookingPreRead.data()?.businessId : null;
+    if (!bookingPreRead.exists || bookingPreRead.data()?.businessId !== portalBusinessId) {
+      return NextResponse.json({ error: 'Booking not found for this organization.' }, { status: 404 });
+    }
+    const preBusinessId = bookingPreRead.data()?.businessId || portalBusinessId;
     let hourlyPts = 10;
     let dailyPts = 30;
     if (preBusinessId) {

@@ -23,18 +23,32 @@ function isCronAuthorized(req: NextRequest): boolean {
   return constantTimeMatch(customHeader, cronSecret) || constantTimeMatch(bearerToken, cronSecret);
 }
 
-async function verifyAccess(req: NextRequest, businessId?: string) {
-  if (isCronAuthorized(req)) return null;
+async function verifyAccess(
+  req: NextRequest,
+  requestedBusinessId?: string
+): Promise<{ businessId?: string; errorResponse?: NextResponse }> {
+  if (isCronAuthorized(req)) {
+    return { businessId: requestedBusinessId };
+  }
 
   const authResult = await verifyApiAuth(req, {
-    requiredBusinessId: businessId,
+    requiredBusinessId: requestedBusinessId,
     requiredPermission: 'MANAGE_FLEET',
   }).catch(() => null);
 
-  if (!authResult || authResult.errorResponse) {
-    return NextResponse.json({ error: 'Unauthorized: Valid CRON_SECRET or staff token required' }, { status: 401 });
+  if (!authResult || authResult.errorResponse || !authResult.authContext) {
+    return {
+      errorResponse: NextResponse.json(
+        { error: 'Unauthorized: Valid CRON_SECRET or staff token required' },
+        { status: 401 }
+      ),
+    };
   }
-  return null;
+  const { businessId, isPlatformAdmin } = authResult.authContext;
+  return {
+    // Non-platform staff MUST never sweep across all organizations by omitting businessId
+    businessId: isPlatformAdmin ? requestedBusinessId : businessId,
+  };
 }
 
 export async function GET(req: NextRequest) {
@@ -42,11 +56,11 @@ export async function GET(req: NextRequest) {
     const rateCheck = rateLimit(req, { limit: 20, windowMs: 60000, keyPrefix: 'reservations-expire' });
     if (!rateCheck.success) return createRateLimitResponse(rateCheck.reset);
 
-    const businessId = req.nextUrl.searchParams.get('businessId') || undefined;
-    const authError = await verifyAccess(req, businessId);
-    if (authError) return authError;
+    const requestedBusinessId = req.nextUrl.searchParams.get('businessId') || undefined;
+    const access = await verifyAccess(req, requestedBusinessId);
+    if (access.errorResponse) return access.errorResponse;
 
-    const result = await expireOverdueReservations(businessId);
+    const result = await expireOverdueReservations(access.businessId);
     return NextResponse.json({ success: true, ...result });
   } catch (error: any) {
     console.error('Reservation expiration error:', error);
@@ -60,11 +74,11 @@ export async function POST(req: NextRequest) {
     if (!rateCheck.success) return createRateLimitResponse(rateCheck.reset);
 
     const body = await req.json().catch(() => ({}));
-    const businessId = body.businessId || undefined;
-    const authError = await verifyAccess(req, businessId);
-    if (authError) return authError;
+    const requestedBusinessId = body.businessId || undefined;
+    const access = await verifyAccess(req, requestedBusinessId);
+    if (access.errorResponse) return access.errorResponse;
 
-    const result = await expireOverdueReservations(businessId);
+    const result = await expireOverdueReservations(access.businessId);
     return NextResponse.json({ success: true, ...result });
   } catch (error: any) {
     console.error('Reservation expiration error:', error);

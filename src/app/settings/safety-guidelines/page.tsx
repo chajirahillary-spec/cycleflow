@@ -6,6 +6,8 @@ import AdminGuard from '@/components/layout/AdminGuard';
 import SidebarLayout from '@/components/layout/SidebarLayout';
 import { useTenant } from '@/context/TenantContext';
 import { useToast } from '@/context/ToastContext';
+import { auth } from '@/lib/firebase/client';
+import { getFastIdToken } from '@/lib/swrCache';
 import {
   ShieldCheck,
   Plus,
@@ -55,9 +57,14 @@ export default function AdminSafetyGuidelinesPage() {
 
     setSaving(true);
     try {
+      const token = await getFastIdToken(auth.currentUser);
       const res = await fetch(`/api/portal/${slug}/safety-guidelines`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(currentBusiness?.id ? { 'x-business-id': currentBusiness.id } : {}),
+        },
         body: JSON.stringify({
           title: guidelines.title,
           summary: guidelines.summary,

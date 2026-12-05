@@ -72,7 +72,7 @@ export default function SafetyPage() {
   };
 
   return (
-    <div className="space-y-6 max-w-3xl pb-16 animate-in fade-in duration-200">
+    <div className="space-y-6 max-w-4xl mx-auto pb-16 animate-in fade-in duration-200">
       {/* Header */}
       <div className="flex items-center justify-between">
         <div>
@@ -154,12 +154,12 @@ export default function SafetyPage() {
       ) : guidelines ? (
         <div className="space-y-6">
           {/* Dynamic Emergency Contacts */}
-          <div className="bg-white border border-stone-200 rounded-3xl p-5 shadow-xs space-y-3">
+          <div className="bg-white border border-[#E2E5E2] rounded-xl p-5 shadow-[0_1px_2px_rgba(0,0,0,0.02)] space-y-3">
             <div className="flex items-center justify-between">
-              <h2 className="text-xs font-bold uppercase tracking-wider text-stone-500">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-[#68736F]">
                 Official Emergency Contacts
               </h2>
-              <span className="text-[10px] text-stone-400 font-mono">Egerton / Njoro Dispatch</span>
+              <span className="text-[10px] text-[#68736F] font-mono">Station Dispatch Support</span>
             </div>
 
             <div className="grid sm:grid-cols-2 gap-2.5">
@@ -167,21 +167,21 @@ export default function SafetyPage() {
                 <a
                   key={idx}
                   href={`tel:${contact.phone.replace(/[^\d+]/g, '')}`}
-                  className="flex items-center justify-between p-3 bg-stone-50 hover:bg-emerald-50/60 border border-stone-200/80 hover:border-emerald-200 rounded-2xl transition-all group cursor-pointer"
+                  className="flex items-center justify-between p-3 bg-[#FDFBF7] hover:bg-[#EAF7F2]/60 border border-[#E2E5E2] hover:border-[#087F5B]/30 rounded-xl transition-all group cursor-pointer"
                 >
                   <div className="min-w-0 pr-2">
-                    <p className="text-xs font-bold text-stone-800 group-hover:text-emerald-900 truncate">
+                    <p className="text-xs font-bold text-[#17201D] group-hover:text-[#087F5B] truncate">
                       {contact.label}
                     </p>
                     {contact.desc && (
-                      <p className="text-[10px] text-stone-500 truncate mt-0.5">{contact.desc}</p>
+                      <p className="text-[10px] text-[#68736F] truncate mt-0.5">{contact.desc}</p>
                     )}
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
-                    <span className="text-xs font-mono font-bold text-emerald-800">
+                    <span className="text-xs font-mono font-bold text-[#087F5B]">
                       {contact.phone}
                     </span>
-                    <Phone className="w-3.5 h-3.5 text-emerald-600" />
+                    <Phone className="w-3.5 h-3.5 text-[#087F5B]" />
                   </div>
                 </a>
               ))}
@@ -190,11 +190,11 @@ export default function SafetyPage() {
 
           {/* Dynamic Safety Guidelines Sections */}
           <div className="space-y-4">
-            <div className="border-b border-stone-200 pb-2">
-              <h2 className="text-sm font-bold text-stone-900 font-heading">
+            <div className="border-b border-[#E2E5E2] pb-2">
+              <h2 className="text-base font-bold text-[#17201D]">
                 {guidelines.title}
               </h2>
-              <p className="text-xs text-stone-500 mt-0.5 leading-relaxed">
+              <p className="text-xs text-[#68736F] mt-0.5 leading-relaxed">
                 {guidelines.summary}
               </p>
             </div>
@@ -205,7 +205,7 @@ export default function SafetyPage() {
                 return (
                   <div
                     key={section.id}
-                    className="bg-white border border-stone-200/90 rounded-3xl p-5 shadow-xs space-y-3"
+                    className="bg-white border border-[#E2E5E2] rounded-xl p-5 shadow-[0_1px_2px_rgba(0,0,0,0.02)] space-y-3"
                   >
                     <div className="flex items-center gap-2.5">
                       <div className="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">

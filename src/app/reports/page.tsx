@@ -47,7 +47,7 @@ const REPORT_TYPES = [
 const REPORT_PAGE_SIZE = 50;
 
 export default function ReportsPage() {
-  const { currentBusiness, formatCurrency } = useTenant();
+  const { currentBusiness, formatCurrency, hasPerm } = useTenant();
   const { showSuccess, showError, showInfo } = useToast();
   const { isRevealed, mask } = useFinancialPrivacy();
   const [activeReport, setActiveReport] = useState('daily');
@@ -532,6 +532,65 @@ export default function ReportsPage() {
                 </button>
               </div>
             )}
+
+            {/* Intelligence & Reliability CSV Downloads */}
+            {businessId && hasPerm('EXPORT_DATA') && (
+              <div className="pt-4 border-t border-stone-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <p className="text-[11px] font-bold text-[#17201D] uppercase tracking-wider">
+                    Fleet &amp; Reliability Intelligence CSV Exports
+                  </p>
+                  <p className="text-[11px] text-[#68736F]">
+                    Download audited reliability profiles, damage attribution ledger, allocation overrides, and popularity yield metrics.
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {[
+                    { type: 'bike-intelligence', label: 'Bike Intelligence CSV' },
+                    { type: 'customer-reliability', label: 'Customer Reliability CSV' },
+                    { type: 'damage-incidents', label: 'Damage Ledger CSV' },
+                    { type: 'allocation-audit', label: 'Allocation Audit CSV' },
+                  ].map((exp) => (
+                    <button
+                      key={exp.type}
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const { auth } = await import('@/lib/firebase/client');
+                          const token = await auth.currentUser?.getIdToken();
+                          const res = await fetch(
+                            `/api/reports/intelligence?type=${exp.type}&startDate=${encodeURIComponent(dateFrom)}&endDate=${encodeURIComponent(dateTo)}`,
+                            {
+                              headers: {
+                                Authorization: `Bearer ${token || ''}`,
+                                'x-business-id': businessId,
+                              },
+                            }
+                          );
+                          if (!res.ok) {
+                            const err = await res.json().catch(() => ({}));
+                            throw new Error(err.error || 'Export failed');
+                          }
+                          const blob = await res.blob();
+                          const url = URL.createObjectURL(blob);
+                          const a = document.createElement('a');
+                          a.href = url;
+                          a.download = `CycleFlow_${exp.type}_${dateFrom}_to_${dateTo}.csv`;
+                          a.click();
+                          URL.revokeObjectURL(url);
+                        } catch (err: any) {
+                          showError(err?.message || 'Failed to download intelligence CSV');
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E2E5E2] bg-[#FDFBF7] hover:border-[#087F5B] text-xs font-semibold text-[#17201D] cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5 text-[#087F5B]" />
+                      {exp.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Results Table */}
@@ -554,13 +613,15 @@ export default function ReportsPage() {
             <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <p className="text-xs font-semibold text-stone-600 font-mono">{reportData.length} records found</p>
-                <button
-                  onClick={exportCSV}
-                  className="inline-flex items-center px-3 py-1.5 border border-stone-200 bg-white text-stone-700 hover:bg-stone-50 text-xs font-semibold rounded-md transition-colors gap-1.5 cursor-pointer shadow-xs"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  Export as CSV
-                </button>
+                {hasPerm('EXPORT_DATA') && (
+                  <button
+                    onClick={exportCSV}
+                    className="inline-flex items-center px-3 py-1.5 border border-stone-200 bg-white text-stone-700 hover:bg-stone-50 text-xs font-semibold rounded-md transition-colors gap-1.5 cursor-pointer shadow-xs"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export as CSV
+                  </button>
+                )}
               </div>
 
               <div className="bg-white border border-stone-200 rounded-lg shadow-xs overflow-hidden">

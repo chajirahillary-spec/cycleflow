@@ -4,7 +4,9 @@ import { reconcileStaleReservations } from '@/lib/reconcileStaleReservations';
 
 export async function POST(req: NextRequest) {
   try {
-    const { authContext, errorResponse } = await verifyApiAuth(req);
+    const { authContext, errorResponse } = await verifyApiAuth(req, {
+      requiredPermission: 'MANAGE_BOOKINGS',
+    });
     if (errorResponse) return errorResponse;
 
     const { businessId, isPlatformAdmin } = authContext!;
@@ -30,11 +32,15 @@ export async function POST(req: NextRequest) {
 
 export async function GET(req: NextRequest) {
   try {
-    const { authContext, errorResponse } = await verifyApiAuth(req);
+    const commit = req.nextUrl.searchParams.get('commit') === 'true';
+    const { authContext, errorResponse } = await verifyApiAuth(req, {
+      requiredPermission: commit ? 'MANAGE_BOOKINGS' : 'VIEW_BOOKINGS',
+      orgAccessMode: commit ? 'OPERATION' : 'READ',
+    });
     if (errorResponse) return errorResponse;
 
     const { businessId, isPlatformAdmin } = authContext!;
-    const dryRun = req.nextUrl.searchParams.get('commit') !== 'true';
+    const dryRun = !commit;
     const targetBusinessId = isPlatformAdmin ? (req.nextUrl.searchParams.get('businessId') || undefined) : businessId;
 
     const report = await reconcileStaleReservations(dryRun, targetBusinessId);

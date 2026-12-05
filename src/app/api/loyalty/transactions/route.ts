@@ -1,10 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
+import { generatePhoneLookupKeys } from '@/lib/phoneUtils';
 
 export async function GET(req: NextRequest) {
   try {
-    const { authContext, errorResponse } = await verifyApiAuth(req);
+    const { authContext, errorResponse } = await verifyApiAuth(req, {
+      requiredPermission: 'VIEW_LOYALTY',
+      orgAccessMode: 'READ',
+    });
     if (errorResponse) return errorResponse;
 
     const { businessId } = authContext!;
@@ -22,8 +26,12 @@ export async function GET(req: NextRequest) {
       .where('businessId', '==', businessId);
 
     if (customerPhone) {
-      const cleanPhone = customerPhone.replace(/\s+/g, '');
-      query = query.where('customerPhone', '==', cleanPhone);
+      const lookupKeys = generatePhoneLookupKeys(customerPhone).slice(0, 30);
+      if (lookupKeys.length > 0) {
+        query = query.where('customerPhone', 'in', lookupKeys);
+      } else {
+        query = query.where('customerPhone', '==', customerPhone.replace(/\s+/g, ''));
+      }
     }
 
     if (typeFilter && typeFilter !== 'ALL') {

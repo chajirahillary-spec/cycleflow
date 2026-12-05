@@ -1,7 +1,11 @@
 import { Timestamp } from 'firebase/firestore';
+import type {
+  BusinessLifecycleStatus,
+  WalletEntitlementRecord,
+} from './governancePure';
 
 export type BusinessRole = 'owner' | 'staff';
-export type BusinessStatus = 'active' | 'suspended' | 'trial';
+export type BusinessStatus = BusinessLifecycleStatus | 'active' | 'suspended' | 'trial';
 export type MemberStatus = 'active' | 'invited' | 'suspended';
 export type SubscriptionPlanId = 'starter' | 'business' | 'pro' | 'enterprise';
 export type SubscriptionStatus = 'trial' | 'active' | 'past_due' | 'cancelled';
@@ -59,6 +63,7 @@ export interface BusinessEnabledModules {
   websiteCms?: boolean;
   mpesaStkPush?: boolean;
   groupCheckout?: boolean;
+  digitalWallet?: boolean;
 }
 
 /** Owner-tunable limits for Group Check-Out (the feature itself is enabled by the Super-Admin). */
@@ -90,6 +95,20 @@ export interface Business {
   cmsApproved?: boolean; // Super-Admin authorized toggle for Website & CMS access
   mpesaEnabled?: boolean; // Super-Admin authorized toggle for M-Pesa Daraja STK Push
   groupCheckoutEnabled?: boolean; // Super-Admin authorized toggle for leader-liable Group Check-Out
+  walletEnabled?: boolean; // Super-Admin authorized toggle for Digital Wallet
+  walletEntitlement?: WalletEntitlementRecord;
+  approvedAt?: Timestamp | string | null;
+  approvedByUid?: string | null;
+  approvedByEmail?: string | null;
+  rejectedAt?: Timestamp | string | null;
+  rejectedByUid?: string | null;
+  rejectedReason?: string | null;
+  suspendedAt?: Timestamp | string | null;
+  suspendedByUid?: string | null;
+  suspensionReason?: string | null;
+  deactivatedAt?: Timestamp | string | null;
+  deactivatedByUid?: string | null;
+  deactivationReason?: string | null;
   phone: string;
   email: string;
   location: string;
@@ -125,10 +144,14 @@ export interface BusinessMember {
   businessName?: string;
   role: BusinessRole;
   roles?: BusinessRole[]; // Multiple approved roles per staff member
+  roleTemplateId?: string; // Starting template applied (metadata only; effective perms govern auth)
   customPermissions?: string[]; // Custom approved permissions override for this staff member
   useCustomPermissions?: boolean; // Whether customPermissions explicitly overrides role defaults
+  permissionsVersion?: number; // Incremented on permission/role/status changes to invalidate stale tokens
   status: MemberStatus;
   invitedBy?: string;
+  updatedByUid?: string;
+  updatedByEmail?: string;
   createdAt: Timestamp;
   updatedAt: Timestamp;
 }
@@ -142,6 +165,7 @@ export interface OrganizationInvite {
   businessSlug?: string;
   role: BusinessRole;
   roles?: BusinessRole[];
+  roleTemplateId?: string;
   customPermissions?: string[];
   useCustomPermissions?: boolean;
   invitedEmail?: string;
@@ -187,6 +211,7 @@ export type PaymentStatus =
 export type PaymentMethod =
   | 'cash'
   | 'mpesa'
+  | 'wallet'
   | 'card'
   | 'loyalty_points'
   | 'mixed'
@@ -239,8 +264,12 @@ export interface Bike {
   status: BikeStatus;
   totalRentals: number;
   totalRevenue: number;
-  ratingAverage?: number; // Aggregated average rating (e.g. 4.8)
+  ratingAverage?: number; // Aggregated average rating (when reviewCount > 0)
   reviewCount?: number;   // Total customer reviews
+  performanceClass?: string; // Configurable classification id (e.g. 'standard', 'high_performing', 'premium')
+  favoriteCount?: number; // Explicit customer favorites count
+  lastInspectionAt?: Timestamp | null;
+  inspectionIntervalTrips?: number | null;
   reservedForGroupRideId?: string;
   reservedForGroupRideTitle?: string;
   reservedRiderName?: string;
@@ -257,6 +286,8 @@ export interface PaymentContribution {
   method?: string;
   amount: number;
   reference?: string;
+  officialReceiptNumber?: string;
+  mpesaReceiptNumber?: string | null;
   receiptPending?: boolean;
   payerName?: string;
   payerPhoneMasked?: string;
@@ -280,11 +311,20 @@ export interface Booking {
   bikeCode: string;
   bikeName: string;
   scheduledStartAt: Timestamp;
-  scheduledEndAt?: Timestamp;
+  scheduledEndAt?: Timestamp | null;
   actualStartAt: Timestamp | null;
   actualReturnAt: Timestamp | null;
   bookingStatus: BookingStatus;
   paymentStatus: PaymentStatus;
+  checkoutStatus?:
+    | 'DRAFT'
+    | 'AWAITING_PAYMENT'
+    | 'PARTIALLY_PAID'
+    | 'PAYMENT_PENDING'
+    | 'PAID'
+    | 'FAILED'
+    | 'CANCELLED'
+    | 'RECONCILIATION_REQUIRED';
   paymentMethod?: PaymentMethod;
   secondaryPaymentMethod?: PaymentMethod | string | null;
   secondaryReturnMethod?: PaymentMethod | string | null;
@@ -297,6 +337,9 @@ export interface Booking {
   mpesaPendingCheckoutId?: string | null;
   mpesaPromptPhone?: string | null;
   paymentContributions?: PaymentContribution[] | null;
+  walletAmountPaid?: number;
+  cashCollectedAmount?: number;
+  mpesaAmountPaid?: number;
   loyaltyPointsRedeemed?: number;
   loyaltyDiscountAmount?: number;
   amountExpected: number;
@@ -358,6 +401,26 @@ export interface Booking {
   groupCheckoutCode?: string | null;
   isGroupBooking?: boolean;
   groupLeaderName?: string | null;
+  // Time integrity & extensions
+  originalScheduledEndAt?: Timestamp | null;
+  extensionHistory?: ReturnExtensionEntry[];
+  timeAdjustedBy?: string | null;
+  timeAdjustedAt?: Timestamp | null;
+  timeAdjustmentReason?: string | null;
+  // Flexible group participant & payment linkage
+  participantId?: string | null;
+  participantName?: string | null;
+  participantPhone?: string | null;
+  paymentObligationId?: string | null;
+  paymentMode?: GroupPaymentMode | null;
+  // Return condition details
+  preCheckoutCondition?: string | null;
+  preCheckoutPhotoUrl?: string | null;
+  damageIncidentId?: string | null;
+  allocationDecisionId?: string | null;
+  returnConditionStatus?: 'RETURNED' | 'DAMAGED' | 'INSPECTION' | 'MISSING' | null;
+  missingAccessories?: string[];
+  requiresMaintenance?: boolean;
   createdAt: Timestamp;
   updatedAt: Timestamp;
   confirmedAt: Timestamp | null;
@@ -458,14 +521,20 @@ export interface LoyaltyTransaction {
   businessId: string;
   customerId: string;
   customerPhone: string;
+  customerName?: string;
   type: LoyaltyTransactionType;
   points: number; // positive for EARN/BONUS, negative for REDEEM
-  source: string; // e.g. 'completed_ride', 'free_ride_reward_1hr', 'full_day_bonus'
+  monetaryEquivalentKes?: number;
+  conversionRateKesPerPoint?: number;
+  source?: string; // e.g. 'completed_hourly_ride', 'split_checkout_redemption', 'manual_adjust'
   rideId?: string;
   bookingId?: string;
   bookingCode?: string;
   paymentId?: string;
   idempotencyKey?: string;
+  transactionRef?: string;
+  actorUid?: string | null;
+  actorEmail?: string | null;
   description: string;
   balanceBefore: number;
   balanceAfter: number;
@@ -967,12 +1036,113 @@ export interface GroupCheckoutCollateral {
   releaseNotes?: string | null;
 }
 
+export type GroupPaymentMode =
+  | 'LEADER_PAYS_ALL'
+  | 'INDIVIDUAL_PAYS_OWN'
+  | 'CUSTOM_SPLIT';
+
+export interface ReturnExtensionEntry {
+  previousExpectedReturnAt: Timestamp | string | null;
+  newExpectedReturnAt: Timestamp | string;
+  extendedBy: string;
+  extendedByName?: string | null;
+  extendedAt: Timestamp | string;
+  reason?: string | null;
+}
+
+export interface GroupCheckoutParticipant {
+  participantId: string;
+  name: string;
+  phone?: string | null;
+  bikeId: string;
+  bikeCode: string;
+  bookingId: string;
+  isLeader?: boolean;
+  assignedAmount?: number | null;
+}
+
+export interface GroupPaymentSummary {
+  mode: GroupPaymentMode;
+  totalFare: number;
+  totalPaid: number;
+  totalBalance: number;
+  obligationCount: number;
+  paidObligationCount: number;
+  status: 'UNPAID' | 'PARTIAL' | 'PAID';
+}
+
+export interface PaymentObligation {
+  id: string;
+  businessId: string;
+  groupCheckoutId: string;
+  groupCode: string;
+  bookingId?: string | null;
+  participantId?: string | null;
+  payerType: 'LEADER' | 'PARTICIPANT' | 'CUSTOM_PAYER';
+  payerName: string;
+  payerPhone?: string | null;
+  payerCustomerId?: string | null;
+  allocatedAmount: number;
+  paidAmount: number;
+  balanceRemaining: number;
+  status: 'PENDING' | 'PARTIAL' | 'PAID' | 'WAIVED';
+  paymentMethod?: string | null;
+  mpesaCheckoutRequestId?: string | null;
+  receiptNumber?: string | null;
+  paidAt?: Timestamp | null;
+  recordedBy?: string | null;
+  notes?: string | null;
+  createdAt: Timestamp;
+  updatedAt: Timestamp;
+}
+
+export interface BikeStatusHistoryEvent {
+  id: string;
+  businessId: string;
+  bikeId: string;
+  bikeCode?: string | null;
+  previousStatus?: string | null;
+  newStatus: string;
+  changedBy: string;
+  reason?: string | null;
+  bookingId?: string | null;
+  maintenanceId?: string | null;
+  createdAt: Timestamp;
+}
+
+export interface BikeDailyMetrics {
+  id: string;
+  businessId: string;
+  bikeId: string;
+  dateStr: string;
+  rentalsCount: number;
+  completedCount: number;
+  cancelledCount: number;
+  rentalMinutes: number;
+  billedRevenue: number;
+  collectedRevenue: number;
+  mpesaRevenue: number;
+  cashRevenue: number;
+  maintenanceCost: number;
+  maintenanceCount: number;
+  damageIncidents: number;
+  lostIncidents: number;
+  uniqueCustomers: string[];
+  updatedAt: Timestamp;
+}
+
 export interface GroupCheckoutReturnEntry {
   bookingId: string;
   bikeId: string;
   bikeCode: string;
-  outcome: 'RETURNED' | 'LOST';
+  participantId?: string | null;
+  participantName?: string | null;
+  outcome: 'RETURNED' | 'DAMAGED' | 'INSPECTION' | 'LOST';
   condition?: string | null;
+  missingAccessories?: string[];
+  requiresMaintenance?: boolean;
+  notes?: string | null;
+  fare?: number | null;
   at: Timestamp | null;
   verifiedBy: string;
 }
@@ -993,6 +1163,14 @@ export interface GroupCheckout {
   bikeCount: number;
   declaredHeadcount: number;
   startedAt: Timestamp;
+  originalScheduledEndAt?: Timestamp | null;
+  scheduledEndAt?: Timestamp | null;
+  leaderArrivedAt?: Timestamp | null;
+  completedAt?: Timestamp | null;
+  extensionHistory?: ReturnExtensionEntry[];
+  paymentMode?: GroupPaymentMode;
+  participants?: GroupCheckoutParticipant[];
+  paymentSummary?: GroupPaymentSummary;
   riskAcknowledged: {
     by: string;
     byEmail?: string | null;
@@ -1010,4 +1188,220 @@ export interface GroupCheckout {
   createdBy: string;
   createdAt: Timestamp;
   updatedAt: Timestamp;
+}
+
+export type ReliabilityTier = 'Excellent' | 'Good' | 'Under Review' | 'Restricted';
+
+export type DamageIncidentStatus =
+  | 'REPORTED'
+  | 'UNDER_INVESTIGATION'
+  | 'CONFIRMED'
+  | 'NOT_ATTRIBUTABLE'
+  | 'DISPUTED'
+  | 'RESOLVED'
+  | 'CLOSED';
+
+export type DamageSeverity =
+  | 'NON_CUSTOMER'
+  | 'MINOR_ACCIDENTAL'
+  | 'SIGNIFICANT'
+  | 'SEVERE';
+
+export type DamageAttribution =
+  | 'PENDING'
+  | 'CUSTOMER_ATTRIBUTABLE'
+  | 'NORMAL_WEAR'
+  | 'PRE_EXISTING'
+  | 'MECHANICAL_FAILURE';
+
+export interface DamageIncident {
+  id: string;
+  businessId: string;
+  bikeId: string;
+  bikeCode: string;
+  bikeName?: string | null;
+  bookingId: string;
+  bookingCode?: string | null;
+  customerId?: string | null;
+  customerName?: string | null;
+  customerPhone?: string | null;
+  inspectionId?: string | null;
+  maintenanceId?: string | null;
+  category: string;
+  severity: DamageSeverity;
+  attribution: DamageAttribution;
+  status: DamageIncidentStatus;
+  preCheckoutCondition?: string | null;
+  conditionAtReturn: string;
+  description: string;
+  evidencePhotoUrls?: string[];
+  preExistingSuspected?: boolean;
+  customerRelatedSuspected?: boolean;
+  assessedRepairCost: number;
+  settledAmount: number;
+  reportedByUid: string;
+  reportedByName?: string | null;
+  reviewedByUid?: string | null;
+  reviewedAt?: Timestamp | null;
+  resolutionNote?: string | null;
+  disputeNote?: string | null;
+  disputedAt?: Timestamp | null;
+  occurredAt: Timestamp;
+  createdAt: Timestamp;
+  updatedAt: Timestamp;
+}
+
+export interface BikeInspectionChecklist {
+  brakesOk: boolean;
+  tiresOk: boolean;
+  drivetrainOk: boolean;
+  frameOk: boolean;
+  accessoriesComplete: boolean;
+}
+
+export interface BikeInspection {
+  id: string;
+  businessId: string;
+  bikeId: string;
+  bikeCode: string;
+  bookingId?: string | null;
+  phase: 'PRE_CHECKOUT' | 'POST_RETURN' | 'PERIODIC';
+  condition: string;
+  checklist: BikeInspectionChecklist;
+  missingAccessories?: string[];
+  photoUrls?: string[];
+  notes?: string | null;
+  passed: boolean;
+  inspectedByUid: string;
+  inspectedAt: Timestamp;
+  createdAt: Timestamp;
+}
+
+export interface BikeClassificationRule {
+  id: string;
+  label: string;
+  description?: string;
+  minReliabilityTier: ReliabilityTier;
+  allowUnderReview: boolean;
+  requireMinCleanRides: number;
+  priorityForExcellent: boolean;
+  allowStaffOverride: boolean;
+  color?: string;
+}
+
+export interface IntelligencePolicyConfig {
+  classifications: BikeClassificationRule[];
+  scoring: {
+    baselineScore: number;
+    cleanRideBonus: number;
+    maxCleanRideBonus: number;
+    excellentMinScore: number;
+    excellentMinCleanRides: number;
+    restrictedMaxScore: number;
+    restrictedMaxRecentSignificant: number;
+    recentWindowDays: number;
+    underReviewBlocksPremium: boolean;
+    restrictedBlocksStandardWithDebt: boolean;
+  };
+  alerts: {
+    repeatedDamageWindowDays: number;
+    repeatedDamageThreshold: number;
+    highMaintenanceCostRatio: number;
+    premiumInspectionIntervalTrips: number;
+    premiumInspectionIntervalDays: number;
+    decliningDemandDropPercent: number;
+    highDemandUnavailableThreshold: number;
+  };
+  updatedBy?: string | null;
+  updatedAt?: any;
+}
+
+export interface ScoreBreakdownItem {
+  label: string;
+  delta: number;
+  detail: string;
+}
+
+export interface CustomerReliabilityProfile {
+  id: string; // `${businessId}_${customerId}`
+  businessId: string;
+  customerId: string;
+  customerName: string;
+  customerPhone: string;
+  score: number;
+  tier: ReliabilityTier;
+  completedRentals: number;
+  cleanReturnsCount: number;
+  goodReturnRatePercent: number;
+  reportedDamageCount: number;
+  confirmedIncidentCount: number;
+  unresolvedIncidentCount: number;
+  underInvestigationCount: number;
+  disputedCount: number;
+  resolvedIncidentCount: number;
+  outstandingDamageBalance: number;
+  scoreBreakdown: ScoreBreakdownItem[];
+  manualOverride?: {
+    tier?: ReliabilityTier | null;
+    reason: string;
+    byUid: string;
+    expiresAt?: Timestamp | string | null;
+    updatedAt: Timestamp | string;
+  } | null;
+  lastIncidentAt?: Timestamp | null;
+  lastCalculatedAt: Timestamp;
+}
+
+export interface CustomerBikePreferenceItem {
+  bikeId: string;
+  bikeCode: string;
+  bikeName: string;
+  category: string;
+  type: string;
+  rentalsCount: number;
+  repeatCount: number;
+  totalMinutes: number;
+  lastRentedAt: string | null;
+  averageRating: number | null;
+  isFavorited: boolean;
+}
+
+export interface CustomerBikePreferences {
+  id: string; // `${businessId}_${customerId}`
+  businessId: string;
+  customerId: string;
+  topBikeId?: string | null;
+  topBikeCode?: string | null;
+  topBikeName?: string | null;
+  topBikeRentals: number;
+  topBikeRepeats: number;
+  topCategory?: string | null;
+  topType?: string | null;
+  favoriteBikeIds: string[];
+  avgRentalMinutes: number;
+  preferredPeriodOfDay?: string | null;
+  mostRecentBikeId?: string | null;
+  bikeBreakdown: CustomerBikePreferenceItem[];
+  lastCalculatedAt: Timestamp;
+}
+
+export interface BikeAllocationHistoryRecord {
+  id: string;
+  businessId: string;
+  bookingId?: string | null;
+  groupCheckoutId?: string | null;
+  customerId: string;
+  customerName?: string | null;
+  bikeId: string;
+  bikeCode: string;
+  bikeClass: string;
+  reliabilityTier: ReliabilityTier;
+  reliabilityScore: number;
+  eligibilityDecision: 'ELIGIBLE' | 'PRIORITY_MATCH' | 'WARNING_UNDER_REVIEW' | 'RESTRICTED_BLOCKED' | 'ADMIN_OVERRIDE_APPROVED';
+  recommendationGenerated?: string | null;
+  finalDecision: 'ALLOCATED' | 'OVERRIDDEN' | 'BLOCKED';
+  wasOverridden: boolean;
+  overrideReason?: string | null;
+  performedByUid: string;
+  createdAt: Timestamp;
 }

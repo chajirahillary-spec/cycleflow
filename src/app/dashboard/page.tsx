@@ -22,16 +22,17 @@ import { useOperationalData } from '@/context/OperationalDataContext';
 import { useToast } from '@/context/ToastContext';
 import { useFinancialPrivacy } from '@/context/FinancialPrivacyContext';
 import { fetchWithSWR, getCachedSWR, invalidateSWR, getFastIdToken } from '@/lib/swrCache';
-import { normalizeMpesaReceipt } from '@/lib/mpesa/receipt';
-import { Bike, Booking, SystemNotification, BIKE_STATUS_STYLES, POSSale, Expense, BookingAttachedDrink } from '@/lib/types';
+import { Bike, Booking, GroupCheckout, SystemNotification, BIKE_STATUS_STYLES, POSSale, Expense } from '@/lib/types';
 import AdminGuard from '@/components/layout/AdminGuard';
 import SidebarLayout from '@/components/layout/SidebarLayout';
 import BookingReceiptBadge from '@/components/payments/BookingReceiptBadge';
+import ReturnBookingModal from '@/components/bookings/ReturnBookingModal';
 import dynamic from 'next/dynamic';
 
 const QRScannerModal = dynamic(() => import('@/components/common/QRScannerModal'), { ssr: false });
 const ShiftReconciliationModal = dynamic(() => import('@/components/common/ShiftReconciliationModal'), { ssr: false });
-const PostRideDrinksPicker = dynamic(() => import('@/components/common/PostRideDrinksPicker'), { ssr: false });
+const NewBookingDrawer = dynamic(() => import('@/components/bookings/NewBookingDrawer'), { ssr: false });
+const GroupReturnModal = dynamic(() => import('@/components/bookings/GroupReturnModal'), { ssr: false });
 import { 
   Bike as BikeIcon, 
   Calendar, 
@@ -78,22 +79,23 @@ import {
   Award
 } from 'lucide-react';
 import { format } from 'date-fns';
-import { 
-  getKenyaGreeting, 
+import {
+  getKenyaGreeting,
   getKenyaLiveClockString,
   formatKenyaTime,
   getKenyaTimeString,
   getKenyaDateString,
-  toKenyaISOString
+  toKenyaISOString,
 } from '@/lib/kenyaTime';
-import { calculateFare, calculateFareFromMinutes } from '@/lib/pricing';
-import { calculateLivePoints, calculateLoyaltyRedemption, LoyaltyRewardRule } from '@/lib/loyaltyMeter';
+import { getOrgDayBounds, getOrgTimeZoneLabel } from '@/lib/orgTime';
+import { calculateFareFromMinutes } from '@/lib/pricing';
+import { calculateLoyaltyRedemption, LoyaltyRewardRule } from '@/lib/loyaltyMeter';
 import { fetchBookingCustomerPoints, fetchBusinessLoyaltyConfig } from '@/lib/customerPointsClient';
 import { generatePhoneLookupKeys } from '@/lib/phoneUtils';
 const BikeSwapModal = dynamic(() => import('@/components/common/BikeSwapModal'), { ssr: false });
 import PlatformLogo from '@/components/common/PlatformLogo';
-import TimeSelector, { validateTimeValue, getSameDayMinTime } from '@/components/common/TimeSelector';
 import MpesaPromptCheckoutPanel from '@/components/payments/MpesaPromptCheckoutPanel';
+import SplitCheckoutPanel from '@/components/payments/SplitCheckoutPanel';
 
 const LiveClockBadge = memo(function LiveClockBadge() {
   const [clock, setClock] = useState(() => getKenyaLiveClockString());
@@ -163,7 +165,7 @@ export default function DashboardPage() {
     applyOptimisticBikePatch,
   } = useOperationalData();
 
-  const isStaff = currentRole === 'staff';
+  const isStaff = !hasPerm('VIEW_FINANCIAL_METRICS');
 
   // Core Data States
   const [recentNotifications, setRecentNotifications] = useState<SystemNotification[]>([]);
@@ -178,26 +180,29 @@ export default function DashboardPage() {
   // Return Modal states
   const [returnModalOpen, setReturnModalOpen] = useState(false);
   const [selectedBooking, setSelectedBooking] = useState<Booking | null>(null);
-  const [returnCondition, setReturnCondition] = useState('Good condition');
-  const [returnNotes, setReturnNotes] = useState('');
-  const [returnTime, setReturnTime] = useState(() => getKenyaTimeString());
-  const [isPaid, setIsPaid] = useState(false);
-  const [additionalFee, setAdditionalFee] = useState<string>('0');
-  const [customFare, setCustomFare] = useState<string>('');
-  const [manualFareOverridden, setManualFareOverridden] = useState<boolean>(false);
-  const [selectedDrinks, setSelectedDrinks] = useState<BookingAttachedDrink[]>([]);
-  const [submittingReturn, setSubmittingReturn] = useState<boolean>(false);
   const [swapModalOpen, setSwapModalOpen] = useState(false);
   const [swapBooking, setSwapBooking] = useState<Booking | null>(null);
-
-  // Return Modal Payment & Loyalty Redemption states
-  const [returnPaymentMethod, setReturnPaymentMethod] = useState<'cash' | 'mpesa' | 'loyalty_points'>('cash');
-  const [returnRemainderMethod, setReturnRemainderMethod] = useState<'cash' | 'mpesa'>('cash');
-  const [returnPaymentRef, setReturnPaymentRef] = useState<string>('');
-  const [returnCustomerPoints, setReturnCustomerPoints] = useState<number | null>(null);
-  const [returnLoadingPoints, setReturnLoadingPoints] = useState<boolean>(false);
-  const [returnRedeemPoints, setReturnRedeemPoints] = useState<boolean>(false);
+  const [quickBookingOpen, setQuickBookingOpen] = useState(false);
+  const [quickBookingBikeId, setQuickBookingBikeId] = useState('');
+  const [selectedGroupForReturn, setSelectedGroupForReturn] = useState<GroupCheckout | null>(null);
   const [loyaltyRewards, setLoyaltyRewards] = useState<LoyaltyRewardRule[]>([]);
+
+  const handleOpenGroupReturn = async (groupId: string) => {
+    if (!hasPerm('GROUP_CHECKOUT_VIEW')) {
+      showError('Your account does not have permission to view Group Check-Outs.');
+      return;
+    }
+    try {
+      const snap = await getDoc(doc(db, 'groupCheckouts', groupId));
+      if (snap.exists()) {
+        setSelectedGroupForReturn({ id: snap.id, ...snap.data() } as GroupCheckout);
+      } else {
+        showError('Group check-out record not found.');
+      }
+    } catch (err: any) {
+      showError(err?.message || 'Could not load group record.');
+    }
+  };
 
   const businessId = currentBusiness?.id;
   const isMpesaOrg =
@@ -223,44 +228,6 @@ export default function DashboardPage() {
       active = false;
     };
   }, [businessId, user]);
-
-  // Load customer loyalty points across all matching records when return modal opens
-  useEffect(() => {
-    if (!returnModalOpen || !selectedBooking || !businessId) {
-      setReturnCustomerPoints(null);
-      setReturnRedeemPoints(false);
-      setReturnPaymentRef('');
-      setReturnPaymentMethod('cash');
-      setReturnRemainderMethod('cash');
-      return;
-    }
-
-    let isSubscribed = true;
-    setReturnLoadingPoints(true);
-
-    Promise.all([
-      fetchBookingCustomerPoints(selectedBooking, businessId),
-      fetchBusinessLoyaltyConfig(businessId).catch(() => null),
-    ])
-      .then(([pts, cfg]) => {
-        if (!isSubscribed) return;
-        setReturnCustomerPoints(pts);
-        if (cfg && Array.isArray(cfg.rewards)) {
-          setLoyaltyRewards(cfg.rewards);
-        }
-      })
-      .catch((err) => {
-        console.error('Failed to load customer points for return modal:', err);
-        if (isSubscribed) setReturnCustomerPoints(0);
-      })
-      .finally(() => {
-        if (isSubscribed) setReturnLoadingPoints(false);
-      });
-
-    return () => {
-      isSubscribed = false;
-    };
-  }, [returnModalOpen, selectedBooking, businessId]);
 
   // Derive pending payments directly from real-time recentBookings instead of polling /api/bookings every 15s
   const pendingPayments = useMemo(
@@ -298,8 +265,10 @@ export default function DashboardPage() {
     }
   };
 
+  const canManageStaff = hasPerm('MANAGE_STAFF');
+
   const fetchInvitesAndUsers = useCallback(async (forceRefresh = false) => {
-    if (!businessId || !user) return;
+    if (!businessId || !user || !canManageStaff) return;
     const swrKey = `dashboard:invites:${businessId}`;
     const hasCached = Boolean(getCachedSWR(swrKey));
     if (!hasCached) setLoadingInvites(true);
@@ -335,7 +304,7 @@ export default function DashboardPage() {
     } finally {
       setLoadingInvites(false);
     }
-  }, [businessId, user]);
+  }, [businessId, user, canManageStaff]);
 
   useEffect(() => {
     fetchInvitesAndUsers();
@@ -582,113 +551,19 @@ export default function DashboardPage() {
     }
   };
 
-  const getReturnFareBreakdown = () => {
-    if (!selectedBooking) return { totalFare: 0, baseRentalFare: 0, durationMinutes: 0 };
-    const start = selectedBooking.actualStartAt?.toDate ? selectedBooking.actualStartAt.toDate() : selectedBooking.scheduledStartAt.toDate();
-    const today = getKenyaDateString();
-    const returnIso = toKenyaISOString(today, returnTime);
-    const returnDate = new Date(returnIso);
-    const isDaily = selectedBooking.rentalType === 'daily';
-    const fareResult = calculateFare(start, returnDate, isDaily);
-    const fee = Number(additionalFee) || 0;
-    const drinksSum = selectedDrinks.reduce((sum, d) => sum + d.total, 0);
-    const autoTotal = Number((fareResult.totalFare + fee + drinksSum).toFixed(2));
-    const totalFare = (manualFareOverridden && customFare !== '') ? (Number(customFare) || 0) : autoTotal;
-    const baseRentalFare = (manualFareOverridden && customFare !== '') ? Math.max(0, totalFare - fee - drinksSum) : fareResult.totalFare;
-    return { totalFare, baseRentalFare, durationMinutes: fareResult.durationMinutes };
-  };
-
-  const returnBreakdown = getReturnFareBreakdown();
-  const currentReturnFare = returnBreakdown.totalFare;
-  const returnAvailablePoints = returnCustomerPoints || 0;
-  const returnRedemption = calculateLoyaltyRedemption({
-    availablePoints: returnAvailablePoints,
-    totalFare: currentReturnFare,
-    baseRentalFare: returnBreakdown.baseRentalFare,
-    durationMinutes: returnBreakdown.durationMinutes,
-    rentalType: selectedBooking?.rentalType,
-    hourlyRate: selectedBooking?.hourlyRate || currentBusiness?.settings?.pricing?.hourlyRate || 50,
-    rewards: loyaltyRewards,
-    redeemActive: returnPaymentMethod === 'loyalty_points' || returnRedeemPoints,
-  });
-  const canRedeemReturn = returnRedemption.canRedeem;
-  const maxReturnDiscount = returnRedemption.maxDiscountKES;
-  const returnDiscountToApply = returnRedemption.discountToApply;
-  const returnPointsToUse = returnRedemption.pointsToUse;
-  const returnCashRemaining = returnRedemption.cashRemaining;
-  const isReturn100PercentPoints = returnRedemption.is100PercentCovered;
-
-  const handleReturnSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedBooking) return;
-    const returnTimeError = validateTimeValue(returnTime, {
-      min: getSameDayMinTime(selectedBooking.actualStartAt?.toDate?.() ?? selectedBooking.scheduledStartAt?.toDate?.()),
-    });
-    if (returnTimeError) {
-      showError(returnTimeError);
-      return;
-    }
-
-    const usesMpesa =
-      isPaid &&
-      (returnPaymentMethod === 'mpesa' ||
-        (returnPaymentMethod === 'loyalty_points' && returnRemainderMethod === 'mpesa'));
-    let normalizedReturnRef = '';
-    if (usesMpesa && returnPaymentRef.trim()) {
-      const clean = normalizeMpesaReceipt(returnPaymentRef);
-      if (!clean) {
-        showError('Enter a valid 10-character M-Pesa SMS receipt code (e.g. UA28K7XYZ1) or leave blank.');
-        return;
-      }
-      normalizedReturnRef = clean;
-    }
-
-    setSubmittingReturn(true);
-
-    const today = getKenyaDateString();
-    const returnIso = toKenyaISOString(today, returnTime);
-
-    const ok = await executeBookingAction(selectedBooking.id, 'return-bike', {
-      returnCondition,
-      returnNotes,
-      actualReturnAt: returnIso,
-      returnAt: returnIso,
-      paid: isPaid,
-      damageFee: Number(additionalFee) || 0,
-      customFare: manualFareOverridden ? Number(customFare) : undefined,
-      selectedDrinks: selectedDrinks.length > 0 ? selectedDrinks : undefined,
-      isDaily: selectedBooking.rentalType === 'daily',
-      rentalType: selectedBooking.rentalType,
-      ...(isPaid ? {
-        paymentMethod: (returnPaymentMethod === 'loyalty_points')
-          ? (isReturn100PercentPoints ? 'loyalty_points' : returnRemainderMethod)
-          : returnPaymentMethod,
-        paymentReference: usesMpesa ? normalizedReturnRef : '',
-        redeemLoyalty: (returnPaymentMethod === 'loyalty_points' || returnRedeemPoints) && returnPointsToUse > 0,
-        pointsToRedeem: returnPointsToUse,
-        loyaltyDiscountAmount: returnDiscountToApply,
-      } : {}),
-    });
-    setSubmittingReturn(false);
-    if (!ok) return;
-
-    setReturnModalOpen(false);
-    setSelectedBooking(null);
-    setSelectedDrinks([]);
-    setAdditionalFee('0');
-    setCustomFare('');
-    setManualFareOverridden(false);
-    setReturnPaymentRef('');
-    setReturnPaymentMethod('cash');
-    setReturnRemainderMethod('cash');
-    setReturnRedeemPoints(false);
-    setReturnCustomerPoints(null);
-    showSuccess('Bike returned successfully.');
-  };
-
   const dismissNotification = async (id: string) => {
     try {
-      await updateDoc(doc(db, 'notifications', id), { read: true });
+      const token = await user?.getIdToken();
+      if (!token) return;
+      await fetch('/api/notifications', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          ...(businessId ? { 'x-business-id': businessId } : {}),
+        },
+        body: JSON.stringify({ id }),
+      });
     } catch (err) {
       console.error('Failed to dismiss alert:', err);
     }
@@ -787,10 +662,7 @@ export default function DashboardPage() {
     groupReservations,
     todaysBookingsList,
   } = useMemo(() => {
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
-    const endOfToday = new Date();
-    endOfToday.setHours(23, 59, 59, 999);
+    const { start: startOfToday, end: endOfToday } = getOrgDayBounds(todayDateStr, currentBusiness?.timezone);
 
     let rentalsTodayCount = 0;
     let revToday = 0;
@@ -818,7 +690,9 @@ export default function DashboardPage() {
         const returned = b.actualReturnAt.toDate();
         if (returned >= startOfToday && returned <= endOfToday) {
           compTodayCount++;
-          revToday += b.totalFare || 0;
+          if (b.paymentStatus === 'PAID') {
+            revToday += Number(b.paidCashAmount ?? b.totalFare ?? 0) || 0;
+          }
         }
       }
 
@@ -965,14 +839,27 @@ export default function DashboardPage() {
                   <span>Customer Portal</span>
                 </a>
               )}
+              {hasPerm('CREATE_BOOKING') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuickBookingBikeId('');
+                    setQuickBookingOpen(true);
+                  }}
+                  className="flex items-center gap-1.5 px-3.5 py-2 bg-[#174A3A] hover:bg-[#11382B] text-white rounded-xl text-xs font-bold shadow-xs transition-colors cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>New Booking</span>
+                </button>
+              )}
               <div
                 className="flex items-center gap-2 px-3.5 py-2 bg-white border border-[#E2E5E2] rounded-xl shadow-xs"
-                title="East Africa Time (EAT)"
+                title={currentBusiness?.timezone || 'Africa/Nairobi'}
               >
                 <Clock className="w-4 h-4 text-[#68736F]" />
                 <LiveClockBadge />
                 <span className="text-[9px] font-bold text-emerald-800 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
-                  EAT
+                  {getOrgTimeZoneLabel(currentBusiness?.timezone)}
                 </span>
               </div>
             </div>
@@ -1028,7 +915,14 @@ export default function DashboardPage() {
                 </span>
               </div>
               <button
-                onClick={() => router.push(`/bookings?bikeId=${idleAvailableBikes[0].id}`)}
+                onClick={() => {
+                  if (hasPerm('CREATE_BOOKING')) {
+                    setQuickBookingBikeId(idleAvailableBikes[0].id);
+                    setQuickBookingOpen(true);
+                  } else {
+                    router.push(`/bookings?bikeId=${idleAvailableBikes[0].id}`);
+                  }
+                }}
                 className="px-3.5 py-1.5 bg-emerald-800 text-white font-semibold rounded-lg hover:bg-emerald-900 transition-colors shrink-0 cursor-pointer shadow-xs"
               >
                 Rent Bike →
@@ -1083,7 +977,7 @@ export default function DashboardPage() {
                 </span>
               </div>
               <div className="mt-2 sm:mt-3">
-                {isStaff ? (
+                {!hasPerm('VIEW_FINANCIAL_METRICS') ? (
                   <div className="flex items-center gap-1.5 text-stone-400" title="Restricted to Managers / Owners">
                     <span className="text-lg sm:text-2xl xl:text-3xl font-bold font-mono tracking-tight select-none">
                       KES ••••••
@@ -1159,13 +1053,34 @@ export default function DashboardPage() {
                     booking={booking}
                     businessId={businessId}
                     isMpesaOrg={isMpesaOrg}
+                    allowWalletCheckout={hasPerm('PROCESS_WALLET_PAYMENT')}
                     businessSlug={businessSlugForMpesa}
-                    onMpesaPaid={(receipt) => {
-                      showSuccess(
-                        receipt
-                          ? `M-Pesa payment confirmed (Receipt: ${receipt})!`
-                          : 'M-Pesa payment confirmed!'
-                      );
+                    onMpesaPaid={(receipt, method) => {
+                      if (method === 'mixed') {
+                        showSuccess(
+                          receipt
+                            ? `Split payment confirmed (Receipt: ${receipt})!`
+                            : 'Split payment confirmed!'
+                        );
+                      } else if (method === 'wallet') {
+                        showSuccess(
+                          receipt
+                            ? `Digital Wallet payment confirmed (Receipt: ${receipt})!`
+                            : 'Digital Wallet payment confirmed!'
+                        );
+                      } else if (method === 'cash') {
+                        showSuccess(
+                          receipt
+                            ? `Cash payment confirmed (Receipt: ${receipt})!`
+                            : 'Cash payment confirmed!'
+                        );
+                      } else {
+                        showSuccess(
+                          receipt
+                            ? `M-Pesa payment confirmed (Receipt: ${receipt})!`
+                            : 'M-Pesa payment confirmed!'
+                        );
+                      }
                     }}
                     onConfirm={async (options) => {
                       const success = await executeBookingAction(booking.id, 'confirm-payment', {
@@ -1706,7 +1621,7 @@ export default function DashboardPage() {
                               </div>
                             </td>
                             <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap">
-                              {b.bookingStatus === 'PENDING' && b.paymentStatus === 'PENDING' && (
+                              {b.bookingStatus === 'PENDING' && b.paymentStatus === 'PENDING' && hasPerm('RECORD_PAYMENT') && (
                                 <button
                                   onClick={() => executeBookingAction(b.id, 'confirm-payment')}
                                   className="px-2 py-1 rounded bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-[10px] font-semibold text-emerald-800 cursor-pointer"
@@ -1723,7 +1638,7 @@ export default function DashboardPage() {
                                     >
                                       Swapped
                                     </span>
-                                  ) : (
+                                  ) : hasPerm('UPDATE_BOOKING') ? (
                                     <button
                                       onClick={() => {
                                         setSwapBooking(b);
@@ -1734,21 +1649,22 @@ export default function DashboardPage() {
                                     >
                                       Swap
                                     </button>
+                                  ) : null}
+                                  {hasPerm('RETURN_BOOKING') && (
+                                    <button
+                                        onClick={() => {
+                                          if (b.isGroupBooking && b.groupCheckoutId) {
+                                            handleOpenGroupReturn(b.groupCheckoutId);
+                                            return;
+                                          }
+                                          setSelectedBooking(b);
+                                          setReturnModalOpen(true);
+                                        }}
+                                      className="px-2 py-1 rounded bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-[10px] font-semibold text-indigo-800 cursor-pointer"
+                                    >
+                                      {b.isGroupBooking && b.groupCheckoutId ? 'Group Return' : 'Return'}
+                                    </button>
                                   )}
-                                  <button
-                                    onClick={() => {
-                                      setSelectedBooking(b);
-                                      setSelectedDrinks([]);
-                                      setManualFareOverridden(false);
-                                      setReturnTime(getKenyaTimeString());
-                                      setReturnCondition('Good condition');
-                                      setReturnNotes('');
-                                      setReturnModalOpen(true);
-                                    }}
-                                    className="px-2 py-1 rounded bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-[10px] font-semibold text-indigo-800 cursor-pointer"
-                                  >
-                                    Return
-                                  </button>
                                 </>
                               )}
                             </td>
@@ -2005,566 +1921,29 @@ export default function DashboardPage() {
         </div>
       </SidebarLayout>
 
-      {/* Return Bike Modal */}
+      {/* Unified Return Bike Modal */}
       {returnModalOpen && selectedBooking && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 overflow-hidden">
-          <div className="fixed inset-0 bg-stone-900/60 backdrop-blur-sm" onClick={() => { if (!submittingReturn) { setReturnModalOpen(false); setSelectedDrinks([]); } }}></div>
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[92dvh] sm:max-h-[85vh] flex flex-col relative animate-in fade-in zoom-in-95 duration-200 overflow-hidden border border-stone-200">
-            <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-stone-100 bg-stone-50 flex items-center justify-between shrink-0">
-              <div>
-                <h3 className="text-base sm:text-lg font-bold text-stone-900 font-heading">Return Bicycle</h3>
-                <p className="text-xs text-stone-500 font-mono mt-0.5">{selectedBooking.bookingCode} • {selectedBooking.bikeCode}</p>
-              </div>
-              <button
-                onClick={() => { setReturnModalOpen(false); setSelectedDrinks([]); }}
-                className="p-1.5 rounded-full text-stone-400 hover:text-stone-600 hover:bg-stone-200 transition-colors cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            
-            <div className="p-4 sm:p-6 space-y-4 sm:space-y-5 overflow-y-auto flex-1 custom-scrollbar">
-              {/* Fare Estimate Banner */}
-              {(() => {
-                const start = selectedBooking.actualStartAt?.toDate() ?? selectedBooking.scheduledStartAt.toDate();
-                const today = getKenyaDateString();
-                const returnDate = new Date(toKenyaISOString(today, returnTime));
-                const isDaily = selectedBooking.rentalType === 'daily';
-                const fareResult = calculateFare(start, returnDate, isDaily);
-                const diffMin = fareResult.durationMinutes;
-                const estimated = fareResult.totalFare;
-                const fee = Number(additionalFee) || 0;
-                const drinksSum = selectedDrinks.reduce((sum, d) => sum + d.total, 0);
-                const autoTotal = Number((estimated + fee + drinksSum).toFixed(2));
-                const hrs = Math.floor(diffMin / 60);
-                const mins = Math.round(diffMin % 60);
-
-                const displayFare = manualFareOverridden ? customFare : String(autoTotal);
-
-                const lp = calculateLivePoints(diffMin, isDaily);
-
-                return (
-                  <div className="space-y-3">
-                    <div className="bg-stone-50 border border-stone-200 rounded-xl p-3.5 space-y-1.5 text-xs">
-                      <div className="flex justify-between items-center">
-                        <span className="text-stone-500">Duration ({fareResult.pricingTier}):</span>
-                        <span className="font-mono font-bold text-stone-900">{hrs}h {mins}m ({Math.round(diffMin)} mins)</span>
-                      </div>
-                      <div className="flex justify-between items-center">
-                        <span className="text-stone-500">Base Rental:</span>
-                        <span className="font-mono text-stone-700">KES {estimated.toLocaleString()}</span>
-                      </div>
-                      {drinksSum > 0 && (
-                        <div className="flex justify-between items-center text-emerald-800 font-semibold">
-                          <span>Refreshments ({selectedDrinks.reduce((acc, d) => acc + d.quantity, 0)}):</span>
-                          <span className="font-mono">+ KES {drinksSum.toLocaleString()}</span>
-                        </div>
-                      )}
-                      {fee > 0 && (
-                        <div className="flex justify-between items-center text-amber-700 font-semibold">
-                          <span>Damage / Extra Fee:</span>
-                          <span className="font-mono">+ KES {fee.toLocaleString()}</span>
-                        </div>
-                      )}
-                      <div className="flex justify-between items-center pt-1.5 border-t border-stone-200">
-                        <span className="text-stone-500 flex items-center gap-1">
-                          <Star className="w-3.5 h-3.5 text-amber-500" /> PedalPoints Earned:
-                        </span>
-                        <span className="font-mono font-bold text-amber-700">+{lp.pointsEarned} pts</span>
-                      </div>
-                    </div>
-
-                    {/* Admin Editable Total Fare Input */}
-                    <div className="bg-white border border-stone-200 rounded-xl p-3.5">
-                      <div className="flex justify-between items-center mb-1.5">
-                        <label className="block text-xs font-semibold text-stone-700">
-                          Total Fare to Charge (KES)
-                        </label>
-                        {manualFareOverridden && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setManualFareOverridden(false);
-                              setCustomFare(String(autoTotal));
-                            }}
-                            className="text-[11px] font-semibold text-emerald-700 hover:text-emerald-900 underline cursor-pointer"
-                          >
-                            Reset ({autoTotal})
-                          </button>
-                        )}
-                      </div>
-                      <div className="relative">
-                        <span className="absolute left-3 top-2.5 text-stone-400 font-mono font-bold text-sm">KES</span>
-                        <input
-                          type="number"
-                          step="any"
-                          min="0"
-                          required
-                          value={displayFare}
-                          onChange={(e) => {
-                            setCustomFare(e.target.value);
-                            setManualFareOverridden(true);
-                          }}
-                          className="block w-full pl-12 pr-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-base font-mono font-bold text-stone-900 focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-600"
-                          placeholder="0"
-                        />
-                      </div>
-                    </div>
-                  </div>
-                );
-              })()}
-
-              <div>
-                <label className="block text-xs font-semibold text-stone-600 mb-1.5">Return Time *</label>
-                <TimeSelector
-                  kind="return"
-                  value={returnTime}
-                  onChange={setReturnTime}
-                  min={getSameDayMinTime(selectedBooking?.actualStartAt?.toDate?.() ?? selectedBooking?.scheduledStartAt?.toDate?.())}
-                />
-                <p className="text-[10px] text-stone-500 mt-1">Date is automatically set to today.</p>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-stone-600 mb-1">Additional / Damage Fee (KES, Optional)</label>
-                <input
-                  type="number"
-                  min="0"
-                  value={additionalFee}
-                  onChange={(e) => setAdditionalFee(e.target.value)}
-                  className="block w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#174A3A]/20 focus:border-[#174A3A] font-mono transition-all"
-                  placeholder="0"
-                />
-              </div>
-
-              {/* Post-Ride Drinks / Refreshments Selector */}
-              <PostRideDrinksPicker
-                businessId={businessId || 'swift-pedals'}
-                selectedDrinks={selectedDrinks}
-                onChange={setSelectedDrinks}
-                currencyFormatter={formatCurrency}
-              />
-
-              <div>
-                <label className="block text-xs font-semibold text-stone-600 mb-1">Bike Condition upon Return</label>
-                <select
-                  value={returnCondition}
-                  onChange={(e) => setReturnCondition(e.target.value)}
-                  className="block w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#174A3A]/20 focus:border-[#174A3A] transition-all"
-                >
-                  <option>Good condition</option>
-                  <option>Minor issue</option>
-                  <option>Requires maintenance</option>
-                  <option>Damaged</option>
-                </select>
-              </div>
-              
-              {(returnCondition !== 'Good condition') && (
-                <div>
-                  <label className="block text-xs font-semibold text-stone-600 mb-1">Condition Notes</label>
-                  <textarea
-                    value={returnNotes}
-                    onChange={(e) => setReturnNotes(e.target.value)}
-                    required
-                    rows={2}
-                    className="block w-full px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#174A3A]/20 focus:border-[#174A3A] transition-all"
-                    placeholder="Describe the issue..."
-                  />
-                </div>
-              )}
-
-              {isMpesaOrg ? (
-                <div className="pt-2 space-y-3">
-                  <MpesaPromptCheckoutPanel
-                    mode="return"
-                    businessSlug={businessSlugForMpesa}
-                    booking={recentBookings.find((b) => b.id === selectedBooking.id) || selectedBooking}
-                    totalFare={currentReturnFare}
-                    availablePoints={returnAvailablePoints}
-                    loyaltyCalc={returnRedemption}
-                    redeemLoyalty={returnPaymentMethod === 'loyalty_points' || returnRedeemPoints}
-                    onToggleRedeemLoyalty={(val) => {
-                      setReturnRedeemPoints(val);
-                      setReturnPaymentMethod(val && returnRedemption.isFullyCovered ? 'loyalty_points' : 'mpesa');
-                    }}
-                    isSubmittingExternal={submittingReturn}
-                    onEnsureBikeReturned={async () => {
-                      setSubmittingReturn(true);
-                      const today = getKenyaDateString();
-                      const returnIso = toKenyaISOString(today, returnTime);
-                      const ok = await executeBookingAction(selectedBooking.id, 'return-bike', {
-                        returnCondition,
-                        returnNotes,
-                        actualReturnAt: returnIso,
-                        returnAt: returnIso,
-                        paid: false,
-                        damageFee: Number(additionalFee) || 0,
-                        customFare: manualFareOverridden ? Number(customFare) : undefined,
-                        selectedDrinks: selectedDrinks.length > 0 ? selectedDrinks : undefined,
-                        isDaily: selectedBooking.rentalType === 'daily',
-                        rentalType: selectedBooking.rentalType,
-                      });
-                      setSubmittingReturn(false);
-                      return { ok, error: ok ? undefined : 'Could not record bicycle return.' };
-                    }}
-                    onCompleteWithLoyaltyOnly={async () => {
-                      setSubmittingReturn(true);
-                      const today = getKenyaDateString();
-                      const returnIso = toKenyaISOString(today, returnTime);
-                      const liveB = recentBookings.find((b) => b.id === selectedBooking.id) || selectedBooking;
-                      let ok = false;
-                      if (liveB.bookingStatus === 'PAYMENT_PENDING' || liveB.bookingStatus === 'COMPLETED') {
-                        ok = await executeBookingAction(selectedBooking.id, 'confirm-payment', {
-                          paymentMethod: 'loyalty_points',
-                          amountReceived: 0,
-                          redeemLoyalty: true,
-                          pointsToRedeem: returnRedemption.pointsToRedeem,
-                          loyaltyDiscountAmount: returnRedemption.discountToApply,
-                        });
-                      } else {
-                        ok = await executeBookingAction(selectedBooking.id, 'return-bike', {
-                          returnCondition,
-                          returnNotes,
-                          actualReturnAt: returnIso,
-                          returnAt: returnIso,
-                          paid: true,
-                          paymentMethod: 'loyalty_points',
-                          redeemLoyalty: true,
-                          pointsToRedeem: returnRedemption.pointsToRedeem,
-                          loyaltyDiscountAmount: returnRedemption.discountToApply,
-                          damageFee: Number(additionalFee) || 0,
-                          customFare: manualFareOverridden ? Number(customFare) : undefined,
-                          selectedDrinks: selectedDrinks.length > 0 ? selectedDrinks : undefined,
-                          isDaily: selectedBooking.rentalType === 'daily',
-                          rentalType: selectedBooking.rentalType,
-                        });
-                      }
-                      setSubmittingReturn(false);
-                      if (!ok) return;
-                      setReturnModalOpen(false);
-                      setSelectedBooking(null);
-                      setSelectedDrinks([]);
-                      setAdditionalFee('0');
-                      setCustomFare('');
-                      setManualFareOverridden(false);
-                      setReturnPaymentRef('');
-                      setReturnRedeemPoints(false);
-                      setReturnCustomerPoints(null);
-                      showSuccess('Bike returned & settled 100% with PedalPoints!');
-                    }}
-                    onPaymentConfirmed={({ mpesaReceiptNumber }) => {
-                      showSuccess(
-                        mpesaReceiptNumber
-                          ? `M-Pesa payment confirmed (Ref: ${mpesaReceiptNumber})! Bicycle return completed.`
-                          : 'M-Pesa payment confirmed! Bicycle return completed.'
-                      );
-                      if (!mpesaReceiptNumber) return;
-                      setTimeout(() => {
-                        setReturnModalOpen(false);
-                        setSelectedBooking(null);
-                        setSelectedDrinks([]);
-                        setAdditionalFee('0');
-                        setCustomFare('');
-                        setManualFareOverridden(false);
-                        setReturnPaymentRef('');
-                        setReturnRedeemPoints(false);
-                        setReturnCustomerPoints(null);
-                      }, 2400);
-                    }}
-                    onCancel={() => {
-                      setReturnModalOpen(false);
-                      setSelectedDrinks([]);
-                    }}
-                  />
-
-                  {(recentBookings.find((b) => b.id === selectedBooking.id)?.bookingStatus || selectedBooking.bookingStatus) === 'ACTIVE' && (
-                    <div className="text-center pt-1">
-                      <button
-                        type="button"
-                        disabled={submittingReturn}
-                        onClick={async () => {
-                          setSubmittingReturn(true);
-                          const today = getKenyaDateString();
-                          const returnIso = toKenyaISOString(today, returnTime);
-                          const ok = await executeBookingAction(selectedBooking.id, 'return-bike', {
-                            returnCondition,
-                            returnNotes,
-                            actualReturnAt: returnIso,
-                            returnAt: returnIso,
-                            paid: false,
-                            damageFee: Number(additionalFee) || 0,
-                            customFare: manualFareOverridden ? Number(customFare) : undefined,
-                            selectedDrinks: selectedDrinks.length > 0 ? selectedDrinks : undefined,
-                            isDaily: selectedBooking.rentalType === 'daily',
-                            rentalType: selectedBooking.rentalType,
-                          });
-                          setSubmittingReturn(false);
-                          if (!ok) return;
-                          setReturnModalOpen(false);
-                          setSelectedBooking(null);
-                          setSelectedDrinks([]);
-                          setAdditionalFee('0');
-                          setCustomFare('');
-                          setManualFareOverridden(false);
-                          showSuccess('Bike returned as Payment Pending. You can send the M-Pesa prompt anytime from the queue.');
-                        }}
-                        className="text-[11px] font-semibold text-stone-500 hover:text-stone-800 underline cursor-pointer"
-                      >
-                        Or return bicycle now &amp; send M-Pesa prompt later
-                      </button>
-                    </div>
-                  )}
-                </div>
-              ) : (
-              <div className="pt-2 space-y-3">
-                <label className="flex items-center gap-3 p-3 border border-emerald-200 bg-emerald-50 rounded-lg cursor-pointer hover:bg-emerald-100/50 transition-colors">
-                  <input
-                    type="checkbox"
-                    checked={isPaid}
-                    onChange={(e) => setIsPaid(e.target.checked)}
-                    className="w-4 h-4 text-[#174A3A] bg-white border-stone-300 rounded focus:ring-[#174A3A]"
-                  />
-                  <div>
-                    <p className="text-sm font-bold text-emerald-900 flex items-center gap-1.5">Payment Received (Paid) <Check className="w-3.5 h-3.5 text-emerald-600 inline" /></p>
-                    <p className="text-[10px] text-emerald-700">Check this if customer is paying right now.</p>
-                  </div>
-                </label>
-
-                {isPaid && (
-                  <div className="p-3.5 bg-stone-50 rounded-xl border border-stone-200 space-y-3">
-                    {/* Customer PedalPoints Balance & Value */}
-                    <div className="p-3 bg-white rounded-lg border border-stone-200 space-y-1.5">
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-semibold text-stone-700 flex items-center gap-1.5">
-                          <Zap className="w-3.5 h-3.5 text-amber-500" />
-                          Customer PedalPoints Balance
-                        </span>
-                        <span className="text-xs font-bold font-mono text-stone-800">
-                          {returnLoadingPoints ? 'Checking…' : `${returnAvailablePoints} pts`}
-                          {canRedeemReturn && (
-                            <span className="text-[10px] text-emerald-700 font-normal ml-1">
-                              (up to KES {maxReturnDiscount} value)
-                            </span>
-                          )}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between text-[10px]">
-                        <span className="text-amber-800 font-semibold bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200/70">
-                          Rule: {returnRedemption.ruleLabel}
-                        </span>
-                        {!canRedeemReturn && !returnLoadingPoints && (
-                          <span className="text-stone-400">
-                            {returnAvailablePoints > 0
-                              ? `${returnRedemption.pointsShortfall} more pts needed to redeem`
-                              : 'No loyalty points yet'}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Payment Method Selector: Cash | M-Pesa | Loyalty Points */}
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-semibold text-stone-700">Choose Payment Method:</span>
-                        <span className="font-bold text-stone-900 font-mono">
-                          Total Due: KES {currentReturnFare.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                        </span>
-                      </div>
-
-                      <div className="grid grid-cols-3 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setReturnPaymentMethod('cash');
-                            setReturnRedeemPoints(false);
-                          }}
-                          className={`py-2 px-2 rounded-xl text-xs font-bold transition-all cursor-pointer border flex flex-col items-center justify-center gap-1 ${
-                            returnPaymentMethod === 'cash'
-                              ? 'bg-stone-900 text-white border-stone-900 shadow-xs'
-                              : 'bg-white text-stone-700 border-stone-200 hover:bg-stone-50'
-                          }`}
-                        >
-                          <span className="text-sm">💵</span>
-                          <span>Cash</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setReturnPaymentMethod('mpesa');
-                            setReturnRedeemPoints(false);
-                          }}
-                          className={`py-2 px-2 rounded-xl text-xs font-bold transition-all cursor-pointer border flex flex-col items-center justify-center gap-1 ${
-                            returnPaymentMethod === 'mpesa'
-                              ? 'bg-emerald-700 text-white border-emerald-700 shadow-xs'
-                              : 'bg-white text-stone-700 border-stone-200 hover:bg-stone-50'
-                          }`}
-                        >
-                          <span className="text-sm">📱</span>
-                          <span>M-Pesa</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setReturnPaymentMethod('loyalty_points');
-                            if (canRedeemReturn) {
-                              setReturnRedeemPoints(true);
-                            }
-                          }}
-                          className={`py-2 px-2 rounded-xl text-xs font-bold transition-all cursor-pointer border flex flex-col items-center justify-center gap-1 ${
-                            returnPaymentMethod === 'loyalty_points'
-                              ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
-                              : canRedeemReturn
-                              ? 'bg-amber-50 text-amber-900 border-amber-200 hover:bg-amber-100/70'
-                              : 'bg-stone-50 text-stone-400 border-stone-200 cursor-not-allowed opacity-60'
-                          }`}
-                        >
-                          <span className="text-sm">🎁</span>
-                          <span>Points</span>
-                          {canRedeemReturn && (
-                            <span className={`text-[9px] px-1 rounded font-mono ${
-                              returnPaymentMethod === 'loyalty_points' ? 'bg-amber-700 text-amber-100' : 'bg-amber-200/80 text-amber-900'
-                            }`}>
-                              {returnAvailablePoints} pts
-                            </span>
-                          )}
-                        </button>
-                      </div>
-
-                      {/* Cash / M-Pesa Selected: Optional Loyalty Points Discount Toggle */}
-                      {returnPaymentMethod !== 'loyalty_points' && canRedeemReturn && (
-                        <div className="pt-1">
-                          <label className="flex items-center gap-2 p-2.5 bg-amber-50/60 border border-amber-200 rounded-lg cursor-pointer hover:bg-amber-50 transition-colors">
-                            <input
-                              type="checkbox"
-                              checked={returnRedeemPoints}
-                              onChange={(e) => setReturnRedeemPoints(e.target.checked)}
-                              className="w-4 h-4 accent-amber-600 rounded cursor-pointer"
-                            />
-                            <div className="text-xs">
-                              <span className="font-bold text-amber-900">
-                                Redeem {returnRedemption.appliedRewardLabel} (Save KES {returnDiscountToApply})
-                              </span>
-                              {returnRedeemPoints && (
-                                <p className="text-[11px] text-amber-800 font-mono mt-0.5">
-                                  Remaining {returnPaymentMethod === 'mpesa' ? 'M-Pesa' : 'Cash'} due: <strong>KES {returnCashRemaining.toFixed(2)}</strong>
-                                </p>
-                              )}
-                            </div>
-                          </label>
-                        </div>
-                      )}
-
-                      {/* Loyalty Points Selected: Full vs Partial Details */}
-                      {returnPaymentMethod === 'loyalty_points' && (
-                        <div className="space-y-2 pt-1">
-                          {!canRedeemReturn ? (
-                            <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 space-y-1">
-                              <p className="font-bold">⚠️ Insufficient Loyalty Points</p>
-                              <p className="text-[11px] text-amber-800">
-                                Customer has {returnAvailablePoints} pts. Minimum {returnRedemption.minPointsRequired} pts ({returnRedemption.ruleLabel}) is required to pay with loyalty points. Please select <strong>Cash</strong> or <strong>M-Pesa</strong> instead.
-                              </p>
-                            </div>
-                          ) : isReturn100PercentPoints ? (
-                            <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-900 font-bold text-xs flex items-center gap-2.5">
-                              <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-                              <div>
-                                <p className="font-bold text-emerald-900">100% Covered — {returnRedemption.appliedRewardLabel}</p>
-                                <p className="text-[11px] font-normal text-emerald-700">KES 0.00 cash or M-Pesa collection required from customer.</p>
-                              </div>
-                            </div>
-                          ) : (
-                            <div className="p-3 bg-amber-50/80 border border-amber-200 rounded-xl text-xs space-y-2">
-                              <div className="flex justify-between items-center text-amber-950 font-bold">
-                                <span>🎁 {returnRedemption.appliedRewardLabel}:</span>
-                                <span>- KES {returnDiscountToApply.toFixed(2)}</span>
-                              </div>
-                              <div className="flex justify-between items-center text-stone-900 font-bold border-t border-amber-200 pt-1.5">
-                                <span>Remaining Balance Due:</span>
-                                <span className="font-mono text-stone-900 text-sm">KES {returnCashRemaining.toFixed(2)}</span>
-                              </div>
-                              <div>
-                                <label className="block text-[11px] font-semibold text-stone-700 mb-1.5">
-                                  Collect remaining KES {returnCashRemaining.toFixed(2)} via:
-                                </label>
-                                <div className="grid grid-cols-2 gap-2">
-                                  {(['cash', 'mpesa'] as const).map((rm) => (
-                                    <button
-                                      key={rm}
-                                      type="button"
-                                      onClick={() => setReturnRemainderMethod(rm)}
-                                      className={`py-1.5 px-3 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
-                                        returnRemainderMethod === rm
-                                          ? rm === 'mpesa'
-                                            ? 'bg-emerald-700 text-white border-emerald-700'
-                                            : 'bg-stone-900 text-white border-stone-900'
-                                          : 'bg-white text-stone-700 border-stone-200 hover:bg-stone-50'
-                                      }`}
-                                    >
-                                      {rm === 'cash' ? '💵 Cash' : '📱 M-Pesa'}
-                                    </button>
-                                  ))}
-                                </div>
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      {/* M-Pesa Reference Input */}
-                      {(returnPaymentMethod === 'mpesa' || (returnPaymentMethod === 'loyalty_points' && returnRemainderMethod === 'mpesa' && !isReturn100PercentPoints)) && (
-                        <div className="pt-1">
-                          <label className="block text-[11px] font-semibold text-stone-600 mb-1">
-                            M-Pesa Receipt Code from SMS (Optional)
-                          </label>
-                          <input
-                            type="text"
-                            value={returnPaymentRef}
-                            maxLength={10}
-                            onChange={(e) => setReturnPaymentRef(e.target.value.toUpperCase().replace(/\s+/g, ''))}
-                            placeholder="10-char code e.g. UA28K7XYZ1"
-                            className="w-full px-3 py-1.5 bg-white border border-stone-200 rounded-lg text-xs font-mono uppercase focus:ring-2 focus:ring-emerald-600 focus:outline-none"
-                          />
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
-              )}
-            </div>
-            
-            {!isMpesaOrg && (
-              <div className="px-4 sm:px-6 py-3.5 sm:py-4 bg-stone-50 border-t border-stone-100 flex gap-3 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setReturnModalOpen(false);
-                    setSelectedDrinks([]);
-                  }}
-                  className="flex-1 px-4 py-2.5 bg-white border border-stone-200 rounded-xl text-xs sm:text-sm font-bold text-stone-600 hover:bg-stone-50 transition-colors cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={handleReturnSubmit}
-                  disabled={submittingReturn}
-                  className="flex-1 px-4 py-2.5 bg-[#174A3A] text-white rounded-xl text-xs sm:text-sm font-bold hover:bg-[#123B30] transition-colors shadow-sm disabled:opacity-50 cursor-pointer flex items-center justify-center gap-1.5"
-                >
-                  {submittingReturn ? (
-                    <>
-                      <RefreshCw className="w-4 h-4 animate-spin" /> Processing...
-                    </>
-                  ) : (
-                    'Complete Return'
-                  )}
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
+        <ReturnBookingModal
+          key={selectedBooking.id}
+          booking={selectedBooking}
+          liveBooking={recentBookings.find((b) => b.id === selectedBooking.id) || selectedBooking}
+          businessId={businessId || 'swift-pedals'}
+          businessSlug={businessSlugForMpesa}
+          timezone={currentBusiness?.timezone}
+          isMpesaOrg={isMpesaOrg}
+          canAdjustTime={hasPerm('UPDATE_BOOKING')}
+          canWalletCheckout={hasPerm('PROCESS_WALLET_PAYMENT')}
+          hourlyRateDefault={currentBusiness?.settings?.pricing?.hourlyRate || 50}
+          initialLoyaltyRewards={loyaltyRewards}
+          formatCurrency={formatCurrency}
+          onExecuteBookingAction={executeBookingAction}
+          onSuccess={showSuccess}
+          onError={showError}
+          onClose={() => {
+            setReturnModalOpen(false);
+            setSelectedBooking(null);
+          }}
+        />
       )}
 
       {/* Camera QR Scanner Modal */}
@@ -3047,6 +2426,24 @@ export default function DashboardPage() {
           </div>
         </div>
       )}
+
+      {/* Quick Booking Dispatch Drawer */}
+      <NewBookingDrawer
+        isOpen={quickBookingOpen}
+        onClose={() => {
+          setQuickBookingOpen(false);
+          setQuickBookingBikeId('');
+        }}
+        initialBikeId={quickBookingBikeId}
+      />
+
+      {/* Group Return Modal triggered directly from Dashboard */}
+      {selectedGroupForReturn && hasPerm('GROUP_CHECKOUT_VIEW') && (
+        <GroupReturnModal
+          group={selectedGroupForReturn}
+          onClose={() => setSelectedGroupForReturn(null)}
+        />
+      )}
     </AdminGuard>
   );
 }
@@ -3055,6 +2452,7 @@ function PaymentPendingRow({
   booking,
   businessId,
   isMpesaOrg = false,
+  allowWalletCheckout = false,
   businessSlug = 'swift-pedals',
   onMpesaPaid,
   onConfirm,
@@ -3062,8 +2460,9 @@ function PaymentPendingRow({
   booking: any;
   businessId?: string;
   isMpesaOrg?: boolean;
+  allowWalletCheckout?: boolean;
   businessSlug?: string;
-  onMpesaPaid?: (receipt?: string | null) => void;
+  onMpesaPaid?: (receipt?: string | null, paymentMethod?: 'mpesa' | 'cash' | 'wallet' | 'mixed' | 'loyalty_points') => void;
   onConfirm: (options: {
     method: 'cash' | 'mpesa' | 'loyalty_points';
     amount: number;
@@ -3073,7 +2472,7 @@ function PaymentPendingRow({
   }) => Promise<boolean>;
 }) {
   const [confirming, setConfirming] = useState(false);
-  const [method, setMethod] = useState<'cash' | 'mpesa' | 'loyalty_points'>('cash');
+  const [method, setMethod] = useState<'cash' | 'mpesa' | 'loyalty_points' | 'split'>('cash');
   const [remainderMethod, setRemainderMethod] = useState<'cash' | 'mpesa'>('cash');
   const [submitting, setSubmitting] = useState(false);
   const [customerPoints, setCustomerPoints] = useState<number | null>(null);
@@ -3188,6 +2587,8 @@ function PaymentPendingRow({
           <div className="mt-3 p-3 bg-white rounded-xl border border-stone-200">
             <MpesaPromptCheckoutPanel
               mode="payment"
+              businessId={businessId}
+              allowWalletCheckout={allowWalletCheckout}
               businessSlug={businessSlug}
               booking={booking}
               totalFare={totalFare}
@@ -3200,8 +2601,8 @@ function PaymentPendingRow({
               }}
               isSubmittingExternal={submitting}
               onCompleteWithLoyaltyOnly={handleConfirm}
-              onPaymentConfirmed={({ mpesaReceiptNumber }) => {
-                onMpesaPaid?.(mpesaReceiptNumber);
+              onPaymentConfirmed={({ mpesaReceiptNumber, receiptNumber, paymentMethod }) => {
+                onMpesaPaid?.(receiptNumber ?? mpesaReceiptNumber, paymentMethod);
                 setTimeout(() => setConfirming(false), 2400);
               }}
               onCancel={() => setConfirming(false)}
@@ -3249,7 +2650,7 @@ function PaymentPendingRow({
               </span>
             </div>
 
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               <button
                 type="button"
                 onClick={() => {
@@ -3296,10 +2697,55 @@ function PaymentPendingRow({
               >
                 <span>🎁 Points</span>
               </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMethod('split');
+                  setRedeemPoints(false);
+                }}
+                className={`py-1.5 px-2 rounded-lg text-xs font-bold transition-all cursor-pointer border flex flex-col items-center justify-center gap-0.5 ${
+                  method === 'split'
+                    ? 'bg-[#087F5B] text-white border-[#087F5B] shadow-xs'
+                    : 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:bg-emerald-100/75'
+                }`}
+              >
+                <span>🧩 Split Pay</span>
+              </button>
             </div>
 
+            {method === 'split' && (
+              <div className="pt-1">
+                <SplitCheckoutPanel
+                  mode="payment"
+                  bookingId={booking.id}
+                  businessId={businessId}
+                  businessSlug={businessSlug}
+                  booking={{
+                    id: booking.id,
+                    bookingCode: booking.bookingCode || booking.id,
+                    customerName: booking.customerName || 'Customer',
+                    customerPhone: booking.customerPhone || '',
+                    bookingStatus: booking.bookingStatus,
+                    paymentStatus: booking.paymentStatus,
+                    paidCashAmount: booking.paidCashAmount,
+                    cashAmountPaid: booking.cashAmountPaid,
+                    loyaltyDiscountAmount: booking.loyaltyDiscountAmount,
+                  }}
+                  totalFare={totalFare}
+                  isMpesaEnabled={false}
+                  availablePointsFallback={availablePoints}
+                  onCancel={() => setMethod('cash')}
+                  onSuccess={(info) => {
+                    onMpesaPaid?.(info.receiptNumber ?? info.mpesaReceiptNumber, info.paymentMethod);
+                    setTimeout(() => setConfirming(false), 1800);
+                  }}
+                />
+              </div>
+            )}
+
             {/* If Cash / M-Pesa selected: optional redeem toggle */}
-            {method !== 'loyalty_points' && canRedeem && (
+            {method !== 'loyalty_points' && method !== 'split' && canRedeem && (
               <div className="pt-1">
                 <label className="flex items-center gap-2 p-2 bg-amber-50/60 border border-amber-200 rounded-lg cursor-pointer">
                   <input
@@ -3375,6 +2821,7 @@ function PaymentPendingRow({
             )}
           </div>
 
+          {method !== 'split' && (
           <button
             type="button"
             onClick={handleConfirm}
@@ -3387,6 +2834,7 @@ function PaymentPendingRow({
               ? 'Settle with PedalPoints'
               : `Confirm KES ${cashRemaining.toLocaleString()} via ${(method === 'loyalty_points' ? remainderMethod : method).toUpperCase()}`}
           </button>
+          )}
         </div>
         )
       )}

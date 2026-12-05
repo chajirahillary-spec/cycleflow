@@ -10,8 +10,7 @@ import {
   orderBy,
   limit,
 } from 'firebase/firestore';
-import { ref, uploadBytesResumable, getDownloadURL } from 'firebase/storage';
-import { db, storage } from '@/lib/firebase/client';
+import { auth, db } from '@/lib/firebase/client';
 import {
   CmsPageKey,
   EgertonCmsDocMap,
@@ -27,7 +26,12 @@ import {
   stripDisallowedImageUrls,
   stripListedImageUrls,
 } from './imagePolicy';
-import { validateImageFile, validateStorageImageFile } from '@/lib/storageUpload';
+import {
+  deepMergeCmsRecords,
+  mergeDraftPatches,
+  normalizeCmsOrgId,
+} from './cmsUtils';
+import { validateStorageImageFile } from '@/lib/storageUpload';
 
 export function assertNoDisallowedCmsImages(payload: unknown): void {
   const offendingField = findDisallowedImageUrl(payload);
@@ -38,36 +42,9 @@ export function assertNoDisallowedCmsImages(payload: unknown): void {
   }
 }
 
-async function sanitizeLegacyCmsPayloadForSave<K extends CmsPageKey, T>(
-  pageKey: K,
-  orgId: string,
-  payload: T
-): Promise<T> {
-  if (!findDisallowedImageUrl(payload)) return payload;
-
-  const legacyUrls = new Set<string>();
-  if (db) {
-    const { primaryPath, businessPath, websitePagesPath, legacyPath } = getDocPaths(pageKey, orgId);
-    const pathsToCheck = [primaryPath, businessPath, websitePagesPath];
-    if (orgId === 'egerton') pathsToCheck.push(legacyPath);
-
-    const snaps = await Promise.allSettled(pathsToCheck.map((p) => getDoc(doc(db!, p))));
-    for (const res of snaps) {
-      if (res.status === 'fulfilled' && res.value.exists()) {
-        collectDisallowedImageUrls(res.value.data(), legacyUrls);
-      }
-    }
-  }
-
-  const sanitized = stripListedImageUrls(payload, legacyUrls);
-  assertNoDisallowedCmsImages(sanitized);
-  return sanitized;
-}
-
 export const DEFAULT_ORGANISATION_ID = 'egerton';
 export const LEGACY_CMS_COLLECTION = 'egertonCms';
 
-// In-memory runtime cache for fast page transitions
 const runtimeCache: Partial<Record<string, any>> = {};
 
 export interface CmsRevision {
@@ -85,17 +62,13 @@ export interface CmsAuditLog {
   id: string;
   orgId: string;
   editorBusinessId?: string;
-  action: 'publish' | 'draft_save' | 'draft_discard' | 'delete_media' | 'restore_revision';
+  action: 'publish' | 'draft_save' | 'draft_discard' | 'delete_media' | 'restore_revision' | 'reset_defaults';
   pageKey: string;
   performedBy: string;
   timestamp: string;
   details?: Record<string, any>;
 }
 
-/**
- * Resolves the active user's organization businessId (from cached auth memberships)
- * so Firestore security rules can verify organization ownership when editing the public website.
- */
 export function resolveEditorBusinessId(fallbackOrgId: string = DEFAULT_ORGANISATION_ID): string {
   if (typeof window !== 'undefined') {
     try {
@@ -139,43 +112,33 @@ export interface MediaUsageResult {
   }>;
 }
 
-/**
- * Returns document reference paths for the specified organisation and page.
- * NOTE: In Cloud Firestore, all document paths must have an EVEN number of segments:
- * (collection / document / subcollection / document).
- */
-function getDocPaths(pageKey: string, orgId: string = DEFAULT_ORGANISATION_ID) {
+function resolveCmsOrgNamespace(pageKey: string, orgId: string = DEFAULT_ORGANISATION_ID): string {
+  if (pageKey.startsWith('platform_') || orgId === 'platform') return 'platform';
+  return normalizeCmsOrgId(orgId);
+}
+
+function getDocPaths(pageKey: string, rawOrgId: string = DEFAULT_ORGANISATION_ID) {
+  const orgId = resolveCmsOrgNamespace(pageKey, rawOrgId);
+  if (orgId === 'platform') {
+    return {
+      primaryPath: `platformCms/${pageKey}`,
+      draftPath: `platformCms_drafts/${pageKey}`,
+      businessPath: `platformCms/${pageKey}`,
+      websitePagesPath: `platformCms/${pageKey}`,
+      legacyPath: `platformCms/${pageKey}`,
+    };
+  }
   return {
     primaryPath: `organisations/${orgId}/website/${pageKey}`,
+    draftPath: `organisations/${orgId}/website_drafts/${pageKey}`,
     businessPath: `businesses/${orgId}/website/${pageKey}`,
     websitePagesPath: `organisations/${orgId}/website_pages/${pageKey}`,
     legacyPath: `${LEGACY_CMS_COLLECTION}/${pageKey}`,
   };
 }
 
-/**
- * Deep merge utility to ensure nested objects and arrays retain defaults if missing in Firestore
- */
 function mergeWithDefaults<T>(defaults: T, overrides: Partial<T> | undefined | null): T {
-  if (!overrides) return { ...defaults };
-  const merged: any = { ...defaults };
-
-  for (const key of Object.keys(overrides as any)) {
-    const overrideVal = (overrides as any)[key];
-    const defaultVal = (defaults as any)[key];
-
-    if (overrideVal !== undefined && overrideVal !== null) {
-      if (Array.isArray(overrideVal)) {
-        merged[key] = overrideVal.length > 0 ? overrideVal : defaultVal;
-      } else if (typeof overrideVal === 'object' && typeof defaultVal === 'object' && !Array.isArray(defaultVal)) {
-        merged[key] = { ...defaultVal, ...overrideVal };
-      } else {
-        merged[key] = overrideVal;
-      }
-    }
-  }
-
-  return merged as T;
+  return deepMergeCmsRecords((defaults || {}) as Record<string, any>, (overrides || null) as any) as T;
 }
 
 export interface FetchCmsOptions {
@@ -185,15 +148,70 @@ export interface FetchCmsOptions {
   forceRefresh?: boolean;
 }
 
+async function getCmsAuthHeaders(orgId: string): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (typeof window === 'undefined') return headers;
+  const bizHeader = resolveEditorBusinessId(orgId);
+  if (bizHeader) headers['x-business-id'] = bizHeader;
+
+  if (auth?.currentUser) {
+    try {
+      const token = await auth.currentUser.getIdToken();
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+    } catch {
+      // Ignore token read failure; API returns 401
+    }
+  }
+  return headers;
+}
+
+async function callCmsMutationApi<K extends CmsPageKey>(
+  pageKey: K,
+  rawOrgId: string,
+  body: Record<string, any>
+): Promise<{
+  live: EgertonCmsDocMap[K];
+  preview: EgertonCmsDocMap[K];
+  hasDraft: boolean;
+}> {
+  const orgId = resolveCmsOrgNamespace(pageKey, rawOrgId);
+  const headers = await getCmsAuthHeaders(orgId);
+  const res = await fetch(`/api/cms/${encodeURIComponent(orgId)}/${encodeURIComponent(pageKey)}`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(json?.error || `CMS request failed (${res.status})`);
+  }
+
+  const defaults = DEFAULT_CMS_CONTENT_MAP[pageKey];
+  const live = stripDisallowedImageUrls(mergeWithDefaults(defaults, json.live)) as EgertonCmsDocMap[K];
+  const preview = stripDisallowedImageUrls(
+    mergeWithDefaults(defaults, json.preview || json.live)
+  ) as EgertonCmsDocMap[K];
+
+  const editorBusinessId = resolveEditorBusinessId(orgId);
+  const cacheTargets = Array.from(new Set([orgId, DEFAULT_ORGANISATION_ID, editorBusinessId].filter(Boolean)));
+  for (const targetOrg of cacheTargets) {
+    runtimeCache[`${targetOrg}_${pageKey}_live`] = live;
+    runtimeCache[`${targetOrg}_${pageKey}_draft`] = preview;
+  }
+
+  return { live, preview, hasDraft: Boolean(json.hasDraft) };
+}
+
 /**
- * Fetch dynamic content for an Egerton page from Firestore
- * Multi-tenant safe: never falls back to legacy egertonCms unless orgId is 'egerton'.
+ * Fetch dynamic content for a public CMS page from Firestore (respecting website_drafts when previewDraft is set).
  */
 export async function fetchCmsContent<K extends CmsPageKey>(
   pageKey: K,
   options?: FetchCmsOptions
 ): Promise<EgertonCmsDocMap[K]> {
-  const orgId = options?.orgId || DEFAULT_ORGANISATION_ID;
+  const orgId = resolveCmsOrgNamespace(pageKey, options?.orgId || DEFAULT_ORGANISATION_ID);
   const defaults = DEFAULT_CMS_CONTENT_MAP[pageKey];
   const isPreview = Boolean(options?.previewDraft || options?.preview);
   const cacheKey = `${orgId}_${pageKey}_${isPreview ? 'draft' : 'live'}`;
@@ -206,15 +224,36 @@ export async function fetchCmsContent<K extends CmsPageKey>(
     return defaults;
   }
 
-  const { primaryPath, businessPath, websitePagesPath, legacyPath } = getDocPaths(pageKey, orgId);
+  const { primaryPath, draftPath, businessPath, websitePagesPath, legacyPath } = getDocPaths(pageKey, orgId);
+
+  const readDraftOverlay = async (): Promise<Record<string, any> | null> => {
+    if (!isPreview || !db) return null;
+    try {
+      const draftSnap = await getDoc(doc(db, draftPath));
+      if (draftSnap.exists() && draftSnap.data()?._draft) {
+        return draftSnap.data()!._draft as Record<string, any>;
+      }
+    } catch {
+      // Unauthenticated public visitors cannot read website_drafts — fail gracefully
+    }
+    return null;
+  };
+
+  const draftDocOverlay = await readDraftOverlay();
 
   const parseSnap = (snap: any): EgertonCmsDocMap[K] | null => {
     if (!snap || !snap.exists()) return null;
     const rawData = snap.data() as WithDraft<EgertonCmsDocMap[K]>;
-
     let targetData: Partial<EgertonCmsDocMap[K]> = rawData;
-    if (options?.previewDraft && rawData._hasDraft && rawData._draft) {
-      targetData = { ...rawData, ...rawData._draft };
+
+    if (isPreview) {
+      const inlineDraft = rawData._hasDraft && rawData._draft ? (rawData._draft as Record<string, any>) : null;
+      const mergedDraft = draftDocOverlay
+        ? mergeDraftPatches(inlineDraft, draftDocOverlay)
+        : inlineDraft;
+      if (mergedDraft) {
+        targetData = deepMergeCmsRecords(rawData as any, mergedDraft);
+      }
     }
 
     const merged = stripDisallowedImageUrls(mergeWithDefaults(defaults, targetData));
@@ -222,34 +261,16 @@ export async function fetchCmsContent<K extends CmsPageKey>(
     return merged;
   };
 
-  // 1. Try reading from primary organisation path: organisations/{orgId}/website/{pageKey}
-  try {
-    const snap = await getDoc(doc(db, primaryPath));
-    const parsed = parseSnap(snap);
-    if (parsed) return parsed;
-  } catch (err) {
-    // Isolated catch so failure does not block fallbacks
+  for (const path of [primaryPath, businessPath, websitePagesPath]) {
+    try {
+      const snap = await getDoc(doc(db, path));
+      const parsed = parseSnap(snap);
+      if (parsed) return parsed;
+    } catch {
+      // Continue to fallback
+    }
   }
 
-  // 2. Fallback to business path: businesses/{orgId}/website/{pageKey}
-  try {
-    const snap = await getDoc(doc(db, businessPath));
-    const parsed = parseSnap(snap);
-    if (parsed) return parsed;
-  } catch (err) {
-    // Continue to next fallback
-  }
-
-  // 3. Fallback to website_pages: organisations/{orgId}/website_pages/{pageKey}
-  try {
-    const snap = await getDoc(doc(db, websitePagesPath));
-    const parsed = parseSnap(snap);
-    if (parsed) return parsed;
-  } catch (err) {
-    // Continue to next fallback
-  }
-
-  // 4. Fallback to legacy collection ONLY if orgId is 'egerton' (prevents cross-tenant data leaks)
   if (orgId === 'egerton') {
     try {
       const snap = await getDoc(doc(db, legacyPath));
@@ -260,365 +281,200 @@ export async function fetchCmsContent<K extends CmsPageKey>(
     }
   }
 
+  if (draftDocOverlay) {
+    const merged = stripDisallowedImageUrls(mergeWithDefaults(defaults, draftDocOverlay as any));
+    runtimeCache[cacheKey] = merged;
+    return merged;
+  }
+
   return defaults;
 }
 
 /**
- * Save / publish updated CMS content to Cloud Firestore
- * Creates an immutable revision record, audit log, and triggers on-demand revalidation.
+ * Atomically patch multiple dot-paths live on a CMS document via authenticated server API.
+ */
+export async function patchCmsFields<K extends CmsPageKey>(
+  pageKey: K,
+  patches: Record<string, unknown>,
+  orgId: string = DEFAULT_ORGANISATION_ID,
+  extraRevalidatePaths?: string[]
+): Promise<EgertonCmsDocMap[K]> {
+  assertNoDisallowedCmsImages(patches);
+  const res = await callCmsMutationApi(pageKey, orgId, {
+    action: 'publish_fields',
+    patches,
+    extraRevalidatePaths,
+  });
+  return res.live;
+}
+
+/**
+ * Atomically patch multiple dot-paths as accumulated draft in `website_drafts/{pageKey}`.
+ */
+export async function patchCmsDraftFields<K extends CmsPageKey>(
+  pageKey: K,
+  patches: Record<string, unknown>,
+  orgId: string = DEFAULT_ORGANISATION_ID
+): Promise<EgertonCmsDocMap[K]> {
+  assertNoDisallowedCmsImages(patches);
+  const res = await callCmsMutationApi(pageKey, orgId, {
+    action: 'save_draft_fields',
+    patches,
+  });
+  return res.preview;
+}
+
+/**
+ * Save / publish updated CMS content via server Admin SDK API.
  */
 export async function saveCmsContent<K extends CmsPageKey>(
   pageKey: K,
   updatedData: Partial<EgertonCmsDocMap[K]>,
-  userEmail?: string,
+  _userEmail?: string,
   orgId: string = DEFAULT_ORGANISATION_ID
 ): Promise<EgertonCmsDocMap[K]> {
-  const cleanUpdatedData = await sanitizeLegacyCmsPayloadForSave(pageKey, orgId, updatedData);
-  const defaults = DEFAULT_CMS_CONTENT_MAP[pageKey];
-  const current = stripDisallowedImageUrls((await fetchCmsContent(pageKey, { orgId })) || defaults);
-  const now = new Date().toISOString();
-  const editorBusinessId = resolveEditorBusinessId(orgId);
-
-  const merged = mergeWithDefaults(current, {
-    ...cleanUpdatedData,
-    _hasDraft: false,
-    _draft: null,
-    _publishedAt: now,
-    updatedAt: now,
-    updatedBy: userEmail || 'Organization Owner',
-    editorBusinessId,
-  } as any);
-  assertNoDisallowedCmsImages(merged);
-
-  // Update in-memory caches immediately across target and alias org keys
-  const cacheTargets = Array.from(new Set([orgId, DEFAULT_ORGANISATION_ID, editorBusinessId].filter(Boolean)));
-  for (const targetOrg of cacheTargets) {
-    runtimeCache[`${targetOrg}_${pageKey}_live`] = merged;
-    runtimeCache[`${targetOrg}_${pageKey}_draft`] = merged;
-  }
-
-  if (db) {
-    const writes: Promise<any>[] = [];
-    for (const targetOrg of cacheTargets) {
-      const { primaryPath, businessPath } = getDocPaths(pageKey, targetOrg);
-      writes.push(
-        setDoc(doc(db, primaryPath), merged, { merge: true }),
-        setDoc(doc(db, businessPath), merged, { merge: true })
-      );
-    }
-
-    // Mirror to legacy egertonCms path so public /egerton pages stay in sync
-    const { legacyPath } = getDocPaths(pageKey, DEFAULT_ORGANISATION_ID);
-    writes.push(setDoc(doc(db, legacyPath), merged, { merge: true }));
-
-    // Record immutable revision snapshot
-    const revId = `rev_${pageKey}_${Date.now()}`;
-    const revPayload: CmsRevision = {
-      id: revId,
-      pageKey,
-      orgId,
-      editorBusinessId,
-      data: merged,
-      publishedAt: now,
-      publishedBy: userEmail || 'Organization Owner',
-      summary: `Published updates to ${pageKey} content`,
-    };
-    writes.push(
-      setDoc(doc(db, `organisations/${orgId}/website_revisions/${revId}`), revPayload),
-      setDoc(doc(db, `businesses/${orgId}/website_revisions/${revId}`), revPayload)
-    );
-
-    // Record audit trail entry
-    const auditId = `audit_${pageKey}_${Date.now()}`;
-    const auditPayload: CmsAuditLog = {
-      id: auditId,
-      orgId,
-      editorBusinessId,
-      action: 'publish',
-      pageKey,
-      performedBy: userEmail || 'Organization Owner',
-      timestamp: now,
-      details: {
-        keysModified: Object.keys(cleanUpdatedData),
-      },
-    };
-    writes.push(
-      setDoc(doc(db, `organisations/${orgId}/audit_logs/${auditId}`), auditPayload),
-      setDoc(doc(db, `businesses/${orgId}/audit_logs/${auditId}`), auditPayload)
-    );
-
-    const results = await Promise.allSettled(writes);
-    const hasSuccess = results.some((r) => r.status === 'fulfilled');
-    if (!hasSuccess) {
-      const firstError = results.find((r) => r.status === 'rejected') as PromiseRejectedResult | undefined;
-      throw firstError?.reason || new Error('Failed to persist CMS content to Firestore.');
-    }
-  }
-
-  // Trigger non-blocking on-demand Next.js path revalidation
-  triggerRevalidation(pageKey, orgId).catch((revalErr) => {
-    console.warn(`[CMS Revalidation] Non-critical cache refresh error for ${pageKey}:`, revalErr);
+  const cleanPayload = stripListedImageUrls(updatedData, new Set());
+  const res = await callCmsMutationApi(pageKey, orgId, {
+    action: 'publish_full',
+    payload: cleanPayload,
   });
-
-  return merged;
+  return res.live;
 }
 
 /**
- * Save draft CMS changes without immediately affecting the public published website
+ * Save draft CMS changes into `website_drafts/{pageKey}` without affecting live visitors.
  */
 export async function saveCmsDraft<K extends CmsPageKey>(
   pageKey: K,
   draftData: Partial<EgertonCmsDocMap[K]>,
-  userEmail?: string,
+  _userEmail?: string,
   orgId: string = DEFAULT_ORGANISATION_ID
 ): Promise<EgertonCmsDocMap[K]> {
-  const cleanDraftData = await sanitizeLegacyCmsPayloadForSave(pageKey, orgId, draftData);
-  const current = stripDisallowedImageUrls(await fetchCmsContent(pageKey, { orgId }));
-  const now = new Date().toISOString();
-  const editorBusinessId = resolveEditorBusinessId(orgId);
-
-  const draftPayload = {
-    _hasDraft: true,
-    _draft: cleanDraftData,
-    _draftUpdatedAt: now,
-    _draftUpdatedBy: userEmail || 'Organization Owner',
-    editorBusinessId,
-  };
-
-  const previewMerged = mergeWithDefaults(current, cleanDraftData);
-  assertNoDisallowedCmsImages(previewMerged);
-
-  const cacheTargets = Array.from(new Set([orgId, DEFAULT_ORGANISATION_ID, editorBusinessId].filter(Boolean)));
-  for (const targetOrg of cacheTargets) {
-    runtimeCache[`${targetOrg}_${pageKey}_draft`] = previewMerged;
-  }
-
-  if (db) {
-    const writes: Promise<any>[] = [];
-    for (const targetOrg of cacheTargets) {
-      const { primaryPath, businessPath } = getDocPaths(pageKey, targetOrg);
-      writes.push(
-        setDoc(doc(db, primaryPath), draftPayload, { merge: true }),
-        setDoc(doc(db, businessPath), draftPayload, { merge: true })
-      );
-    }
-
-    const { legacyPath } = getDocPaths(pageKey, DEFAULT_ORGANISATION_ID);
-    writes.push(setDoc(doc(db, legacyPath), draftPayload, { merge: true }));
-
-    // Record audit log for draft save
-    const auditId = `audit_draft_${pageKey}_${Date.now()}`;
-    const auditPayload: CmsAuditLog = {
-      id: auditId,
-      orgId,
-      editorBusinessId,
-      action: 'draft_save',
-      pageKey,
-      performedBy: userEmail || 'Organization Owner',
-      timestamp: now,
-      details: {
-        keysModified: Object.keys(cleanDraftData),
-      },
-    };
-    writes.push(
-      setDoc(doc(db, `organisations/${orgId}/audit_logs/${auditId}`), auditPayload)
-    );
-
-    const results = await Promise.allSettled(writes);
-    const hasSuccess = results.some((r) => r.status === 'fulfilled');
-    if (!hasSuccess) {
-      const firstError = results.find((r) => r.status === 'rejected') as PromiseRejectedResult | undefined;
-      throw firstError?.reason || new Error('Failed to persist CMS draft to Firestore.');
-    }
-  }
-
-  return previewMerged;
+  const res = await callCmsMutationApi(pageKey, orgId, {
+    action: 'save_draft_full',
+    payload: draftData,
+  });
+  return res.preview;
 }
 
 /**
- * Publish all pending draft changes live to the website
+ * Promote accumulated draft changes live via server Admin SDK API.
  */
 export async function publishCmsDraft<K extends CmsPageKey>(
   pageKey: K,
-  userEmail?: string,
+  _userEmail?: string,
   orgId: string = DEFAULT_ORGANISATION_ID
 ): Promise<EgertonCmsDocMap[K]> {
-  const currentWithDraft = await fetchCmsContent(pageKey, {
-    orgId,
-    previewDraft: true,
-    forceRefresh: true,
+  const res = await callCmsMutationApi(pageKey, orgId, {
+    action: 'publish_draft',
   });
-  return saveCmsContent(pageKey, currentWithDraft, userEmail, orgId);
+  return res.live;
 }
 
 /**
- * Discard pending draft changes and revert to published content
+ * Discard pending draft changes and revert preview cleanly to published content.
  */
 export async function discardCmsDraft<K extends CmsPageKey>(
   pageKey: K,
-  userEmail?: string,
+  _userEmail?: string,
   orgId: string = DEFAULT_ORGANISATION_ID
 ): Promise<EgertonCmsDocMap[K]> {
-  const published = await fetchCmsContent(pageKey, { orgId, previewDraft: false, forceRefresh: true });
-  const editorBusinessId = resolveEditorBusinessId(orgId);
-
-  const clearDraftPayload = {
-    _hasDraft: false,
-    _draft: null,
-    editorBusinessId,
-  };
-
-  const cacheTargets = Array.from(new Set([orgId, DEFAULT_ORGANISATION_ID, editorBusinessId].filter(Boolean)));
-  for (const targetOrg of cacheTargets) {
-    runtimeCache[`${targetOrg}_${pageKey}_draft`] = published;
-  }
-
-  if (db) {
-    const writes: Promise<any>[] = [];
-    for (const targetOrg of cacheTargets) {
-      const { primaryPath, businessPath } = getDocPaths(pageKey, targetOrg);
-      writes.push(
-        setDoc(doc(db, primaryPath), clearDraftPayload, { merge: true }),
-        setDoc(doc(db, businessPath), clearDraftPayload, { merge: true })
-      );
-    }
-
-    const { legacyPath } = getDocPaths(pageKey, DEFAULT_ORGANISATION_ID);
-    writes.push(setDoc(doc(db, legacyPath), clearDraftPayload, { merge: true }));
-
-    const auditId = `audit_discard_${pageKey}_${Date.now()}`;
-    const auditPayload: CmsAuditLog = {
-      id: auditId,
-      orgId,
-      editorBusinessId,
-      action: 'draft_discard',
-      pageKey,
-      performedBy: userEmail || 'Organization Owner',
-      timestamp: new Date().toISOString(),
-    };
-    writes.push(setDoc(doc(db, `organisations/${orgId}/audit_logs/${auditId}`), auditPayload));
-
-    await Promise.allSettled(writes);
-  }
-
-  return published;
+  const res = await callCmsMutationApi(pageKey, orgId, {
+    action: 'discard_draft',
+  });
+  return res.live;
 }
 
 /**
- * Reset a page or section's content back to curated defaults
+ * Reset a page back to curated defaults cleanly with revision backup.
  */
 export async function resetCmsContent<K extends CmsPageKey>(
   pageKey: K,
-  userEmail?: string,
+  _userEmail?: string,
   orgId: string = DEFAULT_ORGANISATION_ID
 ): Promise<EgertonCmsDocMap[K]> {
-  const defaults = DEFAULT_CMS_CONTENT_MAP[pageKey];
-  const now = new Date().toISOString();
-  const editorBusinessId = resolveEditorBusinessId(orgId);
-  const resetData = {
-    ...defaults,
-    _hasDraft: false,
-    _draft: null,
-    updatedAt: now,
-    updatedBy: userEmail || 'Organization Owner (Reset to Defaults)',
-    editorBusinessId,
-  };
-
-  const cacheTargets = Array.from(new Set([orgId, DEFAULT_ORGANISATION_ID, editorBusinessId].filter(Boolean)));
-  for (const targetOrg of cacheTargets) {
-    runtimeCache[`${targetOrg}_${pageKey}_live`] = resetData;
-    runtimeCache[`${targetOrg}_${pageKey}_draft`] = resetData;
-  }
-
-  if (db) {
-    const writes: Promise<any>[] = [];
-    for (const targetOrg of cacheTargets) {
-      const { primaryPath, businessPath } = getDocPaths(pageKey, targetOrg);
-      writes.push(
-        setDoc(doc(db, primaryPath), resetData),
-        setDoc(doc(db, businessPath), resetData)
-      );
-    }
-    const { legacyPath } = getDocPaths(pageKey, DEFAULT_ORGANISATION_ID);
-    writes.push(setDoc(doc(db, legacyPath), resetData));
-
-    const results = await Promise.allSettled(writes);
-    const hasSuccess = results.some((r) => r.status === 'fulfilled');
-    if (!hasSuccess) {
-      const firstError = results.find((r) => r.status === 'rejected') as PromiseRejectedResult | undefined;
-      throw firstError?.reason || new Error('Failed to reset CMS content in Firestore.');
-    }
-  }
-
-  triggerRevalidation(pageKey, orgId).catch(() => {});
-
-  return resetData;
+  const res = await callCmsMutationApi(pageKey, orgId, {
+    action: 'reset_defaults',
+  });
+  return res.live;
 }
 
 /**
- * Real-time listener for live website updates with automatic unsubscription
+ * Real-time listener for live website updates (plus live draft overlay when previewDraft is enabled).
  */
 export function subscribeCmsContent<K extends CmsPageKey>(
   pageKey: K,
   onUpdate: (data: EgertonCmsDocMap[K]) => void,
-  options?: FetchCmsOptions
+  options?: FetchCmsOptions & { onDraftStatusChange?: (hasDraft: boolean, draftMeta?: { updatedAt?: string; updatedBy?: string }) => void }
 ): () => void {
-  const orgId = options?.orgId || DEFAULT_ORGANISATION_ID;
+  const orgId = resolveCmsOrgNamespace(pageKey, options?.orgId || DEFAULT_ORGANISATION_ID);
   const defaults = DEFAULT_CMS_CONTENT_MAP[pageKey];
+  const isPreview = Boolean(options?.previewDraft || options?.preview);
 
   if (!db) {
     onUpdate(defaults);
     return () => {};
   }
 
-  const { primaryPath, legacyPath } = getDocPaths(pageKey, orgId);
+  const { primaryPath, draftPath, legacyPath } = getDocPaths(pageKey, orgId);
+  let latestLiveRaw: WithDraft<EgertonCmsDocMap[K]> | null = null;
+  let latestDraftDoc: Record<string, any> | null = null;
+  let legacyUnsubscribe: (() => void) | null = null;
+  let draftUnsubscribe: (() => void) | null = null;
+
+  const emit = () => {
+    const baseRaw: Record<string, any> = latestLiveRaw ? { ...latestLiveRaw } : {};
+    const hasDraftFlag = Boolean(
+      (latestDraftDoc && latestDraftDoc._hasDraft && latestDraftDoc._draft && Object.keys(latestDraftDoc._draft).length > 0) ||
+        (baseRaw._hasDraft && baseRaw._draft)
+    );
+    options?.onDraftStatusChange?.(hasDraftFlag, {
+      updatedAt: latestDraftDoc?._draftUpdatedAt || baseRaw._draftUpdatedAt,
+      updatedBy: latestDraftDoc?._draftUpdatedBy || baseRaw._draftUpdatedBy,
+    });
+
+    let targetData: Record<string, any> = baseRaw;
+    if (isPreview) {
+      const inlineDraft = baseRaw._hasDraft && baseRaw._draft ? (baseRaw._draft as Record<string, any>) : null;
+      const draftOverlay = latestDraftDoc?._draft
+        ? mergeDraftPatches(inlineDraft, latestDraftDoc._draft)
+        : inlineDraft;
+      if (draftOverlay) {
+        targetData = deepMergeCmsRecords(baseRaw, draftOverlay);
+      }
+    }
+
+    const merged = stripDisallowedImageUrls(mergeWithDefaults(defaults, targetData as Partial<EgertonCmsDocMap[K]>));
+    const cacheKey = `${orgId}_${pageKey}_${isPreview ? 'draft' : 'live'}`;
+    runtimeCache[cacheKey] = merged;
+    onUpdate(merged);
+  };
 
   try {
-    const docRef = doc(db, primaryPath);
-    let legacyUnsubscribe: (() => void) | null = null;
-
-    const unsubscribe = onSnapshot(
-      docRef,
+    const primaryUnsubscribe = onSnapshot(
+      doc(db, primaryPath),
       (snap) => {
         if (snap.exists()) {
-          const rawData = snap.data() as WithDraft<EgertonCmsDocMap[K]>;
-          let targetData: Partial<EgertonCmsDocMap[K]> = rawData;
-          if (options?.previewDraft && rawData._hasDraft && rawData._draft) {
-            targetData = { ...rawData, ...rawData._draft };
-          }
-          const merged = stripDisallowedImageUrls(mergeWithDefaults(defaults, targetData));
-          const cacheKey = `${orgId}_${pageKey}_${options?.previewDraft ? 'draft' : 'live'}`;
-          runtimeCache[cacheKey] = merged;
-          onUpdate(merged);
-        } else {
-          // Fall back to legacy path ONLY if orgId is 'egerton'
-          if (orgId === 'egerton' && !legacyUnsubscribe) {
-            try {
-              legacyUnsubscribe = onSnapshot(
-                doc(db, legacyPath),
-                (legacySnap) => {
-                  if (legacySnap.exists()) {
-                    const rawData = legacySnap.data() as WithDraft<EgertonCmsDocMap[K]>;
-                    let targetData: Partial<EgertonCmsDocMap[K]> = rawData;
-                    if (options?.previewDraft && rawData._hasDraft && rawData._draft) {
-                      targetData = { ...rawData, ...rawData._draft };
-                    }
-                    const merged = stripDisallowedImageUrls(mergeWithDefaults(defaults, targetData));
-                    const cacheKey = `${orgId}_${pageKey}_${options?.previewDraft ? 'draft' : 'live'}`;
-                    runtimeCache[cacheKey] = merged;
-                    onUpdate(merged);
-                  } else {
-                    onUpdate(defaults);
-                  }
-                },
-                () => onUpdate(defaults)
-              );
-            } catch {
-              onUpdate(defaults);
-            }
-          } else {
+          latestLiveRaw = snap.data() as WithDraft<EgertonCmsDocMap[K]>;
+          emit();
+        } else if (orgId === 'egerton' && !legacyUnsubscribe) {
+          try {
+            legacyUnsubscribe = onSnapshot(
+              doc(db, legacyPath),
+              (legacySnap) => {
+                latestLiveRaw = legacySnap.exists()
+                  ? (legacySnap.data() as WithDraft<EgertonCmsDocMap[K]>)
+                  : null;
+                emit();
+              },
+              () => onUpdate(defaults)
+            );
+          } catch {
             onUpdate(defaults);
           }
+        } else {
+          latestLiveRaw = null;
+          emit();
         }
       },
       (err) => {
@@ -627,9 +483,27 @@ export function subscribeCmsContent<K extends CmsPageKey>(
       }
     );
 
+    if (options?.onDraftStatusChange || isPreview) {
+      try {
+        draftUnsubscribe = onSnapshot(
+          doc(db, draftPath),
+          (dSnap) => {
+            latestDraftDoc = dSnap.exists() ? dSnap.data() : null;
+            emit();
+          },
+          () => {
+            // Unprivileged/public visitors do not have draft read permissions
+          }
+        );
+      } catch {
+        // Ignore non-editor draft subscription
+      }
+    }
+
     return () => {
-      unsubscribe();
+      primaryUnsubscribe();
       if (legacyUnsubscribe) legacyUnsubscribe();
+      if (draftUnsubscribe) draftUnsubscribe();
     };
   } catch (err) {
     console.warn(`[Organisation CMS] Subscription init failed for "${pageKey}":`, err);
@@ -639,7 +513,7 @@ export function subscribeCmsContent<K extends CmsPageKey>(
 }
 
 /**
- * Upload an image asset to Firebase Storage under `organisations/{orgId}/website/{folder}/...`
+ * Upload an image asset securely via server Admin SDK `/api/cms/upload` endpoint with real progress updates.
  */
 export async function uploadCmsImage(
   file: File,
@@ -652,72 +526,84 @@ export async function uploadCmsImage(
     throw new Error(validation.error || 'Invalid file format.');
   }
 
-  if (!storage) {
-    throw new Error('Firebase Storage is not initialized.');
-  }
+  const resolvedOrg = orgId === 'platform' ? 'platform' : normalizeCmsOrgId(orgId);
+  const formData = new FormData();
+  formData.append('file', file);
+  formData.append('orgId', resolvedOrg);
+  formData.append('folder', folder || 'general');
 
-  const cleanName = file.name.replace(/[^a-zA-Z0-9.-]/g, '_');
-  const timestamp = Date.now();
-  const safeOrgId = (orgId || DEFAULT_ORGANISATION_ID).trim() || DEFAULT_ORGANISATION_ID;
-  const storagePath = `organisations/${safeOrgId}/website/${folder}/${timestamp}_${cleanName}`;
-  const storageRef = ref(storage, storagePath);
-
-  const uploadTask = uploadBytesResumable(storageRef, file, {
-    contentType: validation.contentType,
-    customMetadata: {
-      originalName: file.name,
-      uploadedAt: new Date().toISOString(),
-      section: folder,
-      organisationId: orgId,
-    },
-  });
+  const authHeaders = await getCmsAuthHeaders(resolvedOrg);
 
   return new Promise((resolve, reject) => {
-    uploadTask.on(
-      'state_changed',
-      (snapshot) => {
-        if (snapshot.totalBytes > 0) {
-          const percent = Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100);
-          if (onProgress) {
-            onProgress(percent);
-          }
-        }
-      },
-      (error) => {
-        console.error('[Organisation CMS Storage Upload Error]:', error);
-        reject(error);
-      },
-      async () => {
-        try {
-          const downloadUrl = await getDownloadURL(storageRef);
-          resolve({
-            downloadUrl,
-            storagePath,
-            fileName: file.name,
-          });
-        } catch (urlErr) {
-          reject(urlErr);
-        }
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/cms/upload');
+    if (authHeaders['Authorization']) {
+      xhr.setRequestHeader('Authorization', authHeaders['Authorization']);
+    }
+    if (authHeaders['x-business-id']) {
+      xhr.setRequestHeader('x-business-id', authHeaders['x-business-id']);
+    }
+
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && evt.total > 0 && onProgress) {
+        onProgress(Math.min(99, Math.round((evt.loaded / evt.total) * 100)));
       }
-    );
+    };
+
+    xhr.onload = () => {
+      try {
+        const parsed = JSON.parse(xhr.responseText || '{}');
+        if (xhr.status >= 200 && xhr.status < 300 && parsed.downloadUrl) {
+          onProgress?.(100);
+          resolve({
+            downloadUrl: parsed.downloadUrl,
+            storagePath: parsed.storagePath || '',
+            fileName: parsed.fileName || file.name,
+          });
+        } else {
+          reject(new Error(parsed.error || `Image upload failed (${xhr.status}).`));
+        }
+      } catch {
+        reject(new Error(`Image upload failed (${xhr.status}).`));
+      }
+    };
+
+    xhr.onerror = () => reject(new Error('Network error while uploading image.'));
+    xhr.onabort = () => reject(new Error('Image upload was cancelled.'));
+    xhr.send(formData);
   });
 }
 
 // ── REVISIONS & AUDIT LOG METHODS ─────────────────────────────────────────────
 
-/**
- * Fetch immutable historical revisions for a specific page
- */
 export async function fetchCmsRevisions(
   pageKey: CmsPageKey,
-  orgId: string = DEFAULT_ORGANISATION_ID,
-  limitCount: number = 10
+  rawOrgId: string = DEFAULT_ORGANISATION_ID,
+  limitCount: number = 15
 ): Promise<CmsRevision[]> {
+  const orgId = resolveCmsOrgNamespace(pageKey, rawOrgId);
+  try {
+    const headers = await getCmsAuthHeaders(orgId);
+    if (headers['Authorization']) {
+      const res = await fetch(`/api/cms/${encodeURIComponent(orgId)}/${encodeURIComponent(pageKey)}`, {
+        headers,
+      });
+      if (res.ok) {
+        const json = await res.json();
+        if (Array.isArray(json.revisions)) return json.revisions.slice(0, limitCount);
+      }
+    }
+  } catch {
+    // Fall back to direct Firestore read if authorized
+  }
   if (!db) return [];
   try {
-    const revsColl = collection(db, `organisations/${orgId}/website_revisions`);
+    const colPath =
+      orgId === 'platform'
+        ? 'platformCms_revisions'
+        : `organisations/${orgId}/website_revisions`;
     const q = query(
-      revsColl,
+      collection(db, colPath),
       where('pageKey', '==', pageKey),
       orderBy('publishedAt', 'desc'),
       limit(limitCount)
@@ -730,68 +616,29 @@ export async function fetchCmsRevisions(
   }
 }
 
-/**
- * Rollback to a prior content revision
- */
 export async function restoreCmsRevision(
   revisionId: string,
   pageKey: CmsPageKey,
-  userEmail?: string,
+  _userEmail?: string,
   orgId: string = DEFAULT_ORGANISATION_ID
 ): Promise<any> {
-  if (!db) throw new Error('Database connection is not available.');
-  const revRef = doc(db, `organisations/${orgId}/website_revisions/${revisionId}`);
-  const snap = await getDoc(revRef);
-
-  if (!snap.exists()) {
-    throw new Error(`Revision "${revisionId}" was not found.`);
-  }
-
-  const revision = snap.data() as CmsRevision;
-  const auditNote = userEmail
-    ? `${userEmail} (Restored from revision ${revisionId.slice(-6)})`
-    : `Restored from revision ${revisionId.slice(-6)}`;
-
-  const saved = await saveCmsContent(
-    pageKey,
-    stripDisallowedImageUrls(revision.data),
-    auditNote,
-    orgId
-  );
-
-  // Record restoration audit log
-  const auditId = `audit_restore_${pageKey}_${Date.now()}`;
-  const auditPayload: CmsAuditLog = {
-    id: auditId,
-    orgId,
+  const res = await callCmsMutationApi(pageKey, orgId, {
     action: 'restore_revision',
-    pageKey,
-    performedBy: userEmail || 'Super Admin',
-    timestamp: new Date().toISOString(),
-    details: {
-      restoredRevisionId: revisionId,
-      originalRevisionDate: revision.publishedAt,
-    },
-  };
-  try {
-    await setDoc(doc(db, `organisations/${orgId}/audit_logs/${auditId}`), auditPayload);
-  } catch {
-    // Non-fatal
-  }
-
-  return saved;
+    revisionId,
+  });
+  return res.live;
 }
 
-/**
- * Fetch recent audit logs for an organization
- */
 export async function fetchCmsAuditLogs(
-  orgId: string = DEFAULT_ORGANISATION_ID,
-  limitCount: number = 20
+  rawOrgId: string = DEFAULT_ORGANISATION_ID,
+  limitCount: number = 25
 ): Promise<CmsAuditLog[]> {
+  const orgId = resolveCmsOrgNamespace('home', rawOrgId);
   if (!db) return [];
   try {
-    const logsColl = collection(db, `organisations/${orgId}/audit_logs`);
+    const colPath =
+      orgId === 'platform' ? 'platformCms_audit_logs' : `organisations/${orgId}/audit_logs`;
+    const logsColl = collection(db, colPath);
     const q = query(logsColl, orderBy('timestamp', 'desc'), limit(limitCount));
     const snap = await getDocs(q);
     return snap.docs.map((d) => d.data() as CmsAuditLog);
@@ -944,29 +791,6 @@ export async function deleteGalleryItem(
   const filtered = galleryContent.items.filter((i) => i.id !== itemId);
   await saveCmsContent('gallery', { items: filtered }, userEmail, orgId);
 
-  // Record audit log for deletion
-  if (db) {
-    const auditId = `audit_del_gallery_${Date.now()}`;
-    const auditPayload: CmsAuditLog = {
-      id: auditId,
-      orgId,
-      action: 'delete_media',
-      pageKey: 'gallery',
-      performedBy: userEmail || 'Super Admin',
-      timestamp: new Date().toISOString(),
-      details: {
-        itemId,
-        title: targetItem.title,
-        imageUrl: targetItem.imageUrl,
-      },
-    };
-    try {
-      await setDoc(doc(db, `organisations/${orgId}/audit_logs/${auditId}`), auditPayload);
-    } catch {
-      // Non-fatal
-    }
-  }
-
   return { deleted: true };
 }
 
@@ -981,23 +805,33 @@ export async function triggerRevalidation(
 ): Promise<void> {
   const pathMap: Record<CmsPageKey, string[]> = {
     home: ['/', '/egerton'],
-    about: ['/about', '/egerton/about'],
-    rides: ['/rides', '/egerton/rides'],
-    events: ['/activities-events', '/egerton/events'],
-    gallery: ['/gallery', '/egerton/gallery'],
-    blog: ['/blog', '/egerton/blog'],
-    navigation: ['/', '/egerton', '/about', '/egerton/about', '/rides', '/egerton/rides', '/activities-events', '/egerton/events', '/gallery', '/egerton/gallery', '/blog', '/egerton/blog'],
-    footer: ['/', '/egerton', '/about', '/egerton/about', '/rides', '/egerton/rides', '/activities-events', '/egerton/events', '/gallery', '/egerton/gallery', '/blog', '/egerton/blog'],
-    settings: ['/', '/egerton', '/about', '/egerton/about', '/rides', '/egerton/rides', '/activities-events', '/egerton/events', '/gallery', '/egerton/gallery', '/blog', '/egerton/blog'],
+    about: ['/egerton/about', '/about'],
+    rides: ['/egerton/rides'],
+    events: ['/egerton/events'],
+    gallery: ['/egerton/gallery'],
+    blog: ['/egerton/blog'],
+    navigation: ['/egerton', '/egerton/about', '/egerton/rides', '/egerton/events', '/egerton/gallery', '/egerton/blog'],
+    footer: ['/egerton', '/egerton/about', '/egerton/rides', '/egerton/events', '/egerton/gallery', '/egerton/blog'],
+    settings: ['/egerton', '/egerton/about', '/egerton/rides', '/egerton/events', '/egerton/gallery', '/egerton/blog'],
+    notFound: ['/egerton'],
+    platform_nav: ['/about', '/features', '/pricing', '/contact', '/blog', '/bike-rental-management-software', '/bike-fleet-management', '/bike-rental-booking-software'],
+    platform_footer: ['/about', '/features', '/pricing', '/contact', '/blog', '/bike-rental-management-software', '/bike-fleet-management', '/bike-rental-booking-software'],
+    platform_about: ['/about'],
+    platform_features: ['/features'],
+    platform_pricing: ['/pricing'],
+    platform_contact: ['/contact'],
+    platform_blog: ['/blog'],
+    platform_landing: ['/bike-rental-management-software', '/bike-fleet-management', '/bike-rental-booking-software'],
   };
 
   const paths = Array.isArray(target) ? target : (pathMap[target] || ['/']);
   try {
     if (typeof window !== 'undefined') {
+      const headers = await getCmsAuthHeaders(orgId);
       await fetch('/api/revalidate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ paths }),
+        headers,
+        body: JSON.stringify({ paths, orgId }),
       });
     }
   } catch (err) {

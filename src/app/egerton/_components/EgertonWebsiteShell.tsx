@@ -11,6 +11,7 @@ import { getWebsiteActivationClient } from '@/lib/cms/websiteService';
 import { PublicWebsiteSettings } from '@/lib/cms/types';
 import { useAuth } from '@/context/AuthContext';
 import { useEgertonPageCms, useEgertonCmsGlobal } from '@/context/EgertonCmsContext';
+import { VisualEditableButton } from '@/components/cms/VisualEditable';
 
 export default function EgertonWebsiteShell({
   children,
@@ -23,6 +24,7 @@ export default function EgertonWebsiteShell({
   const { isPlatformAdmin, isAdmin } = useAuth();
   const { isSuperAdmin, isOrgOwner } = useEgertonCmsGlobal();
   const { content: cmsSettings } = useEgertonPageCms('settings');
+  const { content: navContent } = useEgertonPageCms('navigation');
   const [settings, setSettings] = useState<PublicWebsiteSettings>(
     initialSettings || { isActive: false }
   );
@@ -97,27 +99,39 @@ export default function EgertonWebsiteShell({
       <CruiserFooter />
 
       {/* Sticky Mobile Bottom CTA Bar */}
-      <nav
-        aria-label="Mobile quick navigation"
-        className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-[#0F3628]/95 backdrop-blur-md border-t border-white/15 px-3 py-2.5 shadow-2xl"
-      >
-        <div className="max-w-md mx-auto grid grid-cols-2 gap-2.5">
-          <Link
-            href="/portal/egerton"
-            className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-full bg-[#F47A20] hover:bg-[#d96716] text-white text-xs font-bold tracking-wide shadow-sm transition-colors"
-          >
-            <Bike className="w-3.5 h-3.5 shrink-0" />
-            <span>Explore Bikes</span>
-          </Link>
-          <Link
-            href="/egerton/rides"
-            className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-full bg-[#174D3A] hover:bg-[#1f624b] border border-white/15 text-white text-xs font-semibold tracking-wide transition-colors"
-          >
-            <Compass className="w-3.5 h-3.5 text-[#F47A20] shrink-0" />
-            <span>Rides &amp; Trails</span>
-          </Link>
-        </div>
-      </nav>
+      {navContent.mobileBarVisible !== false && (
+        <nav
+          aria-label="Mobile quick navigation"
+          className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-[#0F3628]/95 backdrop-blur-md border-t border-white/15 px-3 py-2.5 shadow-2xl"
+        >
+          <div className="max-w-md mx-auto grid grid-cols-2 gap-2.5">
+            <VisualEditableButton
+              pageKey="navigation"
+              textPath="mobileBarPrimaryText"
+              urlPath="mobileBarPrimaryLink"
+              label="Mobile Bar Primary Button"
+              buttonText={navContent.mobileBarPrimaryText || 'Explore Bikes'}
+              buttonUrl={navContent.mobileBarPrimaryLink || '/portal/egerton'}
+              className="w-full flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-full bg-[#F47A20] hover:bg-[#d96716] text-white text-xs font-bold tracking-wide shadow-sm transition-colors"
+            >
+              <Bike className="w-3.5 h-3.5 shrink-0" />
+              <span>{navContent.mobileBarPrimaryText || 'Explore Bikes'}</span>
+            </VisualEditableButton>
+            <VisualEditableButton
+              pageKey="navigation"
+              textPath="mobileBarSecondaryText"
+              urlPath="mobileBarSecondaryLink"
+              label="Mobile Bar Secondary Button"
+              buttonText={navContent.mobileBarSecondaryText || 'Rides & Trails'}
+              buttonUrl={navContent.mobileBarSecondaryLink || '/egerton/rides'}
+              className="w-full flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-full bg-[#174D3A] hover:bg-[#1f624b] border border-white/15 text-white text-xs font-semibold tracking-wide transition-colors"
+            >
+              <Compass className="w-3.5 h-3.5 text-[#F47A20] shrink-0" />
+              <span>{navContent.mobileBarSecondaryText || 'Rides & Trails'}</span>
+            </VisualEditableButton>
+          </div>
+        </nav>
+      )}
     </div>
   );
 }

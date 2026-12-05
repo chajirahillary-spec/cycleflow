@@ -1,9 +1,25 @@
+'use client';
+
 import Link from 'next/link';
-import { Bike, Mail, MapPin, ShieldCheck, Heart } from 'lucide-react';
+import { Bike, Mail, MapPin, ShieldCheck } from 'lucide-react';
 import { SITE_URL } from '@/lib/seo';
+import { usePlatformBranding } from '@/context/PlatformBrandingContext';
+import { useEgertonPageCms } from '@/context/EgertonCmsContext';
+import {
+  VisualEditableText,
+  VisualEditableImage,
+  VisualEditableCollectionTrigger,
+} from '@/components/cms/VisualEditable';
+import { sanitizeCmsHref } from '@/lib/cms/cmsUtils';
 
 export default function PublicFooter() {
   const currentYear = new Date().getFullYear();
+  const { logoUrl: platformLogoUrl, platformName } = usePlatformBranding();
+  const { content } = useEgertonPageCms('platform_footer');
+
+  const resolvedLogo = content.logoUrl || platformLogoUrl || '';
+  const brandName = content.brandName || platformName || 'Cycleflow';
+  const columns = content.columns || [];
 
   return (
     <footer className="bg-stone-900 text-stone-300 border-t border-stone-800">
@@ -11,154 +27,127 @@ export default function PublicFooter() {
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-8 lg:gap-12">
           {/* Brand & Mission */}
           <div className="lg:col-span-2 space-y-4">
-            <Link href="/" className="flex items-center gap-2.5">
-              <div className="w-10 h-10 rounded-xl bg-emerald-700 flex items-center justify-center text-white shadow-xs">
-                <Bike className="w-5 h-5 text-emerald-200" />
-              </div>
-              <span className="font-bold text-xl text-white tracking-tight">Cycleflow</span>
+            <Link href="/" className="flex items-center gap-2.5 w-fit">
+              <VisualEditableImage
+                pageKey="platform_footer"
+                path="logoUrl"
+                label="Platform Footer Logo"
+                src={resolvedLogo}
+                alt={brandName}
+                folder="branding"
+                className="w-10 h-10 rounded-xl bg-emerald-700 object-contain p-1"
+              >
+                <div className="w-10 h-10 rounded-xl bg-emerald-700 flex items-center justify-center text-white shadow-xs overflow-hidden p-1">
+                  {resolvedLogo ? (
+                    <img src={resolvedLogo} alt={brandName} className="w-full h-full object-contain" />
+                  ) : (
+                    <Bike className="w-5 h-5 text-emerald-200" />
+                  )}
+                </div>
+              </VisualEditableImage>
+              <VisualEditableText
+                pageKey="platform_footer"
+                path="brandName"
+                label="Footer Brand Name"
+                value={brandName}
+                className="font-bold text-xl text-white tracking-tight"
+                as="span"
+              />
             </Link>
-            <p className="text-sm text-stone-400 max-w-sm leading-relaxed">
-              Cycleflow is modern bike rental management software engineered for fleet operators, rental shops, and community mobility hubs. Streamline bookings, maintain bikes, and run your counter point of sale from one unified platform.
-            </p>
+            <VisualEditableText
+              pageKey="platform_footer"
+              path="description"
+              label="Platform Footer Description"
+              value={
+                content.description ||
+                'Cycleflow is modern bike rental management software engineered for fleet operators, rental shops, and community mobility hubs.'
+              }
+              isMultiline
+              className="text-sm text-stone-400 max-w-sm leading-relaxed block"
+              as="p"
+            />
             <div className="space-y-1.5 text-xs text-stone-400 pt-2">
               <div className="flex items-center gap-2">
                 <Mail className="w-4 h-4 text-emerald-400 shrink-0" />
-                <a href="mailto:support@cycleflow.site" className="hover:text-emerald-300 transition-colors">
-                  support@cycleflow.site
-                </a>
+                <VisualEditableText
+                  pageKey="platform_footer"
+                  path="contactEmail"
+                  label="Support Email"
+                  value={content.contactEmail || 'support@cycleflow.site'}
+                  className="hover:text-emerald-300 transition-colors"
+                  as="span"
+                />
               </div>
               <div className="flex items-center gap-2">
                 <MapPin className="w-4 h-4 text-emerald-400 shrink-0" />
-                <span>Global Cloud Infrastructure • East Africa Operations</span>
+                <VisualEditableText
+                  pageKey="platform_footer"
+                  path="locationText"
+                  label="Operations Location"
+                  value={content.locationText || 'Global Cloud Infrastructure • East Africa Operations'}
+                  as="span"
+                />
               </div>
             </div>
+            <VisualEditableCollectionTrigger
+              pageKey="platform_footer"
+              path="columns"
+              label="Platform Footer Columns"
+              kind="footerColumns"
+              items={columns}
+              buttonText="Edit Footer Columns"
+            />
           </div>
 
-          {/* Solutions */}
-          <div className="space-y-3">
-            <p className="text-xs font-bold text-stone-100 uppercase tracking-wider font-mono">
-              Solutions
-            </p>
-            <ul className="space-y-2 text-sm">
-              <li>
-                <Link
-                  href="/bike-rental-management-software"
-                  className="hover:text-emerald-400 transition-colors"
-                >
-                  Bike Rental Management
-                </Link>
-              </li>
-              <li>
-                <Link
-                  href="/bike-fleet-management"
-                  className="hover:text-emerald-400 transition-colors"
-                >
-                  Bike Fleet Management
-                </Link>
-              </li>
-              <li>
-                <Link
-                  href="/bike-rental-booking-software"
-                  className="hover:text-emerald-400 transition-colors"
-                >
-                  Online Booking Software
-                </Link>
-              </li>
-              <li>
-                <Link href="/features" className="hover:text-emerald-400 transition-colors">
-                  Full Feature Index
-                </Link>
-              </li>
-              <li>
-                <Link href="/pricing" className="hover:text-emerald-400 transition-colors">
-                  Pricing & Plans
-                </Link>
-              </li>
-            </ul>
-          </div>
-
-          {/* Guides & Editorial */}
-          <div className="space-y-3">
-            <p className="text-xs font-bold text-stone-100 uppercase tracking-wider font-mono">
-              Rental Guides
-            </p>
-            <ul className="space-y-2 text-sm">
-              <li>
-                <Link href="/blog" className="hover:text-emerald-400 transition-colors">
-                  All Guides & Articles
-                </Link>
-              </li>
-              <li>
-                <Link
-                  href="/blog/how-to-manage-a-bike-rental-business"
-                  className="hover:text-emerald-400 transition-colors"
-                >
-                  Managing a Rental Business
-                </Link>
-              </li>
-              <li>
-                <Link
-                  href="/blog/how-to-prevent-double-bookings-in-bike-rentals"
-                  className="hover:text-emerald-400 transition-colors"
-                >
-                  Preventing Double Bookings
-                </Link>
-              </li>
-              <li>
-                <Link
-                  href="/blog/bike-rental-pricing-strategies"
-                  className="hover:text-emerald-400 transition-colors"
-                >
-                  Rental Pricing Strategies
-                </Link>
-              </li>
-            </ul>
-          </div>
-
-          {/* Company & Access */}
-          <div className="space-y-3">
-            <p className="text-xs font-bold text-stone-100 uppercase tracking-wider font-mono">
-              Company
-            </p>
-            <ul className="space-y-2 text-sm">
-              <li>
-                <Link href="/about" className="hover:text-emerald-400 transition-colors">
-                  About Cycleflow
-                </Link>
-              </li>
-              <li>
-                <Link href="/contact" className="hover:text-emerald-400 transition-colors">
-                  Contact Us
-                </Link>
-              </li>
-              <li>
-                <Link href="/login" className="hover:text-emerald-400 transition-colors">
-                  Operator Login
-                </Link>
-              </li>
-              <li>
-                <Link href="/signup" className="hover:text-emerald-400 transition-colors">
-                  Create Account
-                </Link>
-              </li>
-            </ul>
-          </div>
+          {columns.map((col, idx) => (
+            <div key={idx} className="space-y-3">
+              <VisualEditableText
+                pageKey="platform_footer"
+                path={`columns.${idx}.title`}
+                label={`Footer Column ${idx + 1} Title`}
+                value={col.title}
+                className="text-xs font-bold text-stone-100 uppercase tracking-wider font-mono block"
+                as="p"
+              />
+              <ul className="space-y-2 text-sm">
+                {col.links.map((lnk, lIdx) => (
+                  <li key={lIdx}>
+                    <Link
+                      href={sanitizeCmsHref(lnk.href, '/')}
+                      className="hover:text-emerald-400 transition-colors"
+                    >
+                      {lnk.label}
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
         </div>
 
         {/* Bottom Bar */}
         <div className="mt-12 pt-8 border-t border-stone-800 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-stone-400">
-          <p>
-            © {currentYear}{' '}
-            <Link href={SITE_URL} className="text-stone-300 hover:text-emerald-400 font-medium">
-              Cycleflow
-            </Link>
-            . All rights reserved.
-          </p>
+          <VisualEditableText
+            pageKey="platform_footer"
+            path="copyrightText"
+            label="Copyright Text"
+            value={content.copyrightText || `© ${currentYear} Cycleflow. All rights reserved.`}
+            as="p"
+          />
           <div className="flex items-center gap-6">
             <span className="flex items-center gap-1.5 text-stone-400">
-              <ShieldCheck className="w-4 h-4 text-emerald-500" /> Production Verified
+              <ShieldCheck className="w-4 h-4 text-emerald-500" />
+              <VisualEditableText
+                pageKey="platform_footer"
+                path="bottomNote"
+                label="Bottom Badge Note"
+                value={content.bottomNote || 'Production Verified'}
+                as="span"
+              />
             </span>
-            <span className="font-mono text-stone-400">https://cycleflow.site</span>
+            <Link href={SITE_URL} className="font-mono text-stone-400 hover:text-emerald-400">
+              {SITE_URL}
+            </Link>
           </div>
         </div>
       </div>

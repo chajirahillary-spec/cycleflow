@@ -3,6 +3,8 @@ import { adminDb } from '@/lib/firebase/admin';
 import { generatePhoneLookupKeys, normalizeKenyanPhone, matchCustomerQuery } from '@/lib/phoneUtils';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
+import { parseCustomerQuery, nameMatchesAllWords, maskNationalId } from '@/lib/customers/searchPure';
+import { canAccessNationalId, hasEffectivePermission } from '@/lib/customers/directory';
 
 // Cache resolved businessId for 10 minutes to avoid 1-2 extra Firestore reads on every autocomplete keystroke
 const resolvedBusinessIdCache = new Map<string, { id: string; expiresAt: number }>();
@@ -53,7 +55,12 @@ export async function GET(req: NextRequest) {
 
     // Determine authorization level (Staff gets full details; public gets minimal safe lookup)
     const staffAuth = await verifyApiAuth(req, { requiredBusinessId: businessId }).catch(() => null);
-    const isStaff = Boolean(staffAuth && !staffAuth.errorResponse);
+    const isStaff = Boolean(staffAuth && !staffAuth.errorResponse && staffAuth.authContext);
+    const staffCtx = isStaff ? staffAuth!.authContext! : null;
+    const allowIdSearch = Boolean(
+      staffCtx && (canAccessNationalId(staffCtx) || hasEffectivePermission(staffCtx, 'VIEW_CUSTOMER_RELIABILITY'))
+    );
+    const parsedLookup = isStaff ? parseCustomerQuery(searchInput, { allowIdSearch }) : null;
 
     const candidatesMap = new Map<string, any>();
 
@@ -84,6 +91,7 @@ export async function GET(req: NextRequest) {
           name: name || 'Rider',
           phone: isStaff ? phone : (phone.length >= 8 ? `${phone.slice(0, 3)}••••${phone.slice(-3)}` : phone),
           registrationNumber: regNo,
+          nationalId: allowIdSearch ? (data.nationalId || data.idNumber || undefined) : (isStaff && (data.nationalId || data.idNumber) ? maskNationalId(data.nationalId || data.idNumber) : undefined),
           email: isStaff ? (data.email || data.customerEmail || '') : undefined,
           totalRentals: data.totalRentals || 0,
           totalSpent: isStaff ? (data.totalSpent || 0) : undefined,
@@ -160,39 +168,87 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    // 3. Name-based prefix search (only if authorized staff to prevent public PII enumeration)
-    if (isStaff) {
-      const nameQueryStr = (nameInput || searchInput).trim();
-      if (nameQueryStr.length >= 3) {
+    // 3. Indexed token & name-prefix search (only if authorized staff to prevent public PII enumeration)
+    const serverMatchedIds = new Set<string>();
+    if (isStaff && parsedLookup) {
+      for (const token of parsedLookup.tokens.slice(0, 6)) {
         queryTasks.push(
           adminDb
             .collection('customers')
             .where('businessId', '==', businessId)
-            .where('name', '>=', nameQueryStr)
-            .where('name', '<=', nameQueryStr + '\uf8ff')
-            .limit(10)
+            .where('searchTokens', 'array-contains', token)
+            .limit(20)
             .get()
             .then((snap) => {
-              snap.docs.forEach((doc) => addOrMergeCandidate(doc.data(), doc.id));
+              snap.docs.forEach((doc) => {
+                const data = doc.data();
+                if (data.status === 'ARCHIVED') return;
+                if (parsedLookup.kind === 'name' && parsedLookup.nameWords.length > 1 && !nameMatchesAllWords(data.name, parsedLookup.nameWords)) {
+                  return;
+                }
+                serverMatchedIds.add(doc.id);
+                addOrMergeCandidate(data, doc.id);
+              });
             })
+            .catch(() => undefined)
+        );
+      }
+
+      const nameQueryStr = (nameInput || searchInput).trim();
+      if (nameQueryStr.length >= 2) {
+        const titleCase = nameQueryStr.replace(/\b\w/g, (c) => c.toUpperCase());
+        const prefixVariants = Array.from(new Set([nameQueryStr, titleCase]));
+        for (const variant of prefixVariants) {
+          queryTasks.push(
+            adminDb
+              .collection('customers')
+              .where('businessId', '==', businessId)
+              .where('name', '>=', variant)
+              .where('name', '<=', variant + '\uf8ff')
+              .limit(10)
+              .get()
+              .then((snap) => {
+                snap.docs.forEach((doc) => {
+                  if (doc.data()?.status !== 'ARCHIVED') addOrMergeCandidate(doc.data(), doc.id);
+                });
+              })
+              .catch(() => undefined)
+          );
+        }
+      }
+
+      if (allowIdSearch && regQueryStr.length >= 4) {
+        queryTasks.push(
+          adminDb
+            .collection('customers')
+            .where('businessId', '==', businessId)
+            .where('nationalId', '==', (nameInput || searchInput).trim())
+            .limit(5)
+            .get()
+            .then((snap) => {
+              snap.docs.forEach((doc) => {
+                if (doc.data()?.status !== 'ARCHIVED') addOrMergeCandidate(doc.data(), doc.id);
+              });
+            })
+            .catch(() => undefined)
         );
       }
     }
 
     await Promise.all(queryTasks);
 
-    // 4. Safe bounded fallback in-memory matching for staff ONLY when searching by partial name/reg (not exact phone)
+    // 4. Safe bounded fallback in-memory matching for staff ONLY when unindexed legacy records need matching
     if (isStaff && candidatesMap.size === 0 && !phoneInput) {
       const recentCustSnap = await adminDb
         .collection('customers')
         .where('businessId', '==', businessId)
-        .limit(50)
+        .limit(100)
         .get();
 
       for (const doc of recentCustSnap.docs) {
         if (candidatesMap.size >= 15) break;
         const d = doc.data();
-        if (matchCustomerQuery(d, searchInput)) {
+        if (d.status !== 'ARCHIVED' && matchCustomerQuery(d, searchInput)) {
           addOrMergeCandidate(d, doc.id);
         }
       }

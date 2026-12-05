@@ -160,14 +160,14 @@ export default function SignUpPage() {
       }
 
       const data = await res.json();
-      setActiveBusinessId(data.businessId);
+      setActiveBusinessId(data.businessId, { force: true });
       switchBusiness(data.businessId);
 
-      // Redirect directly to the new fleet inventory registration
-      router.push('/fleet/register');
+      // Organization starts in PENDING_APPROVAL until verified by Platform Super-Admin
+      router.push('/settings?onboarding=pending');
     } catch (err: any) {
       console.error('Registration failed:', err);
-      if (err.code === 'auth/email-already-exists') {
+      if (err.code === 'auth/email-already-in-use' || err.code === 'auth/email-already-exists') {
         setError('An account with this email already exists. Please sign in instead.');
       } else {
         setError(err.message || 'Registration failed. Please try again.');

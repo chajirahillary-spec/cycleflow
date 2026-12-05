@@ -1,7 +1,6 @@
-import { doc, getDoc, setDoc } from 'firebase/firestore';
-import { db } from '@/lib/firebase/client';
+import { doc, getDoc } from 'firebase/firestore';
+import { auth, db } from '@/lib/firebase/client';
 import { PublicWebsiteSettings } from './types';
-import { resolveEditorBusinessId } from './egertonCmsService';
 
 const SETTINGS_COLLECTION = 'websiteSettings';
 const EGERTON_DOC = 'egertonWebsite';
@@ -42,8 +41,6 @@ export async function setWebsiteActivationState(
   isActive: boolean,
   user?: { name?: string | null; email?: string | null } | string
 ): Promise<PublicWebsiteSettings> {
-  const current = await getWebsiteActivationClient();
-  const now = new Date().toISOString();
   let userName = 'Platform Admin';
   if (typeof user === 'string') {
     userName = user;
@@ -51,26 +48,24 @@ export async function setWebsiteActivationState(
     userName = user.name || user.email || 'Platform Admin';
   }
 
-  const updated: PublicWebsiteSettings = {
-    ...current,
-    isActive,
-    updatedAt: now,
-  };
-
-  if (isActive) {
-    updated.activatedAt = now;
-    updated.activatedBy = userName;
-  } else {
-    updated.deactivatedAt = now;
-    updated.deactivatedBy = userName;
+  const token = await auth.currentUser?.getIdToken();
+  if (!token) {
+    throw new Error('Authentication session required to update website activation.');
   }
 
-  if (db) {
-    const docRef = doc(db, SETTINGS_COLLECTION, EGERTON_DOC);
-    await setDoc(docRef, { ...updated, editorBusinessId: resolveEditorBusinessId() }, { merge: true });
+  const res = await fetch('/api/cms/website-settings', {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ isActive, actorName: userName }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to update website activation.');
   }
-
-  return updated;
+  return (data.settings || { ...DEFAULT_WEBSITE_SETTINGS, isActive }) as PublicWebsiteSettings;
 }
 
 /**
@@ -79,18 +74,22 @@ export async function setWebsiteActivationState(
 export async function updateWebsiteConfiguration(
   settings: Partial<PublicWebsiteSettings>
 ): Promise<PublicWebsiteSettings> {
-  const current = await getWebsiteActivationClient();
-  const now = new Date().toISOString();
-  const merged: PublicWebsiteSettings = {
-    ...current,
-    ...settings,
-    updatedAt: now,
-  };
-
-  if (db) {
-    const docRef = doc(db, SETTINGS_COLLECTION, EGERTON_DOC);
-    await setDoc(docRef, { ...merged, editorBusinessId: resolveEditorBusinessId() }, { merge: true });
+  const token = await auth.currentUser?.getIdToken();
+  if (!token) {
+    throw new Error('Authentication session required to update website settings.');
   }
 
-  return merged;
+  const res = await fetch('/api/cms/website-settings', {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(settings),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to update website settings.');
+  }
+  return (data.settings || DEFAULT_WEBSITE_SETTINGS) as PublicWebsiteSettings;
 }

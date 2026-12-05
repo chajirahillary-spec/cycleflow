@@ -138,8 +138,10 @@ export async function GET(req: NextRequest, ctx: RouteContext) {
       specifications: d.specifications || {},
       availability,
       scheduledDates: Array.isArray(d.scheduledDates) ? d.scheduledDates : [],
-      ratingAverage: d.ratingAverage || 5.0,
+      ratingAverage: (Number(d.reviewCount) || 0) > 0 && d.ratingAverage ? d.ratingAverage : null,
       reviewCount: d.reviewCount || 0,
+      favoriteCount: Number(d.favoriteCount) || 0,
+      performanceClass: d.performanceClass || 'standard',
     };
 
     return NextResponse.json({

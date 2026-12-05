@@ -120,14 +120,14 @@ function formatIsoDate(iso: string) {
 }
 
 function LoyaltyManagementContent() {
-  const { currentBusiness } = useTenant();
+  const { currentBusiness, hasPerm } = useTenant();
   const { user, isPlatformAdmin } = useAuth();
   const { showSuccess, showError, showInfo } = useToast();
   const businessId = currentBusiness?.id;
   const searchParams = useSearchParams();
 
   // Tabs
-  const [activeTab, setActiveTab] = useState<'CUSTOMERS' | 'LEDGER' | 'RULES' | 'REWARDS' | 'FINANCIALS'>('CUSTOMERS');
+  const [activeTab, setActiveTab] = useState<'CUSTOMERS' | 'LEDGER' | 'RULES' | 'REWARDS' | 'FINANCIALS' | 'AUDIT'>('CUSTOMERS');
 
   // Customer List (with 0ms SWR initial hydration)
   const [customers, setCustomers] = useState<Customer[]>(() =>
@@ -139,6 +139,7 @@ function LoyaltyManagementContent() {
   );
   const [customerSearch, setCustomerSearch] = useState('');
   const [debouncedCustomerSearch, setDebouncedCustomerSearch] = useState('');
+  const [serverMatchedCustomers, setServerMatchedCustomers] = useState<Customer[]>([]);
   const [tierFilter, setTierFilter] = useState('ALL');
   const [customerPage, setCustomerPage] = useState(1);
   const CUSTOMER_PAGE_SIZE = 10;
@@ -182,8 +183,19 @@ function LoyaltyManagementContent() {
   const [rules, setRules] = useState<LoyaltyRuleItem[]>(() => initialConfig?.rules || []);
   const [rewards, setRewards] = useState<LoyaltyRewardItem[]>(() => initialConfig?.rewards || []);
   const [penalties, setPenalties] = useState<LoyaltyPenaltyItem[]>(() => initialConfig?.penalties || []);
+  const [conversionRateKesPerPoint, setConversionRateKesPerPoint] = useState<string>(() =>
+    String(initialConfig?.conversion?.kesPerPoint ?? 0.5)
+  );
+  const [minPointsToRedeem, setMinPointsToRedeem] = useState<string>(() =>
+    String(initialConfig?.conversion?.minPointsToRedeem ?? 2)
+  );
   const [loadingConfig, setLoadingConfig] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
+
+  // Redemption Overcharge Audit
+  const [redemptionAudit, setRedemptionAudit] = useState<any | null>(null);
+  const [loadingAudit, setLoadingAudit] = useState(false);
+  const [compensatingTxId, setCompensatingTxId] = useState<string | null>(null);
 
   // Manual Adjust Modal
   const [adjustModalOpen, setAdjustModalOpen] = useState(false);
@@ -255,7 +267,10 @@ function LoyaltyManagementContent() {
       (snap) => {
         const list: Customer[] = [];
         snap.forEach((doc) => {
-          list.push({ id: doc.id, ...doc.data() } as Customer);
+          const d = doc.data();
+          if (d?.status !== 'ARCHIVED') {
+            list.push({ id: doc.id, ...d } as Customer);
+          }
         });
         setCustomers(list);
         setLoadingCustomers(false);
@@ -283,6 +298,14 @@ function LoyaltyManagementContent() {
         setRules(data.rules || []);
         setRewards(data.rewards || []);
         setPenalties(data.penalties || []);
+        if (data.conversion) {
+          if (data.conversion.kesPerPoint !== undefined) {
+            setConversionRateKesPerPoint(String(data.conversion.kesPerPoint));
+          }
+          if (data.conversion.minPointsToRedeem !== undefined) {
+            setMinPointsToRedeem(String(data.conversion.minPointsToRedeem));
+          }
+        }
         if (data.rewards?.length > 0 && !adjustRewardId) {
           setAdjustRewardId(data.rewards[0].id);
         }
@@ -408,14 +431,69 @@ function LoyaltyManagementContent() {
     }
   }, [businessId, financialsDays, showError]);
 
+  const fetchRedemptionAudit = useCallback(async () => {
+    if (!businessId) return;
+    setLoadingAudit(true);
+    try {
+      const token = await getFastIdToken(auth.currentUser);
+      const res = await fetch('/api/loyalty/redemption-audit', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'x-business-id': businessId,
+        },
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Failed to run redemption audit');
+      setRedemptionAudit(json);
+    } catch (err: any) {
+      showError(err.message || 'Could not load redemption audit');
+    } finally {
+      setLoadingAudit(false);
+    }
+  }, [businessId, showError]);
+
+  const handleCompensateOvercharge = async (transactionId: string) => {
+    if (!businessId) return;
+    setCompensatingTxId(transactionId);
+    try {
+      const token = await getFastIdToken(auth.currentUser);
+      const res = await fetch('/api/loyalty/redemption-audit', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'x-business-id': businessId,
+        },
+        body: JSON.stringify({ transactionId, confirmCompensation: true }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Compensation failed');
+      showSuccess(
+        json.duplicate
+          ? 'This redemption was already compensated.'
+          : `Credited +${json.creditedPoints} pts via audited ledger adjustment.`
+      );
+      invalidateSWR('loyalty:ledger:');
+      invalidateSWR('loyalty:financials:');
+      await fetchRedemptionAudit();
+    } catch (err: any) {
+      showError(err.message || 'Could not compensate transaction');
+    } finally {
+      setCompensatingTxId(null);
+    }
+  };
+
   useEffect(() => {
     if (activeTab === 'LEDGER') {
       fetchLedger();
     }
-    if (activeTab === 'FINANCIALS') {
+    if (activeTab === 'FINANCIALS' && hasPerm('VIEW_FINANCIAL_METRICS')) {
       fetchFinancials();
     }
-  }, [activeTab, fetchLedger, fetchFinancials]);
+    if (activeTab === 'AUDIT') {
+      fetchRedemptionAudit();
+    }
+  }, [activeTab, fetchLedger, fetchFinancials, fetchRedemptionAudit, hasPerm]);
 
   // Handle Manual Points Adjustment
   const handleExecuteAdjustment = async () => {
@@ -472,6 +550,13 @@ function LoyaltyManagementContent() {
 
   // Handle Save Rules & Rewards Configuration
   const handleSaveConfig = async () => {
+    const parsedRate = Number(conversionRateKesPerPoint);
+    const parsedMinPts = Math.max(1, Math.round(Number(minPointsToRedeem) || 2));
+    if (!Number.isFinite(parsedRate) || parsedRate <= 0 || parsedRate > 100) {
+      showError('Conversion rate must be between 0.01 and 100 KES per point.');
+      return;
+    }
+
     setSavingConfig(true);
     try {
       const token = await getFastIdToken(auth.currentUser);
@@ -482,12 +567,21 @@ function LoyaltyManagementContent() {
           Authorization: `Bearer ${token}`,
           'x-business-id': businessId || '',
         },
-        body: JSON.stringify({ rules, rewards, penalties }),
+        body: JSON.stringify({
+          rules,
+          rewards,
+          penalties,
+          conversion: {
+            kesPerPoint: parsedRate,
+            minPointsToRedeem: parsedMinPts,
+          },
+        }),
       });
 
       if (!res.ok) throw new Error('Failed to save configuration');
       invalidateSWR(`loyalty:config:${businessId}`);
-      showSuccess('Loyalty rules and rewards saved successfully.');
+      invalidateSWR(`loyalty:financials:${businessId}:`);
+      showSuccess('Loyalty rules and conversion rates saved successfully.');
     } catch (err: any) {
       showError(err.message || 'Error saving loyalty rules.');
     } finally {
@@ -599,15 +693,86 @@ function LoyaltyManagementContent() {
     return { totalCirculating, totalLifetime, bronze, silver, gold, platinum, circulatingLiabilityKES, totalRedemptionCostKES, totalRevenue };
   }, [customers]);
 
+  // Canonical server directory search so Loyalty finds every customer beyond the 200-doc client slice
+  useEffect(() => {
+    if (!businessId || customerSearch.trim().length < 2) {
+      setServerMatchedCustomers([]);
+      return;
+    }
+    const abortController = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const token = await getFastIdToken(auth.currentUser);
+        const headers: Record<string, string> = {};
+        if (token) headers['Authorization'] = `Bearer ${token}`;
+        headers['x-business-id'] = businessId;
+        const res = await fetch(
+          `/api/customers/directory?module=loyalty&q=${encodeURIComponent(customerSearch.trim())}`,
+          { headers, signal: abortController.signal }
+        );
+        if (res.ok) {
+          const data = await res.json();
+          const list = Array.isArray(data.customers) ? data.customers : [];
+          setServerMatchedCustomers(
+            list.map((dc: {
+              customerId: string;
+              name: string;
+              phone: string;
+              registrationNumber?: string;
+              loyaltyPoints?: number;
+              lifetimePoints?: number;
+              membershipTier?: string;
+              totalRentals?: number;
+              status?: string;
+            }) => ({
+              id: dc.customerId,
+              name: dc.name,
+              phone: dc.phone,
+              registrationNumber: dc.registrationNumber || undefined,
+              loyaltyPoints: dc.loyaltyPoints || 0,
+              lifetimePoints: dc.lifetimePoints || 0,
+              membershipTier: (dc.membershipTier as Customer['membershipTier']) || 'Bronze',
+              totalRentals: dc.totalRentals || 0,
+              status: dc.status,
+            }))
+          );
+        }
+      } catch (err: unknown) {
+        if ((err as { name?: string })?.name !== 'AbortError') {
+          console.error('Loyalty directory search error:', err);
+        }
+      }
+    }, 300);
+    return () => {
+      clearTimeout(timer);
+      abortController.abort();
+    };
+  }, [customerSearch, businessId]);
+
+  const serverMatchedIds = useMemo(
+    () => new Set(serverMatchedCustomers.map((c) => c.id)),
+    [serverMatchedCustomers]
+  );
+
+  const mergedCustomers = useMemo(() => {
+    if (serverMatchedCustomers.length === 0) return customers;
+    const seen = new Set(customers.map((c) => c.id));
+    const out = [...customers];
+    for (const sc of serverMatchedCustomers) {
+      if (!seen.has(sc.id)) out.push(sc);
+    }
+    return out;
+  }, [customers, serverMatchedCustomers]);
+
   // Filtered Customers
   const filteredCustomers = useMemo(() => {
-    return customers.filter((c) => {
+    return mergedCustomers.filter((c) => {
       const matchesTier = tierFilter === 'ALL' || (c.membershipTier || 'Bronze') === tierFilter;
       if (!matchesTier) return false;
       if (!debouncedCustomerSearch.trim()) return true;
-      return matchCustomerQuery(c, debouncedCustomerSearch);
+      return serverMatchedIds.has(c.id) || matchCustomerQuery(c, debouncedCustomerSearch);
     });
-  }, [customers, tierFilter, debouncedCustomerSearch]);
+  }, [mergedCustomers, serverMatchedIds, tierFilter, debouncedCustomerSearch]);
 
   // Paginated Customers (10 per page)
   const totalCustomerPages = Math.max(1, Math.ceil(filteredCustomers.length / CUSTOMER_PAGE_SIZE));
@@ -676,32 +841,36 @@ function LoyaltyManagementContent() {
             <RefreshCw className={`w-4 h-4 ${loadingConfig || loadingLedger ? 'animate-spin' : ''}`} />
           </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              setRecalcSummary(null);
-              setRecalcModalOpen(true);
-            }}
-            disabled={recalculatingAll}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-700 hover:to-amber-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition-all shadow-xs active:scale-[0.98] cursor-pointer"
-            title="Authoritative recalculation of all rider loyalty points across the platform"
-          >
-            <Sparkles className={`w-4 h-4 ${recalculatingAll ? 'animate-spin' : ''}`} />
-            <span>{recalculatingAll ? 'Recalculating...' : 'Recalculate All Points'}</span>
-          </button>
+          {hasPerm('MANAGE_LOYALTY_POINTS') && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setRecalcSummary(null);
+                  setRecalcModalOpen(true);
+                }}
+                disabled={recalculatingAll}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-700 hover:to-amber-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition-all shadow-xs active:scale-[0.98] cursor-pointer"
+                title="Authoritative recalculation of all rider loyalty points across the platform"
+              >
+                <Sparkles className={`w-4 h-4 ${recalculatingAll ? 'animate-spin' : ''}`} />
+                <span>{recalculatingAll ? 'Recalculating...' : 'Recalculate All Points'}</span>
+              </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              setAdjustTargetCustomer(null);
-              setAdjustAction('award');
-              setAdjustModalOpen(true);
-            }}
-            className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-[#174A3A] hover:bg-[#123B30] text-white rounded-xl text-xs font-bold transition-all shadow-xs active:scale-[0.98] cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Adjust Rider Points</span>
-          </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAdjustTargetCustomer(null);
+                  setAdjustAction('award');
+                  setAdjustModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-[#174A3A] hover:bg-[#123B30] text-white rounded-xl text-xs font-bold transition-all shadow-xs active:scale-[0.98] cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Adjust Rider Points</span>
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -788,9 +957,12 @@ function LoyaltyManagementContent() {
           {[
             { id: 'CUSTOMERS', label: 'Rider Balances', icon: User },
             { id: 'LEDGER', label: 'Audit Ledger', icon: FileText },
-            { id: 'RULES', label: 'Earn Rules', icon: Sliders },
+            { id: 'RULES', label: 'Earn Rules & Rates', icon: Sliders },
             { id: 'REWARDS', label: 'Rewards & Penalties', icon: Gift },
-            { id: 'FINANCIALS', label: 'Loyalty P&L', icon: BarChart3 },
+            { id: 'AUDIT', label: 'Redemption Audit', icon: ShieldAlert },
+            ...(hasPerm('VIEW_FINANCIAL_METRICS')
+              ? [{ id: 'FINANCIALS', label: 'Loyalty P&L', icon: BarChart3 }]
+              : []),
           ].map((tab) => {
             const Icon = tab.icon;
             const isActive = activeTab === tab.id;
@@ -1196,6 +1368,74 @@ function LoyaltyManagementContent() {
       {/* TAB 3: Points Rules & Rates */}
       {activeTab === 'RULES' && (
         <div className="space-y-4">
+          {/* Authoritative Conversion Rate Config */}
+          <div className="bg-white border border-stone-200 rounded-2xl p-5 shadow-xs space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-stone-100">
+              <div>
+                <h3 className="text-sm font-bold text-stone-900 font-heading">Redemption Conversion Rate</h3>
+                <p className="text-xs text-stone-500 mt-0.5">
+                  Configure the exact proportional monetary value of each loyalty point used across checkout, ledger valuation, and auditing.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleSaveConfig}
+                disabled={savingConfig}
+                className="px-4 py-2 bg-[#174A3A] hover:bg-[#123B30] text-white rounded-xl text-xs font-bold transition-all disabled:opacity-50 cursor-pointer shadow-xs self-start sm:self-auto"
+              >
+                {savingConfig ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="p-4 rounded-xl border border-stone-200 bg-stone-50/50 space-y-1.5">
+                <label className="text-xs font-bold text-stone-800 block">Value Per Point (KES)</label>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-mono text-stone-500">1 pt = KES</span>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min="0.01"
+                    max="100"
+                    value={conversionRateKesPerPoint}
+                    onChange={(e) => setConversionRateKesPerPoint(e.target.value)}
+                    className="w-24 px-2.5 py-1.5 bg-white border border-stone-300 rounded-lg text-xs font-mono font-bold focus:outline-none focus:ring-2 focus:ring-[#174A3A]"
+                  />
+                </div>
+                <p className="text-[11px] text-stone-500">
+                  100 pts = KES {((Number(conversionRateKesPerPoint) || 0.5) * 100).toFixed(0)} · KES 1 ={' '}
+                  {Math.ceil(1 / Math.max(0.01, Number(conversionRateKesPerPoint) || 0.5))} pts
+                </p>
+              </div>
+
+              <div className="p-4 rounded-xl border border-stone-200 bg-stone-50/50 space-y-1.5">
+                <label className="text-xs font-bold text-stone-800 block">Minimum Points to Redeem</label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    step="1"
+                    min="1"
+                    value={minPointsToRedeem}
+                    onChange={(e) => setMinPointsToRedeem(e.target.value)}
+                    className="w-24 px-2.5 py-1.5 bg-white border border-stone-300 rounded-lg text-xs font-mono font-bold focus:outline-none focus:ring-2 focus:ring-[#174A3A]"
+                  />
+                  <span className="text-xs font-mono text-stone-500">pts</span>
+                </div>
+                <p className="text-[11px] text-stone-500">
+                  Allows micro-redemptions (e.g. KES 2 ride ={' '}
+                  {Math.round(2 / Math.max(0.01, Number(conversionRateKesPerPoint) || 0.5))} pts).
+                </p>
+              </div>
+
+              <div className="p-4 rounded-xl border border-emerald-200 bg-emerald-50/50 space-y-1">
+                <p className="text-xs font-bold text-emerald-900">Proportional Anti-Overcharge Active</p>
+                <p className="text-[11px] text-emerald-800 leading-relaxed">
+                  Checkout deducts only the exact points needed for the fare or split allocation—never a fixed 100-point block for short rides.
+                </p>
+              </div>
+            </div>
+          </div>
+
           <div className="bg-white border border-stone-200 rounded-2xl p-5 shadow-xs space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-stone-100">
               <div>
@@ -1204,14 +1444,6 @@ function LoyaltyManagementContent() {
                   Define points riders automatically earn upon completed rides and community activities.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={handleSaveConfig}
-                disabled={savingConfig}
-                className="px-4 py-2 bg-[#174A3A] hover:bg-[#123B30] text-white rounded-xl text-xs font-bold transition-all disabled:opacity-50 cursor-pointer shadow-xs"
-              >
-                {savingConfig ? 'Saving...' : 'Save Changes'}
-              </button>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1345,8 +1577,135 @@ function LoyaltyManagementContent() {
         </div>
       )}
 
-      {/* TAB 5: Loyalty P&L / Financials */}
-      {activeTab === 'FINANCIALS' && (
+      {/* TAB 5: Redemption Discrepancy Audit */}
+      {activeTab === 'AUDIT' && (
+        <div className="space-y-4">
+          <div className="bg-white border border-stone-200 rounded-2xl p-4 sm:p-5 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-bold text-stone-900 font-heading">Historical Redemption Discrepancy Audit</h3>
+              <p className="text-xs text-stone-500 mt-0.5">
+                Scans REDEEM transactions to flag historical over-deductions (such as 100-point block charges on low-fare rides) and lets authorized managers issue idempotent ledger compensations.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={fetchRedemptionAudit}
+              disabled={loadingAudit}
+              className="inline-flex items-center gap-2 px-3.5 py-2 bg-stone-900 hover:bg-stone-800 text-white rounded-xl text-xs font-bold transition-all disabled:opacity-50 cursor-pointer self-start sm:self-auto"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingAudit ? 'animate-spin' : ''}`} />
+              {loadingAudit ? 'Scanning...' : 'Re-scan Ledger'}
+            </button>
+          </div>
+
+          {loadingAudit ? (
+            <div className="py-12 text-center bg-white border border-stone-200 rounded-2xl">
+              <RefreshCw className="w-6 h-6 animate-spin text-stone-400 mx-auto" />
+              <p className="text-xs text-stone-500 mt-2">Auditing loyalty redemption transactions...</p>
+            </div>
+          ) : !redemptionAudit ? (
+            <div className="py-12 text-center bg-white border border-stone-200 rounded-2xl">
+              <ShieldAlert className="w-8 h-8 text-stone-300 mx-auto" />
+              <p className="text-xs text-stone-500 mt-2">Run scan to inspect historical redemption accuracy.</p>
+            </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="bg-white border border-stone-200 rounded-2xl p-4 shadow-xs">
+                  <p className="text-[10px] font-bold text-stone-400 uppercase font-mono">Scanned Redemptions</p>
+                  <p className="text-xl font-bold font-mono text-stone-900 mt-1">{redemptionAudit.totalRedemptionsScanned ?? 0}</p>
+                </div>
+                <div className="bg-white border border-stone-200 rounded-2xl p-4 shadow-xs">
+                  <p className="text-[10px] font-bold text-stone-400 uppercase font-mono">Uncompensated Issues</p>
+                  <p className={`text-xl font-bold font-mono mt-1 ${(redemptionAudit.uncompensatedCount || 0) > 0 ? 'text-rose-700' : 'text-emerald-700'}`}>
+                    {redemptionAudit.uncompensatedCount ?? 0}
+                  </p>
+                </div>
+                <div className="bg-white border border-stone-200 rounded-2xl p-4 shadow-xs">
+                  <p className="text-[10px] font-bold text-stone-400 uppercase font-mono">Excess Points Owed</p>
+                  <p className="text-xl font-bold font-mono text-amber-700 mt-1">
+                    +{Number(redemptionAudit.totalExcessPoints || 0).toLocaleString()} pts
+                  </p>
+                </div>
+                <div className="bg-white border border-stone-200 rounded-2xl p-4 shadow-xs">
+                  <p className="text-[10px] font-bold text-stone-400 uppercase font-mono">Monetary Value Impact</p>
+                  <p className="text-xl font-bold font-mono text-stone-900 mt-1">
+                    KES {Number(redemptionAudit.totalMonetaryImpactKes || 0).toFixed(2)}
+                  </p>
+                </div>
+              </div>
+
+              {(redemptionAudit.discrepancies || []).length === 0 ? (
+                <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-6 text-center space-y-1">
+                  <CheckCircle2 className="w-7 h-7 text-emerald-700 mx-auto" />
+                  <p className="text-sm font-bold text-emerald-900">All Loyalty Redemptions Reconciled</p>
+                  <p className="text-xs text-emerald-700">No excess point deductions found against applied KES discounts.</p>
+                </div>
+              ) : (
+                <div className="bg-white border border-stone-200 rounded-2xl overflow-hidden shadow-xs">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-stone-50 text-stone-500 font-semibold border-b border-stone-200">
+                        <tr>
+                          <th className="py-3 px-4">Rider / Booking</th>
+                          <th className="py-3 px-4 font-mono">Applied Discount</th>
+                          <th className="py-3 px-4 font-mono">Deducted vs Expected</th>
+                          <th className="py-3 px-4 font-mono">Overcharge</th>
+                          <th className="py-3 px-4 text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-stone-100">
+                        {redemptionAudit.discrepancies.map((d: any) => (
+                          <tr key={d.transactionId} className="hover:bg-stone-50/70">
+                            <td className="py-3 px-4">
+                              <p className="font-bold text-stone-900">{d.customerName || 'Rider'}</p>
+                              <p className="text-[10px] font-mono text-stone-500">
+                                {d.bookingCode || d.transactionId} · {d.createdAt ? formatIsoDate(d.createdAt) : ''}
+                              </p>
+                            </td>
+                            <td className="py-3 px-4 font-mono text-stone-700">
+                              KES {Number(d.discountAppliedKes || 0).toFixed(0)} (fare KES {Number(d.rideFareKes || 0).toFixed(0)})
+                            </td>
+                            <td className="py-3 px-4 font-mono">
+                              <span className="text-rose-700 font-bold">{d.pointsDeducted}</span>
+                              <span className="text-stone-400 mx-1">vs</span>
+                              <span className="text-emerald-700 font-bold">{d.expectedPointsDeduction}</span> pts
+                            </td>
+                            <td className="py-3 px-4 font-mono text-amber-800 font-bold">
+                              +{d.excessPointsDeducted} pts (KES {Number(d.monetaryImpactKes || 0).toFixed(2)})
+                            </td>
+                            <td className="py-3 px-4 text-right">
+                              {d.compensated ? (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                  <CheckCircle2 className="w-3 h-3" /> Compensated
+                                </span>
+                              ) : hasPerm('MANAGE_LOYALTY_POINTS') ? (
+                                <button
+                                  type="button"
+                                  disabled={compensatingTxId === d.transactionId}
+                                  onClick={() => handleCompensateOvercharge(d.transactionId)}
+                                  className="px-3 py-1.5 rounded-lg bg-[#174A3A] hover:bg-[#123B30] text-white text-[11px] font-bold transition-all disabled:opacity-50 cursor-pointer"
+                                >
+                                  {compensatingTxId === d.transactionId ? 'Crediting...' : `Restore +${d.excessPointsDeducted} pts`}
+                                </button>
+                              ) : (
+                                <span className="text-[10px] text-stone-400">Requires Loyalty Manage Perm</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* TAB 6: Loyalty P&L / Financials */}
+      {activeTab === 'FINANCIALS' && hasPerm('VIEW_FINANCIAL_METRICS') && (
         <div className="space-y-5">
           {/* Period Selector & Refresh */}
           <div className="bg-white border border-stone-200 rounded-2xl p-4 shadow-xs flex flex-col sm:flex-row gap-3 items-center justify-between">
@@ -1402,7 +1761,9 @@ function LoyaltyManagementContent() {
                   <p className="text-xl font-bold font-mono text-amber-700 mt-1">
                     KES {Number(financials.summary?.outstandingLiabilityKES || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </p>
-                  <p className="text-[10px] text-amber-600 mt-0.5 font-mono">{Number(financials.summary?.totalCirculatingPoints || 0).toLocaleString()} pts × KES 0.50</p>
+                  <p className="text-[10px] text-amber-600 mt-0.5 font-mono">
+                    {Number(financials.summary?.totalCirculatingPoints || 0).toLocaleString()} pts × KES {Number(financials.summary?.kesPerPoint ?? conversionRateKesPerPoint ?? 0.5).toFixed(2)}
+                  </p>
                   <p className="text-[10px] text-stone-400 mt-1">If all points were redeemed today</p>
                 </div>
                 <div className="bg-white border border-stone-200 rounded-2xl p-4 shadow-xs">

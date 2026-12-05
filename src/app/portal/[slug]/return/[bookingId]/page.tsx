@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import PlatformLogo from '@/components/common/PlatformLogo';
 import MpesaPayPanel from '@/components/payments/MpesaPayPanel';
+import WalletPayPanel from '@/components/payments/WalletPayPanel';
 import { useAuth } from '@/context/AuthContext';
 import { getMpesaReceiptUiState } from '@/lib/mpesa/receipt';
 
@@ -179,6 +180,7 @@ export default function EndRideReturnPage() {
             remainingDue: b.paymentStatus === 'PAID' ? 0 : remainingDue,
             loyaltyPointsRedeemed: b.loyaltyPointsRedeemed || 0,
             paymentMethod: b.paymentMethod,
+            secondaryPaymentMethod: b.secondaryPaymentMethod || null,
             durationMinutes: b.durationMinutes || 0,
             billableHours: b.billableHours || 1,
             bookingCode: b.bookingCode,
@@ -189,6 +191,8 @@ export default function EndRideReturnPage() {
             pricingTier: b.rentalType === 'daily' ? 'Full Day Flat Rate' : 'Standard Rate',
             paymentStatus: b.paymentStatus || 'PENDING',
             mpesaReceiptNumber: b.mpesaReceiptNumber || null,
+            latestReceiptNumber: b.latestReceiptNumber || null,
+            paymentReference: b.paymentReference || null,
           });
           try {
             localStorage.removeItem(`cycleflow_active_booking_${slug}`);
@@ -317,25 +321,47 @@ export default function EndRideReturnPage() {
           )}
 
           {/* Payment Status: Paid banner vs M-Pesa STK Push / Station Desk Fallback */}
-          {receiptResult.paymentStatus === 'PAID' ? (
-            <div className="p-4 rounded-2xl border bg-emerald-50 border-emerald-200 text-emerald-950 text-left space-y-1.5 text-xs">
+          {receiptResult.paymentStatus === 'PAID' ? (() => {
+            const receiptState = getMpesaReceiptUiState(receiptResult);
+            const isWallet = receiptState.kind === 'wallet' || receiptResult.paymentMethod === 'wallet' || receiptResult.secondaryPaymentMethod === 'wallet';
+            return (
+            <div className={`p-4 rounded-2xl border text-left space-y-1.5 text-xs ${
+              isWallet
+                ? 'bg-violet-50 border-violet-200 text-violet-950'
+                : 'bg-emerald-50 border-emerald-200 text-emerald-950'
+            }`}>
               <div className="flex items-center justify-between font-bold">
-                <span className="flex items-center gap-1.5 text-emerald-800">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                <span className={`flex items-center gap-1.5 ${isWallet ? 'text-violet-800' : 'text-emerald-800'}`}>
+                  <CheckCircle2 className={`w-4 h-4 ${isWallet ? 'text-violet-600' : 'text-emerald-600'}`} />
                   <span>Payment Complete</span>
                 </span>
-                <span className="px-2 py-0.5 rounded-full text-[10px] uppercase font-bold tracking-wider bg-emerald-200 text-emerald-900">
+                <span className={`px-2 py-0.5 rounded-full text-[10px] uppercase font-bold tracking-wider ${
+                  isWallet
+                    ? 'bg-violet-200 text-violet-950'
+                    : 'bg-emerald-200 text-emerald-900'
+                }`}>
                   {receiptResult.paymentMethod === 'loyalty_points'
                     ? 'Settled via PedalPoints'
+                    : isWallet
+                    ? 'Settled via Wallet'
                     : receiptResult.paymentMethod === 'mixed'
-                    ? 'Settled (Points + M-Pesa)'
+                    ? 'Settled (Points + Wallet/M-Pesa)'
                     : receiptResult.paymentMethod === 'mpesa'
                     ? 'Settled via M-Pesa'
                     : 'Settled'}
                 </span>
               </div>
               {(() => {
-                const receiptState = getMpesaReceiptUiState(receiptResult);
+                if (receiptState.kind === 'wallet') {
+                  return (
+                    <div className="flex items-center justify-between pt-1 pb-0.5 text-[11px] font-mono text-violet-900">
+                      <span className="font-sans text-violet-700 font-semibold">Digital Wallet Receipt:</span>
+                      <span className="font-bold tracking-wider bg-white/90 px-2 py-0.5 rounded border border-violet-200">
+                        {receiptState.receipt}
+                      </span>
+                    </div>
+                  );
+                }
                 if (receiptState.kind === 'genuine') {
                   return (
                     <div className="flex items-center justify-between pt-1 pb-0.5 text-[11px] font-mono text-emerald-900">
@@ -358,13 +384,16 @@ export default function EndRideReturnPage() {
                 }
                 return null;
               })()}
-              <p className="text-[11px] text-emerald-800 leading-relaxed">
+              <p className={`text-[11px] leading-relaxed ${isWallet ? 'text-violet-800' : 'text-emerald-800'}`}>
                 {receiptResult.paymentMethod === 'loyalty_points'
                   ? 'This rental pass was 100% settled using your PedalPoints balance. Enjoy your ride history and rewards!'
+                  : isWallet
+                  ? 'This rental pass was settled directly from your Digital Wallet. Thank you for riding with us!'
                   : 'This rental pass has been marked as fully settled. Thank you for riding with us!'}
               </p>
             </div>
-          ) : (
+            );
+          })() : (
             (() => {
               const due = receiptResult.remainingDue !== undefined ? receiptResult.remainingDue : receiptResult.totalFare;
               const pts = customerPoints ?? 0;
@@ -482,6 +511,24 @@ export default function EndRideReturnPage() {
                       </div>
                     </div>
                   </div>
+
+                  {/* Wallet Payment Option (All-or-Nothing for Individual Rentals) */}
+                  <WalletPayPanel
+                    slug={slug}
+                    bookingId={bookingId}
+                    amountDue={due}
+                    onPaid={({ receiptNumber }) => {
+                      setReceiptResult((prev: any) => ({
+                        ...prev,
+                        paymentStatus: 'PAID',
+                        paymentMethod: prev?.discount > 0 ? 'mixed' : 'wallet',
+                        secondaryPaymentMethod: prev?.discount > 0 ? 'wallet' : null,
+                        latestReceiptNumber: receiptNumber,
+                        paymentReference: receiptNumber,
+                      }));
+                      fetchStatus();
+                    }}
+                  />
 
                   {/* Remainder / M-Pesa STK Pay Panel */}
                   <MpesaPayPanel

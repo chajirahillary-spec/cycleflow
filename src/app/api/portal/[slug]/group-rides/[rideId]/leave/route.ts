@@ -1,26 +1,17 @@
 import { NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue } from 'firebase-admin/firestore';
-
-async function getBusinessId(slug: string): Promise<string | null> {
-  if (!adminDb) return null;
-  let doc = await adminDb.collection('businesses').doc(slug).get();
-  if (!doc.exists) {
-    const snap = await adminDb.collection('businesses').where('slug', '==', slug).limit(1).get();
-    if (snap.empty) return null;
-    doc = snap.docs[0];
-  }
-  const data = doc.data()!;
-  if (!data.portalEnabled && !data.settings?.portal?.enabled) return null;
-  return doc.id;
-}
+import { requireApprovedPortalBusiness } from '@/lib/mpesa/business';
 
 export async function POST(req: Request, ctx: { params: Promise<{ slug: string; rideId: string }> }) {
   const { slug, rideId } = await ctx.params;
   if (!adminDb) return NextResponse.json({ error: 'Server error' }, { status: 500 });
 
-  const businessId = await getBusinessId(slug);
-  if (!businessId) return NextResponse.json({ error: 'Not found or portal disabled' }, { status: 404 });
+  const portalCheck = await requireApprovedPortalBusiness(slug, 'PORTAL_OPERATION');
+  if (portalCheck.errorResponse || !portalCheck.business) {
+    return portalCheck.errorResponse || NextResponse.json({ error: 'Not found or portal disabled' }, { status: 404 });
+  }
+  const businessId = portalCheck.business.id;
 
   try {
     const body = await req.json();
@@ -34,7 +25,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ slug: string; 
     const memberRef = adminDb.collection('groupRideMembers').doc(memberId);
     const memberSnap = await memberRef.get();
 
-    if (!memberSnap.exists || memberSnap.data()?.status !== 'ACTIVE') {
+    if (!memberSnap.exists || memberSnap.data()?.status !== 'ACTIVE' || (memberSnap.data()?.businessId && memberSnap.data()?.businessId !== businessId)) {
       return NextResponse.json({ error: 'You are not an active participant in this ride.' }, { status: 400 });
     }
 
@@ -46,7 +37,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ slug: string; 
     const rideRef = adminDb.collection('groupRides').doc(rideId);
     const rideSnap = await rideRef.get();
 
-    if (!rideSnap.exists) {
+    if (!rideSnap.exists || rideSnap.data()?.businessId !== businessId) {
       return NextResponse.json({ error: 'Ride not found' }, { status: 404 });
     }
 
@@ -68,16 +59,31 @@ export async function POST(req: Request, ctx: { params: Promise<{ slug: string; 
 
       if (mData.selectedBikeId) {
         const bikeDocRef = adminDb!.collection('bikes').doc(mData.selectedBikeId);
+        const bikeSnap = await transaction.get(bikeDocRef);
         const rideScheduledDate = rideData.scheduledAt?.toDate
           ? rideData.scheduledAt.toDate()
           : new Date(rideData.scheduledAt);
         const eatDate = new Date(rideScheduledDate.getTime() + 3 * 3600 * 1000);
         const scheduledDateStr = mData.scheduledDate || eatDate.toISOString().slice(0, 10);
 
-        transaction.set(bikeDocRef, {
+        const bikeUpdate: Record<string, any> = {
           scheduledDates: FieldValue.arrayRemove(scheduledDateStr),
           updatedAt: FieldValue.serverTimestamp(),
-        }, { merge: true });
+        };
+        if (
+          bikeSnap.exists &&
+          bikeSnap.data()?.status === 'GROUP_RIDE_RESERVED' &&
+          bikeSnap.data()?.reservedForGroupRideId === rideId
+        ) {
+          bikeUpdate.status = 'AVAILABLE';
+          bikeUpdate.reservedForGroupRideId = FieldValue.delete();
+          bikeUpdate.reservedForGroupRideTitle = FieldValue.delete();
+          bikeUpdate.reservedRiderName = FieldValue.delete();
+          bikeUpdate.reservedRiderPhone = FieldValue.delete();
+          bikeUpdate.reservedRideStartAt = FieldValue.delete();
+        }
+
+        transaction.set(bikeDocRef, bikeUpdate, { merge: true });
       }
 
       // Set member status to LEFT

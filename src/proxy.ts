@@ -105,6 +105,7 @@ export function proxy(request: NextRequest) {
     '/notifications',
     '/group-rides',
     '/loyalty',
+    '/wallet',
     '/admin/website',
   ];
 

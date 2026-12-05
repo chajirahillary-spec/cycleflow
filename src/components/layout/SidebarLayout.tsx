@@ -34,8 +34,10 @@ import {
   Trophy,
   ExternalLink,
   Globe,
+  Wallet,
 } from 'lucide-react';
 import { useFinancialPrivacy } from '@/context/FinancialPrivacyContext';
+import { normalizeBusinessStatus } from '@/lib/governancePure';
 import PlatformLogo from '@/components/common/PlatformLogo';
 
 interface NavItem {
@@ -126,7 +128,7 @@ export default function SidebarLayout({ children }: SidebarLayoutProps) {
     {
       title: 'OPERATIONS',
       items: [
-        { name: 'Dashboard', href: '/dashboard', icon: LayoutDashboard, visible: true },
+        { name: 'Dashboard', href: '/dashboard', icon: LayoutDashboard, visible: hasPerm('VIEW_DASHBOARD') },
         { name: 'Fleet', href: '/fleet', icon: Bike, visible: hasPerm('VIEW_FLEET') },
         { name: 'Bookings', href: '/bookings', icon: CalendarCheck, visible: hasPerm('VIEW_BOOKINGS') },
         { name: 'POS & Sales', href: '/pos', icon: ShoppingCart, visible: hasPerm('VIEW_POS') },
@@ -149,16 +151,25 @@ export default function SidebarLayout({ children }: SidebarLayoutProps) {
         { name: 'Maintenance', href: '/maintenance', icon: Wrench, visible: hasPerm('VIEW_MAINTENANCE') },
         { name: 'Analytics', href: '/analytics', icon: BarChart3, visible: hasPerm('VIEW_ANALYTICS') },
         { name: 'Reports', href: '/reports', icon: FileBarChart, visible: hasPerm('VIEW_REPORTS') },
-        { name: 'Staff Team', href: '/staff', icon: UserCheck, visible: hasPerm('MANAGE_STAFF') },
+        { name: 'Staff Team', href: '/staff', icon: UserCheck, visible: hasPerm('MANAGE_STAFF') || hasPerm('MANAGE_ACCESS_CONTROL') },
         { name: 'Loyalty & Rewards', href: '/loyalty', icon: Trophy, visible: hasPerm('VIEW_LOYALTY') },
+        { name: 'Digital Wallet', href: '/wallet', icon: Wallet, visible: hasPerm('VIEW_WALLET_OVERVIEW') },
       ],
     },
     {
       title: 'SYSTEM',
       items: [
-        { name: 'Notifications', href: '/notifications', icon: Bell, badge: true, visible: true },
+        { name: 'Notifications', href: '/notifications', icon: Bell, badge: true, visible: hasPerm('VIEW_NOTIFICATIONS') },
         { name: 'Settings', href: '/settings', icon: Settings, visible: hasPerm('MANAGE_BUSINESS_SETTINGS') },
-        { name: 'Public Website', href: '/admin/website', icon: Globe, visible: isPlatformAdmin || hasPerm('MANAGE_BUSINESS_SETTINGS') },
+        {
+          name: 'Public Website',
+          href: '/admin/website',
+          icon: Globe,
+          visible:
+            isPlatformAdmin ||
+            (Boolean(currentBusiness?.cmsApproved || currentBusiness?.settings?.modules?.websiteCms) &&
+              (hasPerm('MANAGE_CMS') || hasPerm('PUBLISH_CMS'))),
+        },
         { name: 'Safety Code', href: '/settings/safety-guidelines', icon: ShieldCheck, visible: hasPerm('MANAGE_BUSINESS_SETTINGS') },
         { name: 'Platform Admin', href: '/platform', icon: Shield, visible: isPlatformAdmin },
       ],
@@ -527,6 +538,52 @@ export default function SidebarLayout({ children }: SidebarLayoutProps) {
 
       {/* Main Content Area */}
       <div className="flex-1 md:pl-64 flex flex-col min-w-0">
+        {currentBusiness && !isPlatformAdmin && (() => {
+          const st = normalizeBusinessStatus(currentBusiness.status);
+          if (st === 'APPROVED') return null;
+          const bannerConfig =
+            st === 'PENDING_APPROVAL'
+              ? {
+                  cls: 'bg-amber-50 border-amber-200 text-amber-900',
+                  title: 'Pending Platform Approval — Read-Only Onboarding Mode',
+                  msg: 'Your organization is awaiting Super-Admin verification. You can complete station details and staff setup in Settings, while live rentals, bookings, M-Pesa, Digital Wallet, and public portal access remain locked until approved.',
+                }
+              : st === 'SUSPENDED'
+              ? {
+                  cls: 'bg-rose-50 border-rose-200 text-rose-900',
+                  title: 'Organization Suspended',
+                  msg: `${currentBusiness.suspensionReason ? `Reason: ${currentBusiness.suspensionReason}. ` : ''}New bookings, rentals, POS sales, Digital Wallet deposits/spending, and portal access are disabled. Read-only inspection and settlement of pre-existing active rentals remain available.`,
+                }
+              : st === 'REJECTED'
+              ? {
+                  cls: 'bg-red-50 border-red-200 text-red-900',
+                  title: 'Organization Application Rejected',
+                  msg: `${currentBusiness.rejectedReason ? `Reason: ${currentBusiness.rejectedReason}. ` : ''}Your organization application was not approved. Operational and portal access are disabled.`,
+                }
+              : {
+                  cls: 'bg-stone-100 border-stone-300 text-stone-800',
+                  title: 'Organization Deactivated',
+                  msg: `${currentBusiness.deactivationReason ? `Reason: ${currentBusiness.deactivationReason}. ` : ''}Operational and portal access are closed while historical records remain preserved.`,
+                };
+          return (
+            <div className={`border-b px-4 sm:px-6 lg:px-8 py-3 text-xs ${bannerConfig.cls}`}>
+              <div className="max-w-7xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <span className="font-bold">{bannerConfig.title}: </span>
+                  <span>{bannerConfig.msg}</span>
+                </div>
+                {st === 'PENDING_APPROVAL' && hasPerm('MANAGE_BUSINESS_SETTINGS') && (
+                  <Link
+                    href="/settings"
+                    className="px-3 py-1 rounded-lg bg-amber-900 text-white font-semibold text-[11px] whitespace-nowrap self-start sm:self-auto"
+                  >
+                    Review Onboarding Profile
+                  </Link>
+                )}
+              </div>
+            </div>
+          );
+        })()}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">
           {children}
         </main>

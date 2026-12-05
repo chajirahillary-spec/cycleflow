@@ -23,28 +23,24 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       return NextResponse.json({ error: 'Database not initialized' }, { status: 500 });
     }
 
-    // Resolve business
-    let bizDoc = await adminDb.collection('businesses').doc(slug).get();
-    if (!bizDoc.exists) {
-      const snap = await adminDb.collection('businesses').where('slug', '==', slug).limit(1).get();
-      if (!snap.empty) {
-        bizDoc = snap.docs[0];
-      }
+    // Resolve approved business
+    const { requireApprovedPortalBusiness } = await import('@/lib/mpesa/business');
+    const portalCheck = await requireApprovedPortalBusiness(slug, 'PORTAL_PUBLIC');
+    if (portalCheck.errorResponse || !portalCheck.business) {
+      return portalCheck.errorResponse || NextResponse.json({ error: 'Organization not found' }, { status: 404 });
     }
-
-    if (!bizDoc.exists) {
-      return NextResponse.json({ error: 'Organization not found' }, { status: 404 });
-    }
-
-    const businessId = bizDoc.id;
-    const codePrefix = bizDoc.data()?.codePrefix || (businessId === 'swift-pedals' ? 'SP' : 'CF');
+    const businessId = portalCheck.business.id;
+    const codePrefix = (portalCheck.business.raw.codePrefix as string) || (businessId === 'swift-pedals' ? 'SP' : 'CF');
 
     // Security Gate: Confirmation of payment at station desk requires authenticated staff
     const { authContext, errorResponse } = await verifyApiAuth(req, {
-      requiredBusinessId: businessId,
       requiredPermission: 'RECORD_PAYMENT',
+      orgAccessMode: 'SETTLE_EXISTING_RENTAL',
     });
     if (errorResponse) return errorResponse;
+    if (!authContext!.isPlatformAdmin && authContext!.businessId !== businessId) {
+      return NextResponse.json({ error: 'Forbidden: Cross-organization confirmation denied.' }, { status: 403 });
+    }
 
     const { uid: callerUid, email: callerEmail } = authContext!;
     const body = await req.json();

@@ -111,6 +111,7 @@ export function PortalClientShell({
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     try {
       const saved = localStorage.getItem('cycleflow_customer');
       const parsedSaved = saved ? JSON.parse(saved) : null;
@@ -159,21 +160,20 @@ export function PortalClientShell({
           fetch(`/api/portal/${slug}/group-rides?phone=${encodeURIComponent(phoneToFetch)}`)
             .then((res) => (res.ok ? res.json() : null))
             .then((data) => {
-              if (data?.rides) {
-                const currentMs = Date.now();
-                const soonRide = data.rides.find((r: any) => {
-                  const startMs = new Date(r.scheduledAt).getTime();
-                  const diffMin = (startMs - currentMs) / 60000;
-                  return diffMin <= 25 && diffMin > -60 && r.status !== 'COMPLETED' && r.status !== 'CANCELLED';
+              if (cancelled || !data?.rides) return;
+              const currentMs = Date.now();
+              const soonRide = data.rides.find((r: { scheduledAt: string; status?: string }) => {
+                const startMs = new Date(r.scheduledAt).getTime();
+                const diffMin = (startMs - currentMs) / 60000;
+                return diffMin <= 25 && diffMin > -60 && r.status !== 'COMPLETED' && r.status !== 'CANCELLED';
+              });
+              if (soonRide) {
+                const startMs = new Date(soonRide.scheduledAt).getTime();
+                setUpcomingRideAlert({
+                  rideId: soonRide.id,
+                  title: soonRide.title,
+                  startsInMinutes: Math.max(1, Math.round((startMs - currentMs) / 60000)),
                 });
-                if (soonRide) {
-                  const startMs = new Date(soonRide.scheduledAt).getTime();
-                  setUpcomingRideAlert({
-                    rideId: soonRide.id,
-                    title: soonRide.title,
-                    startsInMinutes: Math.max(1, Math.round((startMs - currentMs) / 60000)),
-                  });
-                }
               }
             })
             .catch(() => {});
@@ -181,15 +181,14 @@ export function PortalClientShell({
           fetch(`/api/portal/${slug}/rewards?phone=${encodeURIComponent(phoneToFetch)}`)
             .then((res) => (res.ok ? res.json() : null))
             .then((data) => {
-              if (data) {
-                setCustomer((prev) => ({
-                  name: prev?.name || userProfile?.displayName || user?.displayName || parsedSaved?.name || 'Rider',
-                  phone: phoneToFetch,
-                  points: data.loyaltyPoints || 0,
-                  walletBalance: data.walletBalance || 0,
-                  tier: data.membershipTier || 'Bronze',
-                }));
-              }
+              if (cancelled || !data) return;
+              setCustomer((prev) => ({
+                name: prev?.name || userProfile?.displayName || user?.displayName || parsedSaved?.name || 'Rider',
+                phone: phoneToFetch,
+                points: data.loyaltyPoints || 0,
+                walletBalance: data.walletBalance || 0,
+                tier: data.membershipTier || 'Bronze',
+              }));
             })
             .catch(() => {});
         }
@@ -197,6 +196,9 @@ export function PortalClientShell({
     } catch {
       // ignore
     }
+    return () => {
+      cancelled = true;
+    };
   }, [slug, pathname, userProfile, user]);
 
   // Close mobile drawer on route change
@@ -567,7 +569,7 @@ export function PortalClientShell({
 
   return (
     <div
-      className="min-h-screen bg-stone-100 text-stone-900 font-sans antialiased overflow-x-hidden"
+      className="min-h-screen bg-[#FDFBF7] text-[#17201D] font-sans antialiased overflow-x-hidden"
       style={
         {
           '--brand-primary': theme.primary,

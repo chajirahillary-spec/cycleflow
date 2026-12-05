@@ -6,6 +6,7 @@ import { expireOverdueReservations } from '@/lib/reservationExpiration';
 import { verifyApiAuth } from '@/lib/firebase/authServer';
 import { rateLimit, createRateLimitResponse } from '@/lib/rateLimit';
 import { reconcilePendingMpesaReceipts } from '@/lib/mpesa/reconcile';
+import { reconcilePendingWalletDepositsBatch } from '@/lib/wallet/reconciliation';
 
 function constantTimeMatch(a: string | null | undefined, b: string | null | undefined): boolean {
   if (!a || !b) return false;
@@ -66,12 +67,17 @@ export async function GET(req: NextRequest) {
 
     const candidateAlerts: CandidateAlert[] = [];
 
-    // 1. ACTIVE bookings → long-running rental warning (>= 4 hours)
+    // 1. ACTIVE bookings → long-running rental warning (>= 4 hours, respecting extended scheduledEndAt)
     for (const doc of activeSnap.docs) {
       const b = doc.data();
       const businessId = b.businessId || 'swift-pedals';
       const startTime = b.actualStartAt?.toDate ? b.actualStartAt.toDate() : (b.scheduledStartAt?.toDate ? b.scheduledStartAt.toDate() : null);
       if (!startTime) continue;
+
+      if (b.scheduledEndAt?.toDate) {
+        const scheduledEndMs = b.scheduledEndAt.toDate().getTime();
+        if (nowTime <= scheduledEndMs) continue;
+      }
 
       const activeMinutes = (nowTime - startTime.getTime()) / 60000;
 
@@ -177,12 +183,18 @@ export async function GET(req: NextRequest) {
       error: err?.message || 'reconcile failed',
     }));
 
+    // 6. Reconcile pending/unposted digital wallet deposits
+    const walletReconciliation = await reconcilePendingWalletDepositsBatch(15).catch((err) => ({
+      error: err?.message || 'wallet reconcile failed',
+    }));
+
     return NextResponse.json({
       success: true,
       createdAlertsCount,
       expiredReservationsCount,
       expiredDetails: expiryRun.results.filter(r => r.status === 'EXPIRED'),
       mpesaReconciliation,
+      walletReconciliation,
     });
   } catch (error: any) {
     console.error('Alarms route error:', error);
